@@ -1847,4 +1847,76 @@ describe("SessionExternal rich import, compaction, and lazy backfill", () => {
         )
       }),
   )
+
+  it.live(
+    "skips Pigu-synthesized fallback context and stateless summary CLI transcripts to prevent session splitting",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped("ext-agy-no-split-")
+        const home = path.join(tmp.path, "home")
+        const agyCliRoot = path.join(home, ".gemini", "antigravity-cli")
+        const splitConvID = "3b3f86b4-bc41-4182-ab99-edc4572ea472"
+        const summaryConvID = "ef97fcb5-af0b-8092-fd67-b67163e6f3eb"
+        const realConvID = "99999999-1111-4222-8333-444444444444"
+
+        yield* Effect.promise(async () => {
+          const splitLogDir = path.join(agyCliRoot, "brain", splitConvID, ".system_generated", "logs")
+          const summaryLogDir = path.join(agyCliRoot, "brain", summaryConvID, ".system_generated", "logs")
+          const realLogDir = path.join(agyCliRoot, "brain", realConvID, ".system_generated", "logs")
+          await fs.mkdir(splitLogDir, { recursive: true })
+          await fs.mkdir(summaryLogDir, { recursive: true })
+          await fs.mkdir(realLogDir, { recursive: true })
+
+          await fs.writeFile(
+            path.join(splitLogDir, "transcript.jsonl"),
+            `${JSON.stringify({
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              created_at: "2026-11-29T16:45:04Z",
+              content:
+                "<USER_REQUEST>\n<conversation_context>\n以下是此前由其他模型或会话产生的对话上下文（完整记录位于 /home/devuser/.cache/pigu/session-context/ses_abc.jsonl）：\n[用户]: hi\n</conversation_context>\n\n暂时金融的不开放，ppt的开放一下\n</USER_REQUEST>",
+            })}\n`,
+            "utf8",
+          )
+
+          await fs.writeFile(
+            path.join(summaryLogDir, "transcript.jsonl"),
+            `${JSON.stringify({
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              created_at: "2026-11-29T16:46:00Z",
+              content: "<USER_REQUEST>\n<conversation_to_summarize>\n[User]: hi\n</conversation_to_summarize>\n</USER_REQUEST>",
+            })}\n`,
+            "utf8",
+          )
+
+          await fs.writeFile(
+            path.join(realLogDir, "transcript.jsonl"),
+            `${JSON.stringify({
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              created_at: "2026-11-29T16:47:00Z",
+              content: "<USER_REQUEST>\n这是一个真实的独立终端 Antigravity 会话\n</USER_REQUEST>",
+            })}\n`,
+            "utf8",
+          )
+        })
+
+        yield* withTestHome(
+          home,
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const list = yield* session.list({ limit: 30 })
+            const ids = new Set(list.data.map((item) => item.id))
+
+            expect(ids.has(SessionExternal.makeSessionID("agy", splitConvID))).toBe(false)
+            expect(ids.has(SessionExternal.makeSessionID("agy", summaryConvID))).toBe(false)
+            expect(ids.has(SessionExternal.makeSessionID("agy", realConvID))).toBe(true)
+          }),
+        )
+      }),
+  )
 })

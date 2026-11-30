@@ -37,16 +37,27 @@ import {
   applyCodexUsageRow,
   buildCliAttachmentFlags,
   buildPromptWithAttachments,
+  buildStatelessNonPrimaryPrompt,
+  clampPromptToUtf8Bytes,
+  CLI_ARGV_FALLBACK_MAX_BYTES,
+  CLI_INLINE_PROMPT_MAX_BYTES,
   extractAgyLatestCheckpointSummary,
   extractClaudeLatestCompactSummary,
+  extractLocalTitleText,
   extractPromptTurns,
   isAgyCliSession,
+  LocalLanguageModel,
   parseCodexLastStepUsageLines,
   resolveCodexReviewInvocation,
   type StepUsageAccumulator,
   supportsNativeSlashCommand,
   unwrapWindowsCodexBinary,
 } from "@opencode/core/plugin/provider/native-cli"
+import { SessionTitle } from "@opencode/core/session/title"
+import { SessionSchema } from "@opencode/core/session/schema"
+import { Money } from "@opencode/schema/money"
+import { Project } from "@opencode/schema/project"
+import { DateTime } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { initRepo } from "../fixture/git"
@@ -1499,6 +1510,305 @@ describe("PiguProviderPlugin", () => {
       expect(isAgyCliSession(agyHome, "legacy-session")).toBe(true)
     } finally {
       fsSync.rmSync(agyHome, { recursive: true, force: true })
+    }
+  })
+
+  test("unwraps SessionTitle prompt wrappers and preserves reasoning-only assistant turn boundaries", () => {
+    expect(
+      extractLocalTitleText(
+        "Here is the first message of the conversation:\n\n<message>\n暂时金融的不开放，ppt的开放一下，生图也可以开放\n</message>\n\nReply with only the title.",
+      ),
+    ).toBe("暂时金融的不开放，ppt的开放一下，生图也可以开放")
+
+    expect(
+      extractLocalTitleText(
+        "Here is the conversation so far:\n\n<conversation>\nOriginal request:\n我们继续优化系统，现在正常的登录注册还有问题吗？\n\nRecent conversation:\nUser: 你做到哪里了？\n</conversation>\n\nReply with only the title.",
+      ),
+    ).toBe("我们继续优化系统，现在正常的登录注册还有问题吗？")
+
+    const pollutedSession = SessionSchema.Info.make({
+      id: SessionSchema.ID.make("ses_polluted"),
+      projectID: Project.ID.make("proj"),
+      title: "Here is the first message of the con",
+      location: { directory: AbsolutePath.make("/tmp") },
+      cost: Money.USD.make(0),
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: {
+        created: DateTime.makeUnsafe(1_794_964_143_188),
+        updated: DateTime.makeUnsafe(1_795_970_977_298),
+      },
+    })
+    expect(SessionTitle.isUntitled(pollutedSession)).toBe(true)
+
+    const turns = extractPromptTurns([
+      {
+        role: "user",
+        content: [{ type: "text", text: "<conversation-checkpoint>\nsummary\n</conversation-checkpoint>" }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "好的，已准备就绪。" }],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "暂时金融的不开放，ppt的开放一下" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "\n[agy 原生工具: run_command]\n" },
+          { type: "text", text: "\n\n" },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "你做到哪里了？" }],
+      },
+    ])
+
+    expect(turns.priorTurns).toHaveLength(4)
+    expect(turns.trailingUserCount).toBe(1)
+    expect(turns.userText).toBe("你做到哪里了？")
+  })
+
+  test("claims agy child sessionId before completion and auto-continues when tool turn emits only whitespace text", async () => {
+    const tmpHome = fsSync.mkdtempSync(path.join(os.tmpdir(), "pigu-agy-continue-"))
+    const prevTestHome = process.env.OPENCODE_TEST_HOME
+    process.env.OPENCODE_TEST_HOME = tmpHome
+    try {
+      const binDir = path.join(tmpHome, ".local", "bin")
+      const convDir = path.join(tmpHome, ".gemini", "antigravity-cli", "conversations")
+      const stateFile = path.join(tmpHome, "invocations.json")
+      fsSync.mkdirSync(binDir, { recursive: true })
+      fsSync.mkdirSync(convDir, { recursive: true })
+      fsSync.writeFileSync(stateFile, "[]", "utf8")
+
+      const runnerJs = path.join(tmpHome, "fake-agy.js")
+      fsSync.writeFileSync(
+        runnerJs,
+        [
+          'const fs = require("node:fs");',
+          'const path = require("node:path");',
+          `const stateFile = ${JSON.stringify(stateFile)};`,
+          `const convDir = ${JSON.stringify(convDir)};`,
+          "const args = process.argv.slice(2);",
+          'const calls = JSON.parse(fs.readFileSync(stateFile, "utf8"));',
+          "calls.push(args);",
+          'fs.writeFileSync(stateFile, JSON.stringify(calls), "utf8");',
+          'const convIdx = args.indexOf("--conversation");',
+          'const convId = convIdx >= 0 ? args[convIdx + 1] : "6966d218-23ce-40c4-811b-5f5875989474";',
+          'fs.writeFileSync(path.join(convDir, convId + ".db"), "sqlite");',
+          'process.stdout.write(JSON.stringify({ event: "init", init: { conversation_id: convId } }) + "\\n");',
+          "if (calls.length === 1) {",
+          '  process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "tool", state: "ACTIVE", tool_name: "run_command" } }) + "\\n");',
+          '  process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", thinking_delta: "Investigating endpoints...", text_delta: "\\n" } }) + "\\n");',
+          '  process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: convId, response: "\\n" } }) + "\\n");',
+          "  process.exit(0);",
+          "}",
+          'process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "已完成调查：PPT、生图与视频均支持直接调用。" } }) + "\\n");',
+          'process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: convId, response: "已完成调查：PPT、生图与视频均支持直接调用。" } }) + "\\n");',
+        ].join("\n"),
+        "utf8",
+      )
+
+      if (process.platform === "win32") {
+        fsSync.writeFileSync(
+          path.join(binDir, "agy.cmd"),
+          `@echo off\r\n"${process.execPath}" "${runnerJs}" %*\r\n`,
+          "utf8",
+        )
+      }
+      if (process.platform !== "win32") {
+        const shPath = path.join(binDir, "agy")
+        fsSync.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${runnerJs}" "$@"\n`, "utf8")
+        fsSync.chmodSync(shPath, 0o755)
+      }
+
+      const savedStates: Array<Record<string, unknown>> = []
+      let currentSaved: Record<string, unknown> = {}
+      const model = new LocalLanguageModel(
+        "agy/gemini-4-neon",
+        async () => currentSaved,
+        async (_sid, next) => {
+          currentSaved = next
+          savedStates.push(structuredClone(next))
+        },
+        tmpHome,
+      )
+
+      const { stream } = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "暂时金融的不开放，ppt的开放一下" }],
+          },
+        ],
+        headers: {
+          "x-opencode-request-kind": "primary",
+          "x-opencode-session-id": "ses_native_test",
+          "x-pigu-session-cwd": tmpHome,
+          "x-pigu-model-variant": "xhigh",
+        },
+      })
+
+      const reader = stream.getReader()
+      const parts = []
+      while (true) {
+        const step = await reader.read()
+        if (step.done) break
+        parts.push(step.value)
+      }
+
+      const calls = JSON.parse(fsSync.readFileSync(stateFile, "utf8")) as string[][]
+      expect(calls).toHaveLength(2)
+      expect(calls[0]).not.toContain("--conversation")
+      expect(calls[1]).toContain("--conversation")
+      expect(calls[1]).toContain("6966d218-23ce-40c4-811b-5f5875989474")
+
+      // Early claim persisted before final settlement
+      expect(savedStates.length).toBeGreaterThanOrEqual(2)
+      const firstClaim = savedStates[0] as { engines?: { agy?: { sessionId?: string } } }
+      expect(firstClaim.engines?.agy?.sessionId).toBe("6966d218-23ce-40c4-811b-5f5875989474")
+
+      const emittedText = parts
+        .flatMap((part) => (part.type === "text-delta" ? [part.delta] : []))
+        .join("")
+      expect(emittedText).toBe("已完成调查：PPT、生图与视频均支持直接调用。")
+    } finally {
+      if (prevTestHome === undefined) delete process.env.OPENCODE_TEST_HOME
+      if (prevTestHome !== undefined) process.env.OPENCODE_TEST_HOME = prevTestHome
+      fsSync.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test("pipes large compaction prompts via stdin to avoid Linux E2BIG and omits unsupported --effort low", async () => {
+    // 1. Multi-byte UTF-8 boundary clamping never splits codepoints or exceeds byte budget
+    const multiByteRepeat = "远程服务器上下文压缩参数字节上限验证🚀".repeat(5_000)
+    expect(Buffer.byteLength(multiByteRepeat, "utf8")).toBeGreaterThan(250_000)
+
+    const clamped = clampPromptToUtf8Bytes(multiByteRepeat, 32_000)
+    expect(Buffer.byteLength(clamped, "utf8")).toBeLessThanOrEqual(32_000)
+    expect(clamped).not.toContain("\uFFFD")
+
+    // 2. argv-only engines stay strictly under CLI_ARGV_FALLBACK_MAX_BYTES, while stdin-capable engines keep rich context
+    const hugePrompt = [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "远程会话长文本记录：".repeat(7_000) }],
+      },
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "已完成多轮远程构建与调试输出：".repeat(7_000) }],
+      },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "Summarize the conversation above into ## Objective." }],
+      },
+    ]
+
+    const cursorPrompt = buildStatelessNonPrimaryPrompt(hugePrompt, "compaction", "cursor")
+    expect(Buffer.byteLength(cursorPrompt, "utf8")).toBeLessThanOrEqual(CLI_ARGV_FALLBACK_MAX_BYTES)
+    expect(cursorPrompt).not.toContain("\uFFFD")
+
+    const agyPrompt = buildStatelessNonPrimaryPrompt(hugePrompt, "compaction", "agy")
+    expect(Buffer.byteLength(agyPrompt, "utf8")).toBeGreaterThan(150_000)
+    expect(Buffer.byteLength(agyPrompt, "utf8")).toBeGreaterThan(CLI_INLINE_PROMPT_MAX_BYTES)
+
+    // 3. End-to-end subprocess check: agy/gpt-oss-120b receives >150KB compaction prompt via stdin NDJSON with zero large argv
+    const tmpHome = fsSync.mkdtempSync(path.join(os.tmpdir(), "pigu-agy-e2big-"))
+    const prevTestHome = process.env.OPENCODE_TEST_HOME
+    process.env.OPENCODE_TEST_HOME = tmpHome
+    try {
+      const binDir = path.join(tmpHome, ".local", "bin")
+      const captureFile = path.join(tmpHome, "stdin-capture.json")
+      fsSync.mkdirSync(binDir, { recursive: true })
+
+      const runnerJs = path.join(tmpHome, "fake-agy-stdin.js")
+      fsSync.writeFileSync(
+        runnerJs,
+        [
+          'const fs = require("node:fs");',
+          `const captureFile = ${JSON.stringify(captureFile)};`,
+          "const args = process.argv.slice(2);",
+          "const chunks = [];",
+          "process.stdin.on('data', (chunk) => chunks.push(chunk));",
+          "process.stdin.on('end', () => {",
+          "  const stdinText = Buffer.concat(chunks).toString('utf8');",
+          "  fs.writeFileSync(captureFile, JSON.stringify({ args, stdinBytes: Buffer.byteLength(stdinText, 'utf8'), firstLine: stdinText.trim() }), 'utf8');",
+          "  const convId = 'd4f11902-9a31-41e4-b78c-1a2b3c4d5e6f';",
+          "  process.stdout.write(JSON.stringify({ event: 'init', init: { conversation_id: convId } }) + '\\n');",
+          "  process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', text_delta: '## Objective\\n- Compacted remote session safely via stdin\\n' } }) + '\\n');",
+          "  process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: convId, response: '## Objective\\n- Compacted remote session safely via stdin\\n' } }) + '\\n');",
+          "});",
+        ].join("\n"),
+        "utf8",
+      )
+
+      if (process.platform === "win32") {
+        fsSync.writeFileSync(
+          path.join(binDir, "agy.cmd"),
+          `@echo off\r\n"${process.execPath}" "${runnerJs}" %*\r\n`,
+          "utf8",
+        )
+      }
+      if (process.platform !== "win32") {
+        const shPath = path.join(binDir, "agy")
+        fsSync.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${runnerJs}" "$@"\n`, "utf8")
+        fsSync.chmodSync(shPath, 0o755)
+      }
+
+      const model = new LocalLanguageModel(
+        "agy/gpt-oss-120b",
+        async () => ({}),
+        async () => undefined,
+        tmpHome,
+      )
+
+      const { stream } = await model.doStream({
+        prompt: hugePrompt,
+        headers: {
+          "x-opencode-request-kind": "compaction",
+          "x-opencode-session-id": "ses_remote_compact",
+          "x-pigu-session-cwd": tmpHome,
+        },
+      })
+
+      const reader = stream.getReader()
+      const parts = []
+      while (true) {
+        const step = await reader.read()
+        if (step.done) break
+        parts.push(step.value)
+      }
+
+      const captured = JSON.parse(fsSync.readFileSync(captureFile, "utf8")) as {
+        args: string[]
+        stdinBytes: number
+        firstLine: string
+      }
+
+      expect(captured.args).toContain("--input-format")
+      expect(captured.args).toContain("stream-json")
+      expect(captured.args).not.toContain("-p")
+      expect(captured.args).not.toContain("--effort")
+      expect(Math.max(...captured.args.map((arg) => Buffer.byteLength(arg, "utf8")))).toBeLessThan(128)
+      expect(captured.stdinBytes).toBeGreaterThan(150_000)
+
+      const parsedStdin = JSON.parse(captured.firstLine) as {
+        event: string
+        message: { content: string }
+      }
+      expect(parsedStdin.event).toBe("user")
+      expect(parsedStdin.message.content).toContain("<conversation_to_summarize>")
+
+      const summaryOut = parts
+        .flatMap((part) => (part.type === "text-delta" ? [part.delta] : []))
+        .join("")
+      expect(summaryOut).toContain("## Objective")
+    } finally {
+      if (prevTestHome === undefined) delete process.env.OPENCODE_TEST_HOME
+      if (prevTestHome !== undefined) process.env.OPENCODE_TEST_HOME = prevTestHome
+      fsSync.rmSync(tmpHome, { recursive: true, force: true })
     }
   })
 })

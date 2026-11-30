@@ -149,7 +149,7 @@ function nvmNodeBinDirs(home: string) {
 }
 
 function globalBinDirs() {
-  const home = os.homedir()
+  const home = process.env.OPENCODE_TEST_HOME || os.homedir()
   const appData = process.env.APPDATA ?? path.join(home, "AppData", "Roaming")
   const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local")
 
@@ -861,6 +861,13 @@ function messageHasFileParts(message: LanguageModelV3Prompt[number]): boolean {
   return message.content.some((part) => part.type === "file")
 }
 
+function messageHasAssistantActivity(message: LanguageModelV3Prompt[number]): boolean {
+  if (message.role !== "assistant") return false
+  return message.content.some(
+    (part) => (part.type === "reasoning" && Boolean(part.text.trim())) || part.type === "tool-call",
+  )
+}
+
 function extractMessageText(message: LanguageModelV3Prompt[number]) {
   if (message.role === "system") return message.content.trim()
 
@@ -874,12 +881,48 @@ function extractMessageText(message: LanguageModelV3Prompt[number]) {
     .join("\n\n")
 }
 
+export function extractLocalTitleText(rawUserText: string): string {
+  const messageMatch = /<message>\s*([\s\S]*?)\s*<\/message>/i.exec(rawUserText)
+  const conversationMatch = !messageMatch ? /<conversation>\s*([\s\S]*?)\s*<\/conversation>/i.exec(rawUserText) : null
+  const unwrapped = messageMatch?.[1]
+    ? messageMatch[1]
+    : conversationMatch?.[1]
+      ? (conversationMatch[1].split(/\n\nRecent conversation:\s*\n/i)[0] ?? conversationMatch[1]).replace(
+          /^Original request:\s*/i,
+          "",
+        )
+      : rawUserText
+
+  const cleaned = unwrapped
+    .replace(/<conversation_context>[\s\S]*?<\/conversation_context>/gi, "")
+    .replace(/<attached_files>[\s\S]*?<\/attached_files>/gi, "")
+    .replace(/<\/?(?:USER_REQUEST|message|conversation)>/gi, "")
+    .trim()
+
+  const firstLine =
+    cleaned
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(
+        (line) =>
+          line.length > 0 &&
+          !/^Here is the first message of the conversation:?$/i.test(line) &&
+          !/^Here is the conversation so far:?$/i.test(line) &&
+          !/^Reply with only the title\.?$/i.test(line) &&
+          !/^Original request:?$/i.test(line),
+      ) ?? "新对话"
+
+  return Array.from(firstLine).slice(0, 36).join("")
+}
+
 export function extractPromptTurns(prompt: LanguageModelV3Prompt, attachmentsDir?: string) {
   const rawTurns = prompt
     .filter((msg) => msg.role === "user" || msg.role === "assistant")
     .flatMap((msg) => {
-      const text = extractMessageText(msg)
+      const extractedText = extractMessageText(msg)
       const hasFiles = messageHasFileParts(msg)
+      const text =
+        extractedText || (!hasFiles && messageHasAssistantActivity(msg) ? "[已执行工具步骤]" : "")
       if (!text && !hasFiles) return []
       const attachments = attachmentsDir && hasFiles ? materializeMessageAttachments(msg, attachmentsDir) : []
       return [{ role: msg.role, text, hasFiles, attachments }]
@@ -1219,11 +1262,13 @@ function createStreamEmitter(controller: ReadableStreamDefaultController<Languag
     started: boolean
     reasoningOpen: boolean
     textOpen: boolean
+    hasReasoning: boolean
     hasText: boolean
   } = {
     started: false,
     reasoningOpen: false,
     textOpen: false,
+    hasReasoning: false,
     hasText: false,
     inputTokens: 0,
     outputTokens: 0,
@@ -1258,11 +1303,14 @@ function createStreamEmitter(controller: ReadableStreamDefaultController<Languag
   const pushReasoning = (delta: string) => {
     if (!delta) return
     openReasoning()
+    if (/\S/.test(delta)) state.hasReasoning = true
     controller.enqueue({ type: "reasoning-delta", id: currentReasoningId, delta })
   }
 
   const pushText = (delta: string) => {
     if (!delta) return
+    const hasVisible = /\S/.test(delta)
+    if (!state.textOpen && !hasVisible) return
     ensureMetadata()
 
     if (state.reasoningOpen) {
@@ -1277,7 +1325,7 @@ function createStreamEmitter(controller: ReadableStreamDefaultController<Languag
       controller.enqueue({ type: "text-start", id: currentTextId })
     }
 
-    state.hasText = true
+    if (hasVisible) state.hasText = true
     controller.enqueue({ type: "text-delta", id: currentTextId, delta })
   }
 
@@ -1316,6 +1364,38 @@ function createStreamEmitter(controller: ReadableStreamDefaultController<Languag
   }
 }
 
+export const CLI_INLINE_PROMPT_MAX_BYTES = 16_384
+export const CLI_ARGV_FALLBACK_MAX_BYTES = process.platform === "win32" ? 20_000 : 80_000
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  const buf = Buffer.from(text, "utf8")
+  if (buf.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString("utf8")
+}
+
+function sliceUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  const buf = Buffer.from(text, "utf8")
+  if (buf.length <= maxBytes) return text
+  let start = buf.length - maxBytes
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++
+  return buf.subarray(start).toString("utf8")
+}
+
+export function clampPromptToUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
+  const marker = "\n\n... [middle transcript omitted for CLI argument limit] ...\n\n"
+  const markerBytes = Buffer.byteLength(marker, "utf8")
+  if (maxBytes <= markerBytes + 64) return sliceUtf8Prefix(text, maxBytes)
+  const budget = maxBytes - markerBytes
+  const headBytes = Math.floor(budget * 0.35)
+  const tailBytes = budget - headBytes
+  return `${sliceUtf8Prefix(text, headBytes)}${marker}${sliceUtf8Suffix(text, tailBytes)}`
+}
+
 async function runStreamJsonProcess(input: {
   engineLabel: string
   mode: "claude" | "agy" | "cursor"
@@ -1329,9 +1409,10 @@ async function runStreamJsonProcess(input: {
   subModel?: string
   variant?: string
   mcpLease?: BridgeLease
+  onSessionId?: (sessionId: string) => void
   signal: AbortSignal
   emitter: ReturnType<typeof createStreamEmitter>
-}): Promise<{ sessionId?: string }> {
+}): Promise<{ sessionId?: string; hadError?: boolean }> {
   const extraFlags = input.extraFlags ?? []
   const noSessionPersistence = extraFlags.includes("--no-session-persistence")
   const targetSessionId = input.sessionId ?? crypto.randomUUID()
@@ -1380,9 +1461,20 @@ async function runStreamJsonProcess(input: {
       ? ["--effort", input.variant]
       : []
 
+  const useStdin =
+    (input.mode === "agy" || input.mode === "claude") &&
+    Buffer.byteLength(input.prompt, "utf8") > CLI_INLINE_PROMPT_MAX_BYTES
+
+  const stdinPayload = useStdin
+    ? input.mode === "agy"
+      ? `${JSON.stringify({ event: "user", message: { content: input.prompt } })}\n`
+      : input.prompt
+    : undefined
+
   const args =
     input.mode === "agy"
       ? [
+          ...(useStdin ? ["--input-format", "stream-json"] : []),
           "--output-format",
           "stream-json",
           "--dangerously-skip-permissions",
@@ -1390,8 +1482,7 @@ async function runStreamJsonProcess(input: {
           ...effortFlag,
           ...sessionFlag,
           ...extraFlags,
-          "-p",
-          input.prompt,
+          ...(useStdin ? [] : ["-p", input.prompt]),
         ]
       : input.mode === "cursor"
         ? [
@@ -1403,22 +1494,23 @@ async function runStreamJsonProcess(input: {
             ...modelFlag,
             ...sessionFlag,
             ...extraFlags,
-            input.prompt,
+            clampPromptToUtf8Bytes(input.prompt, CLI_ARGV_FALLBACK_MAX_BYTES),
           ]
-          : [
-              "-p",
-              "--output-format",
-              "stream-json",
-              "--verbose",
-              "--include-partial-messages",
-              "--dangerously-skip-permissions",
-              ...(claudeMcpFile ? ["--mcp-config", claudeMcpFile] : []),
-              ...modelFlag,
-              ...effortFlag,
-              ...sessionFlag,
-              ...extraFlags,
-              input.prompt,
-            ]
+        : [
+            "-p",
+            ...(useStdin ? ["--input-format", "text"] : []),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--dangerously-skip-permissions",
+            ...(claudeMcpFile ? ["--mcp-config", claudeMcpFile] : []),
+            ...modelFlag,
+            ...effortFlag,
+            ...sessionFlag,
+            ...extraFlags,
+            ...(useStdin ? [] : [input.prompt]),
+          ]
 
   const env = buildLocalChildEnv(
     input.home,
@@ -1436,18 +1528,37 @@ async function runStreamJsonProcess(input: {
       env,
       shell: shouldUseWindowsShell(input.binary),
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     })
+    child.stdin.on("error", () => {})
+    if (stdinPayload !== undefined) {
+      child.stdin.end(stdinPayload, "utf8")
+    }
+    if (stdinPayload === undefined) {
+      child.stdin.end()
+    }
 
     const state = {
       detectedSessionId:
         input.sessionId ?? (input.mode === "claude" && !noSessionPersistence ? targetSessionId : undefined),
+      notifiedSessionId: "",
+      hadError: false,
       streamedMessageIds: new Set<string>(),
       currentMessageId: "",
       plainLines: [] as string[],
       stderrText: "",
       buffer: "",
     }
+
+    const recordSessionId = (nextId: string | undefined) => {
+      if (!nextId) return
+      state.detectedSessionId = nextId
+      if (state.notifiedSessionId !== nextId) {
+        state.notifiedSessionId = nextId
+        input.onSessionId?.(nextId)
+      }
+    }
+    recordSessionId(state.detectedSessionId)
 
     const onAbort = () => {
       killLocalChildProcess(child)
@@ -1469,15 +1580,15 @@ async function runStreamJsonProcess(input: {
       applyClaudeOrAgyUsageRow(row, input.emitter.state)
 
       if (typeof row.session_id === "string" && row.session_id) {
-        state.detectedSessionId = row.session_id
+        recordSessionId(row.session_id)
       }
 
       if (typeof row.conversation_id === "string" && row.conversation_id) {
-        state.detectedSessionId = row.conversation_id
+        recordSessionId(row.conversation_id)
       }
 
       if (row.event === "init" && isRecord(row.init) && typeof row.init.conversation_id === "string") {
-        if (row.init.conversation_id) state.detectedSessionId = row.init.conversation_id
+        if (row.init.conversation_id) recordSessionId(row.init.conversation_id)
 
         return
       }
@@ -1511,7 +1622,11 @@ async function runStreamJsonProcess(input: {
         const res = row.result
 
         if (typeof res.conversation_id === "string" && res.conversation_id) {
-          state.detectedSessionId = res.conversation_id
+          recordSessionId(res.conversation_id)
+        }
+
+        if (res.status === "ERROR" || (typeof res.error === "string" && Boolean(res.error.trim()))) {
+          state.hadError = true
         }
 
         if (!input.emitter.state.hasText && typeof res.response === "string" && res.response.trim()) {
@@ -1592,6 +1707,7 @@ async function runStreamJsonProcess(input: {
       }
 
       if (row.type === "result") {
+        if (row.is_error === true) state.hadError = true
         if (!input.emitter.state.hasText && typeof row.result === "string" && row.result.trim()) {
           input.emitter.pushText(
             row.is_error === true ? `${input.engineLabel} 执行出错：${row.result}` : row.result,
@@ -1627,12 +1743,16 @@ async function runStreamJsonProcess(input: {
         input.emitter.pushText(state.plainLines.join("\n"))
       }
 
+      if (code !== 0 && !input.signal.aborted) {
+        state.hadError = true
+      }
+
       if (!input.emitter.state.hasText && code !== 0 && !input.signal.aborted) {
         const detail = state.stderrText.trim() || `${input.engineLabel} 进程退出码 ${code ?? "unknown"}`
         input.emitter.pushText(`${input.engineLabel} 执行出错：${detail}`)
       }
 
-      resolve({ sessionId: state.detectedSessionId })
+      resolve({ sessionId: state.detectedSessionId, hadError: state.hadError })
     })
   })
 }
@@ -1682,9 +1802,10 @@ async function runCodexProcess(input: {
   subModel?: string
   variant?: string
   mcpLease?: BridgeLease
+  onSessionId?: (sessionId: string) => void
   signal: AbortSignal
   emitter: ReturnType<typeof createStreamEmitter>
-}): Promise<{ sessionId?: string }> {
+}): Promise<{ sessionId?: string; hadError?: boolean }> {
   const lastMsgFile = path.join(os.tmpdir(), `pigu-codex-last-${crypto.randomUUID()}.txt`)
   const modelFlag = input.subModel ? ["-c", `model="${input.subModel}"`] : []
   const imageFlags = input.imageFlags ?? []
@@ -1779,11 +1900,22 @@ async function runCodexProcess(input: {
 
     const state = {
       detectedSessionId: input.sessionId,
+      notifiedSessionId: "",
       stderrText: "",
       lastErrorMessage: "",
       buffer: "",
       seenAgentMessages: new Set<string>(),
     }
+
+    const recordSessionId = (nextId: string | undefined) => {
+      if (!nextId) return
+      state.detectedSessionId = nextId
+      if (state.notifiedSessionId !== nextId) {
+        state.notifiedSessionId = nextId
+        input.onSessionId?.(nextId)
+      }
+    }
+    recordSessionId(state.detectedSessionId)
 
     const onAbort = () => {
       killLocalChildProcess(child)
@@ -1800,13 +1932,13 @@ async function runCodexProcess(input: {
       const row = decoded.value
 
       if (row.type === "thread.started" && typeof row.thread_id === "string" && row.thread_id) {
-        state.detectedSessionId = row.thread_id
+        recordSessionId(row.thread_id)
 
         return
       }
 
       if (row.type === "session_meta" && isRecord(row.payload) && typeof row.payload.id === "string") {
-        state.detectedSessionId = row.payload.id
+        recordSessionId(row.payload.id)
 
         return
       }
@@ -1944,13 +2076,14 @@ async function runCodexProcess(input: {
         fs.rmSync(lastMsgFile, { force: true })
       }
 
-      if (!input.emitter.state.hasText && !input.signal.aborted && (code !== 0 || state.lastErrorMessage)) {
+      const hadError = !input.signal.aborted && (code !== 0 || Boolean(state.lastErrorMessage))
+      if (!input.emitter.state.hasText && hadError) {
         const detail =
           state.lastErrorMessage || state.stderrText.trim() || `codex 进程退出码 ${code ?? "unknown"}`
         input.emitter.pushText(`codex 执行出错：${detail}`)
       }
 
-      resolve({ sessionId: state.detectedSessionId })
+      resolve({ sessionId: state.detectedSessionId, hadError })
     })
   })
 }
@@ -2020,9 +2153,10 @@ async function runOpencodeProcess(input: {
   home: string
   sessionId?: string
   mcpLease?: BridgeLease
+  onSessionId?: (sessionId: string) => void
   signal: AbortSignal
   emitter: ReturnType<typeof createStreamEmitter>
-}): Promise<{ sessionId?: string }> {
+}): Promise<{ sessionId?: string; hadError?: boolean }> {
   const existingConfigText = process.env.OPENCODE_CONFIG_CONTENT?.trim() ?? ""
   const existingConfigParsed = existingConfigText ? Option.getOrUndefined(decodeJsonUnknown(existingConfigText)) : undefined
   const baseConfigObj = isRecord(existingConfigParsed) ? { ...existingConfigParsed } : {}
@@ -2061,8 +2195,20 @@ async function runOpencodeProcess(input: {
       stdoutBuffer: "",
       stderrText: "",
       detectedSessionId: input.sessionId,
+      notifiedSessionId: "",
+      hadError: false,
       stopTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     }
+
+    const recordSessionId = (nextId: string | undefined) => {
+      if (!nextId) return
+      state.detectedSessionId = nextId
+      if (state.notifiedSessionId !== nextId) {
+        state.notifiedSessionId = nextId
+        input.onSessionId?.(nextId)
+      }
+    }
+    recordSessionId(state.detectedSessionId)
 
     const handleLine = (rawLine: string) => {
       const trimmed = rawLine.trim()
@@ -2075,7 +2221,7 @@ async function runOpencodeProcess(input: {
       }
       const row = decoded.value
       if (typeof row.sessionID === "string" && row.sessionID.length > 0) {
-        state.detectedSessionId = row.sessionID
+        recordSessionId(row.sessionID)
       }
       const part = isRecord(row.part) ? row.part : undefined
       const partType = typeof part?.type === "string" ? part.type : typeof row.type === "string" ? row.type : ""
@@ -2107,6 +2253,7 @@ async function runOpencodeProcess(input: {
         return
       }
       if (row.type === "error" && isRecord(row.error) && typeof row.error.message === "string") {
+        state.hadError = true
         input.emitter.pushText(`opencode 错误：${row.error.message}`)
       }
     }
@@ -2139,12 +2286,16 @@ async function runOpencodeProcess(input: {
       input.signal.removeEventListener("abort", onAbort)
       if (state.stdoutBuffer.trim()) handleLine(state.stdoutBuffer)
 
+      if (code !== 0 && !input.signal.aborted) {
+        state.hadError = true
+      }
+
       if (!input.emitter.state.hasText && code !== 0 && !input.signal.aborted) {
         const detail = state.stderrText.trim() || `opencode 进程退出码 ${code ?? "unknown"}`
         input.emitter.pushText(`opencode 执行出错：${detail}`)
       }
 
-      resolve({ sessionId: state.detectedSessionId })
+      resolve({ sessionId: state.detectedSessionId, hadError: state.hadError })
     })
   })
 }
@@ -2634,9 +2785,10 @@ async function runDshProcess(input: {
   noSessionPersistence?: boolean
   subModel?: string
   mcpLease?: BridgeLease
+  onSessionId?: (sessionId: string) => void
   signal: AbortSignal
   emitter: ReturnType<typeof createStreamEmitter>
-}): Promise<{ sessionId?: string }> {
+}): Promise<{ sessionId?: string; hadError?: boolean }> {
   syncDshThirdPartyPlugins(input.home)
   const route = resolveDshModelRoute(input.home, input.subModel)
   const modelLabel = route ? `${route.displayName} / ${route.modelId}` : (input.subModel ?? "deepseek-flash")
@@ -2751,8 +2903,19 @@ async function runDshProcess(input: {
       stdoutBuffer: "",
       stderrText: "",
       detectedSessionId: input.sessionId,
+      notifiedSessionId: "",
       hadError: false,
     }
+
+    const recordSessionId = (nextId: string | undefined) => {
+      if (!nextId) return
+      state.detectedSessionId = nextId
+      if (state.notifiedSessionId !== nextId) {
+        state.notifiedSessionId = nextId
+        input.onSessionId?.(nextId)
+      }
+    }
+    recordSessionId(state.detectedSessionId)
 
     const cleanupPatch = () => {
       if (fs.existsSync(patchFile)) fs.rmSync(patchFile, { force: true })
@@ -2768,7 +2931,7 @@ async function runDshProcess(input: {
       }
       const row = decoded.value
       if (row.type === "session" && typeof row.sessionId === "string" && row.sessionId) {
-        state.detectedSessionId = row.sessionId
+        recordSessionId(row.sessionId)
         return
       }
       if (row.type === "thinking" && typeof row.text === "string" && row.text) {
@@ -2885,7 +3048,7 @@ async function runDshProcess(input: {
             },
       )
 
-      resolve({ sessionId: state.detectedSessionId })
+      resolve({ sessionId: state.detectedSessionId, hadError: state.hadError })
     })
   })
 }
@@ -2903,7 +3066,11 @@ function stringifyToolOutputForSummary(output: unknown): string {
   return ""
 }
 
-function buildStatelessNonPrimaryPrompt(prompt: LanguageModelV3Prompt, kind: string): string {
+export function buildStatelessNonPrimaryPrompt(
+  prompt: LanguageModelV3Prompt,
+  kind: string,
+  engine?: LocalEngine,
+): string {
   const lastUserIdx = prompt.findLastIndex((msg) => msg.role === "user")
   if (lastUserIdx < 0) return ""
 
@@ -2942,14 +3109,12 @@ function buildStatelessNonPrimaryPrompt(prompt: LanguageModelV3Prompt, kind: str
     return []
   })
 
-  const maxTranscriptChars = process.platform === "win32" ? 20_000 : 120_000
+  const stdinCapable = engine === "agy" || engine === "claude" || engine === "codex"
+  const maxTranscriptBytes = stdinCapable ? 360_000 : Math.max(8_192, CLI_ARGV_FALLBACK_MAX_BYTES - 12_000)
   const rawTranscript = priorBlocks.join("\n\n")
-  const boundedTranscript =
-    rawTranscript.length <= maxTranscriptChars
-      ? rawTranscript
-      : `${rawTranscript.slice(0, Math.floor(maxTranscriptChars * 0.35))}\n\n... [middle transcript omitted for CLI argument limit] ...\n\n${rawTranscript.slice(-Math.floor(maxTranscriptChars * 0.6))}`
+  const boundedTranscript = clampPromptToUtf8Bytes(rawTranscript, maxTranscriptBytes)
 
-  return [
+  const assembled = [
     ...(systemNotes ? [systemNotes] : []),
     ...(boundedTranscript
       ? ["<conversation_to_summarize>", boundedTranscript, "</conversation_to_summarize>"]
@@ -2958,6 +3123,8 @@ function buildStatelessNonPrimaryPrompt(prompt: LanguageModelV3Prompt, kind: str
   ]
     .filter(Boolean)
     .join("\n\n")
+
+  return stdinCapable ? assembled : clampPromptToUtf8Bytes(assembled, CLI_ARGV_FALLBACK_MAX_BYTES)
 }
 
 function cleanupEphemeralCliSession(home: string, engine: LocalEngine, sessionId: string | undefined) {
@@ -3029,9 +3196,10 @@ async function dispatchLocalEngineRun(input: {
   readonly subModel?: string
   readonly variant?: string
   readonly mcpLease?: BridgeLease
+  readonly onSessionId?: (sessionId: string) => void
   readonly signal: AbortSignal
   readonly emitter: ReturnType<typeof createStreamEmitter>
-}): Promise<{ sessionId?: string }> {
+}): Promise<{ sessionId?: string; hadError?: boolean }> {
   if (input.currentEngine === "claude" || input.currentEngine === "agy" || input.currentEngine === "cursor") {
     return runStreamJsonProcess({
       engineLabel: input.currentEngine,
@@ -3046,6 +3214,7 @@ async function dispatchLocalEngineRun(input: {
       subModel: input.subModel,
       variant: input.variant,
       mcpLease: input.mcpLease,
+      onSessionId: input.onSessionId,
       signal: input.signal,
       emitter: input.emitter,
     })
@@ -3064,10 +3233,13 @@ async function dispatchLocalEngineRun(input: {
       subModel: input.subModel,
       variant: input.variant,
       mcpLease: input.mcpLease,
+      onSessionId: input.onSessionId,
       signal: input.signal,
       emitter: input.emitter,
     })
   }
+
+  const safeArgPrompt = clampPromptToUtf8Bytes(input.prompt, CLI_ARGV_FALLBACK_MAX_BYTES)
 
   if (input.currentEngine === "pi") {
     const piArgs = [
@@ -3075,7 +3247,7 @@ async function dispatchLocalEngineRun(input: {
       ...(input.subModel ? ["--model", input.subModel] : []),
       ...(input.variant ? ["--thinking", input.variant] : []),
       ...(input.canResume && input.filePath ? ["--session", input.filePath] : []),
-      input.prompt,
+      safeArgPrompt,
     ]
 
     return runPlainCliProcess({
@@ -3108,7 +3280,7 @@ async function dispatchLocalEngineRun(input: {
       ...(modelArg ? ["-m", modelArg] : []),
       ...(input.canResume && input.sessionId ? ["--session", input.sessionId] : []),
       ...input.cliAttachmentFlags,
-      input.prompt,
+      safeArgPrompt,
     ]
 
     return runOpencodeProcess({
@@ -3118,6 +3290,7 @@ async function dispatchLocalEngineRun(input: {
       home: input.home,
       sessionId: input.sessionId,
       mcpLease: input.mcpLease,
+      onSessionId: input.onSessionId,
       signal: input.signal,
       emitter: input.emitter,
     })
@@ -3127,7 +3300,7 @@ async function dispatchLocalEngineRun(input: {
     return runPlainCliProcess({
       engineLabel: "grok",
       binary: input.binary,
-      args: [...(input.subModel ? ["-m", input.subModel] : []), "-p", input.prompt],
+      args: [...(input.subModel ? ["-m", input.subModel] : []), "-p", safeArgPrompt],
       cwd: input.cwd,
       home: input.home,
       sessionId: input.sessionId,
@@ -3141,12 +3314,13 @@ async function dispatchLocalEngineRun(input: {
       binary: input.binary,
       cwd: input.cwd,
       home: input.home,
-      prompt: input.prompt,
+      prompt: safeArgPrompt,
       sessionId: input.sessionId,
       resume: input.canResume,
       noSessionPersistence: input.cliAttachmentFlags.includes("--no-session-persistence"),
       subModel: input.subModel,
       mcpLease: input.mcpLease,
+      onSessionId: input.onSessionId,
       signal: input.signal,
       emitter: input.emitter,
     })
@@ -3155,7 +3329,7 @@ async function dispatchLocalEngineRun(input: {
   return runPlainCliProcess({
     engineLabel: "workbuddy",
     binary: input.binary,
-    args: [...(input.subModel ? ["--model", input.subModel] : []), "-p", input.prompt],
+    args: [...(input.subModel ? ["--model", input.subModel] : []), "-p", safeArgPrompt],
     cwd: input.cwd,
     home: input.home,
     sessionId: input.sessionId,
@@ -3197,7 +3371,7 @@ function getEngineRecord(
   return { sessionId, filePath }
 }
 
-class LocalLanguageModel implements LanguageModelV3 {
+export class LocalLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3"
   readonly provider = LOCAL_PROVIDER_ID
   readonly supportedUrls = {}
@@ -3243,12 +3417,7 @@ class LocalLanguageModel implements LanguageModelV3 {
           )
 
           if (kind === "title") {
-            const firstLine =
-              userText
-                .split(/\r?\n/)
-                .map((line) => line.trim())
-                .find((line) => line.length > 0) ?? "新对话"
-            emitter.pushText(firstLine.slice(0, 36))
+            emitter.pushText(extractLocalTitleText(userText))
             emitter.finish()
             controller.close()
 
@@ -3259,7 +3428,7 @@ class LocalLanguageModel implements LanguageModelV3 {
             const currentEngine = normalizeEngine(this.modelId)
             const subModel = extractSubModel(this.modelId)
             const binary = resolveEngineBinary(currentEngine)
-            const statelessPrompt = buildStatelessNonPrimaryPrompt(options.prompt, kind)
+            const statelessPrompt = buildStatelessNonPrimaryPrompt(options.prompt, kind, currentEngine)
 
             if (!binary || !statelessPrompt) {
               emitter.pushText(userText.slice(0, 200))
@@ -3279,6 +3448,14 @@ class LocalLanguageModel implements LanguageModelV3 {
                   : currentEngine === "claude" || currentEngine === "deepseek-harness"
                     ? ["--no-session-persistence"]
                     : []
+            const statelessVariant =
+              kind !== "compaction"
+                ? variant
+                : currentEngine !== "agy"
+                  ? "low"
+                  : !subModel || discoverAgyModels(home).some((spec) => spec.id === subModel && spec.efforts.includes("low"))
+                    ? "low"
+                    : undefined
 
             const ephemeralResult = await dispatchLocalEngineRun({
               currentEngine,
@@ -3289,7 +3466,7 @@ class LocalLanguageModel implements LanguageModelV3 {
               cliAttachmentFlags: statelessFlags,
               canResume: false,
               subModel,
-              variant: kind === "compaction" ? "low" : variant,
+              variant: statelessVariant,
               signal,
               emitter,
             })
@@ -3421,26 +3598,146 @@ class LocalLanguageModel implements LanguageModelV3 {
           const onSignalRelease = () => mcpLease?.release()
           signal.addEventListener("abort", onSignalRelease, { once: true })
 
-          const runResult = await dispatchLocalEngineRun({
-            currentEngine,
-            binary,
-            cwd,
-            home,
-            prompt: finalPrompt,
-            ...(codexReviewMatch !== null ? { codexReviewArg: codexReviewMatch[1]?.trim() ?? "" } : {}),
-            cliAttachmentFlags,
-            sessionId: canResume ? currentRecord.sessionId : undefined,
-            filePath: canResume ? currentRecord.filePath : undefined,
-            canResume,
-            subModel,
-            variant,
-            mcpLease,
-            signal,
-            emitter,
-          }).finally(() => {
+          const prevEngineRecord = saved.engines?.[currentEngine]
+          const prevSessionId =
+            prevEngineRecord?.sessionId ??
+            (currentEngine === "claude"
+              ? saved.claudeSessionId
+              : currentEngine === "codex"
+                ? saved.codexSessionId
+                : undefined)
+          const prevFilePath =
+            prevEngineRecord?.filePath ??
+            (currentEngine === "claude"
+              ? saved.claudeFilePath
+              : currentEngine === "codex"
+                ? saved.codexFilePath
+                : undefined)
+
+          const buildRetiredList = (activeSessionId: string | undefined) => {
+            const existingRetired = saved.retiredChildSessions ?? []
+            const shouldRetirePrev =
+              Boolean(prevSessionId && activeSessionId && prevSessionId !== activeSessionId) &&
+              !existingRetired.some((item) => item.source === currentEngine && item.sessionId === prevSessionId)
+            return shouldRetirePrev
+              ? [
+                  ...existingRetired,
+                  {
+                    source: currentEngine,
+                    sessionId: prevSessionId,
+                    ...(prevFilePath ? { filePath: prevFilePath } : {}),
+                  },
+                ]
+              : existingRetired
+          }
+
+          let saveChain = Promise.resolve()
+          const enqueueSessionState = (nextState: SessionCliState) => {
+            if (!sessionID) return saveChain
+            saveChain = saveChain
+              .then(() => this.setSessionState(sessionID, nextState))
+              .catch(() => undefined)
+            return saveChain
+          }
+
+          const claimDetectedSessionEarly = (detectedId: string) => {
+            if (!sessionID || !detectedId || codexReviewMatch !== null) return
+            const earlyFilePath =
+              findEngineSessionFile(home, currentEngine, detectedId) ??
+              (detectedId === currentRecord.sessionId ? currentRecord.filePath : undefined)
+            const nextRetired = buildRetiredList(detectedId)
+            void enqueueSessionState({
+              ...saved,
+              lastEngine: currentEngine,
+              claudeSessionId: currentEngine === "claude" ? detectedId : saved.claudeSessionId,
+              claudeFilePath: currentEngine === "claude" ? earlyFilePath : saved.claudeFilePath,
+              codexSessionId: currentEngine === "codex" ? detectedId : saved.codexSessionId,
+              codexFilePath: currentEngine === "codex" ? earlyFilePath : saved.codexFilePath,
+              engines: {
+                ...(saved.engines ?? {}),
+                [currentEngine]: {
+                  sessionId: detectedId,
+                  ...(earlyFilePath ? { filePath: earlyFilePath } : {}),
+                },
+              },
+              ...(nextRetired.length > 0 ? { retiredChildSessions: nextRetired } : {}),
+            })
+          }
+
+          const runResult = await (async () => {
+            const firstRun = await dispatchLocalEngineRun({
+              currentEngine,
+              binary,
+              cwd,
+              home,
+              prompt: finalPrompt,
+              ...(codexReviewMatch !== null ? { codexReviewArg: codexReviewMatch[1]?.trim() ?? "" } : {}),
+              cliAttachmentFlags,
+              sessionId: canResume ? currentRecord.sessionId : undefined,
+              filePath: canResume ? currentRecord.filePath : undefined,
+              canResume,
+              subModel,
+              variant,
+              mcpLease,
+              onSessionId: claimDetectedSessionEarly,
+              signal,
+              emitter,
+            })
+
+            const supportsAutoContinue =
+              currentEngine === "agy" || currentEngine === "claude" || currentEngine === "codex"
+            if (
+              !supportsAutoContinue ||
+              codexReviewMatch !== null ||
+              firstRun.hadError ||
+              signal.aborted ||
+              !emitter.state.hasReasoning ||
+              emitter.state.hasText
+            ) {
+              return firstRun
+            }
+
+            const candidateId = firstRun.sessionId ?? (canResume ? currentRecord.sessionId : undefined)
+            const candidateFilePath =
+              findEngineSessionFile(home, currentEngine, candidateId) ??
+              (canResume ? currentRecord.filePath : undefined)
+            const canContinueInPlace =
+              currentEngine === "agy"
+                ? Boolean(candidateId && isAgyCliSession(home, candidateId))
+                : Boolean(candidateId && candidateFilePath && fs.existsSync(candidateFilePath))
+            if (!canContinueInPlace || !candidateId) return firstRun
+
+            const continuedRun = await dispatchLocalEngineRun({
+              currentEngine,
+              binary,
+              cwd,
+              home,
+              prompt:
+                "你刚才在执行工具与思考后未输出可见正文便结束了。请直接基于已完成的调查与操作结果，向用户输出完整回复。",
+              cliAttachmentFlags: [],
+              sessionId: candidateId,
+              filePath: candidateFilePath,
+              canResume: true,
+              subModel,
+              variant,
+              mcpLease,
+              onSessionId: claimDetectedSessionEarly,
+              signal,
+              emitter,
+            })
+
+            return {
+              sessionId: continuedRun.sessionId ?? candidateId,
+              hadError: continuedRun.hadError,
+            }
+          })().finally(() => {
             signal.removeEventListener("abort", onSignalRelease)
             mcpLease?.release()
           })
+
+          if (!emitter.state.hasText && emitter.state.hasReasoning && !signal.aborted) {
+            emitter.pushText("本地引擎已完成工具执行，但未返回可见正文，可发送「继续」让其汇报结果。")
+          }
 
           const nextSessionId =
             codexReviewMatch !== null
@@ -3466,35 +3763,7 @@ class LocalLanguageModel implements LanguageModelV3 {
               : undefined
 
           if (sessionID) {
-            const prevEngineRecord = saved.engines?.[currentEngine]
-            const prevSessionId =
-              prevEngineRecord?.sessionId ??
-              (currentEngine === "claude"
-                ? saved.claudeSessionId
-                : currentEngine === "codex"
-                  ? saved.codexSessionId
-                  : undefined)
-            const prevFilePath =
-              prevEngineRecord?.filePath ??
-              (currentEngine === "claude"
-                ? saved.claudeFilePath
-                : currentEngine === "codex"
-                  ? saved.codexFilePath
-                  : undefined)
-            const existingRetired = saved.retiredChildSessions ?? []
-            const shouldRetirePrev =
-              Boolean(prevSessionId && nextSessionId && prevSessionId !== nextSessionId) &&
-              !existingRetired.some((item) => item.source === currentEngine && item.sessionId === prevSessionId)
-            const nextRetired = shouldRetirePrev
-              ? [
-                  ...existingRetired,
-                  {
-                    source: currentEngine,
-                    sessionId: prevSessionId,
-                    ...(prevFilePath ? { filePath: prevFilePath } : {}),
-                  },
-                ]
-              : existingRetired
+            const nextRetired = buildRetiredList(nextSessionId)
 
             const nextEngines = {
               ...(saved.engines ?? {}),
@@ -3505,10 +3774,17 @@ class LocalLanguageModel implements LanguageModelV3 {
               },
             }
 
-            await this.setSessionState(sessionID, {
+            await enqueueSessionState({
               lastEngine: currentEngine,
               lastPromptCount: priorTurns.length + Math.max(1, trailingUserCount) + 1,
-              ...(currentCheckpointHead ? { lastCheckpointHead: currentCheckpointHead } : {}),
+              ...(currentCheckpointHead
+                ? { lastCheckpointHead: currentCheckpointHead }
+                : saved.lastCheckpointHead
+                  ? { lastCheckpointHead: saved.lastCheckpointHead }
+                  : {}),
+              ...(wasNativelyCompactedInPlace && !currentCheckpointHead
+                ? { nativelyCompactedEngine: saved.nativelyCompactedEngine }
+                : {}),
               claudeSessionId: currentEngine === "claude" ? nextSessionId : saved.claudeSessionId,
               claudeFilePath: currentEngine === "claude" ? nextFilePath : saved.claudeFilePath,
               codexSessionId: currentEngine === "codex" ? nextSessionId : saved.codexSessionId,
@@ -4433,14 +4709,13 @@ async function runAgyNativeCompact(input: {
   readonly sessionId: string
   readonly subModel?: string
 }): Promise<{ summary: string; tokens?: NativeCompactionTokens } | undefined> {
+  const prevSummary = extractAgyLatestCheckpointSummary(findAgySessionFile(input.home, input.sessionId))
   const modelFlag = input.subModel ? ["--model", input.subModel] : []
   const args = [
     "--output-format",
     "stream-json",
     "--dangerously-skip-permissions",
     ...modelFlag,
-    "--effort",
-    "low",
     "--conversation",
     input.sessionId,
     "-p",
@@ -4461,6 +4736,7 @@ async function runAgyNativeCompact(input: {
       buffer: "",
       checkpointDone: false,
       resultFailed: false,
+      resultSucceeded: false,
       inputTokens: 0,
       outputTokens: 0,
       reasoningTokens: 0,
@@ -4495,6 +4771,9 @@ async function runAgyNativeCompact(input: {
         if (row.result.status === "ERROR" || typeof row.result.error === "string") {
           state.resultFailed = true
         }
+        if (row.result.status === "SUCCESS") {
+          state.resultSucceeded = true
+        }
       }
     }
 
@@ -4513,12 +4792,13 @@ async function runAgyNativeCompact(input: {
     child.on("close", (code) => {
       clearTimeout(timer)
       if (state.buffer.trim()) handleLine(state.buffer)
-      if (code !== 0 || state.resultFailed || !state.checkpointDone) {
+      const transcriptPath = findAgySessionFile(input.home, input.sessionId)
+      const extracted = extractAgyLatestCheckpointSummary(transcriptPath)
+      const wroteNewCheckpoint = Boolean(extracted && extracted !== prevSummary)
+      if (code !== 0 || state.resultFailed || (!state.checkpointDone && !(state.resultSucceeded && wroteNewCheckpoint))) {
         resolve(undefined)
         return
       }
-      const transcriptPath = findAgySessionFile(input.home, input.sessionId)
-      const extracted = extractAgyLatestCheckpointSummary(transcriptPath)
       const summary = extracted || `[Antigravity 原生上下文压缩已完成 · 会话 ${input.sessionId}]`
       const hasTokens =
         state.inputTokens + state.outputTokens + state.reasoningTokens + state.cacheReadTokens > 0

@@ -5,6 +5,7 @@ import {
   isSidebarCompletionOrAttentionEvent,
   isSidebarSessionActivity,
   mergeSidebarSessions,
+  resolveSessionSource,
 } from "./sidebar-sessions"
 
 const session: SessionInfo = {
@@ -102,6 +103,7 @@ test.each([
 
 test("completion events promote both child and root session timestamps and trigger project auto-expand", () => {
   const activity = createSidebarSessionActivity()
+
   const completed: OpenCodeEvent = {
     ...envelope,
     created: 250,
@@ -115,6 +117,7 @@ test("completion events promote both child and root session timestamps and trigg
   expect(activity.get("server", session.id)).toBe(250)
 
   const merged = mergeSidebarSessions([session], [], (id) => activity.get("server", id))
+
   expect(merged[0]?.time.updated).toBe(250)
 })
 
@@ -124,5 +127,56 @@ test("advances timestamp when known session records a newer completion idle time
     [{ ...session, time: { created: 1, updated: 10, idle: 180 } }],
     () => undefined,
   )
+
   expect(merged[0]?.time.updated).toBe(180)
+})
+
+test("evicts stale ses_ext_* rows removed on server while preserving newly created ses_* rows", () => {
+  const staleExternal: SessionInfo = {
+    ...session,
+    id: "ses_ext_agy_stale",
+    title: "暂时金融的不开放",
+    metadata: { source: "agy" },
+    time: { created: 20, updated: 30 },
+  }
+
+  const freshNative: SessionInfo = {
+    ...session,
+    id: "ses_fresh",
+    title: "New native session",
+    time: { created: 25, updated: 25 },
+  }
+
+  expect(mergeSidebarSessions([session], [staleExternal, freshNative], () => undefined, true)).toEqual([
+    session,
+    freshNative,
+  ])
+
+  expect(mergeSidebarSessions([], [staleExternal, freshNative], () => undefined, false)).toEqual([
+    staleExternal,
+    freshNative,
+  ])
+})
+
+test("resolves local CLI engine badge when session metadata.source is absent", () => {
+  expect(
+    resolveSessionSource({
+      ...session,
+      model: { providerID: "local", id: "agy/gemini-4-neon", variant: "xhigh" },
+    }).label,
+  ).toBe("Antigravity")
+
+  expect(
+    resolveSessionSource({
+      ...session,
+      model: { providerID: "local", id: "claude/claude-opus-4-6" },
+    }).label,
+  ).toBe("Claude")
+
+  expect(
+    resolveSessionSource({
+      ...session,
+      model: { providerID: "pigutoken", id: "gpt-6.2-sol" },
+    }).label,
+  ).toBe("Pigu")
 })

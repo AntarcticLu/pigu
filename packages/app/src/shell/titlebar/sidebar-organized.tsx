@@ -40,6 +40,7 @@ import {
   createSidebarSessionActivity,
   isSidebarCompletionOrAttentionEvent,
   mergeSidebarSessions,
+  sidebarActivitySessionID,
 } from "./sidebar-sessions"
 import { isIntrinsicArchivedProject, useArchiveState } from "./archive-store"
 import { useExtensionScopeStore } from "./extension-scope-store"
@@ -125,6 +126,7 @@ export function SidebarOrganized(props: {
     servers.visible.flatMap((conn) => {
       const serverKey = ServerConnection.key(conn)
       const ctx = global.serverCtx(serverKey)
+
       return ctx ? [{ conn, serverKey, ctx, isLocal: servers.local(conn) }] : []
     }),
   )
@@ -140,6 +142,7 @@ export function SidebarOrganized(props: {
 
     const scheduleIndexRefresh = (conn: ServerConnection.Any, key: string) => {
       const existing = invalidateTimers.get(key)
+
       if (existing !== undefined) clearTimeout(existing)
       invalidateTimers.set(
         key,
@@ -156,15 +159,8 @@ export function SidebarOrganized(props: {
 
       onCleanup(
         ctx.data.listen(({ details: event }) => {
-          const updated = activity.update(
-            server,
-            event,
-            "sessionID" in event.data && typeof event.data.sessionID === "string"
-              ? ctx.data.session.root(event.data.sessionID)
-              : event.type === "form.created"
-                ? ctx.data.session.root(event.data.form.sessionID)
-                : undefined,
-          )
+          const targetID = sidebarActivitySessionID(event)
+          const updated = activity.update(server, event, targetID ? ctx.data.session.root(targetID) : undefined)
 
           if (!updated) return
           const rootID = ctx.data.session.root(updated.sessionID)
@@ -179,6 +175,7 @@ export function SidebarOrganized(props: {
           if (isSidebarCompletionOrAttentionEvent(event)) {
             const known = ctx.data.session.get(rootID)
             const proj = known ? ctx.projects.forSession(known) : undefined
+
             if (proj) {
               setState("expanded", `${server}:${proj.id}`, true)
             }
@@ -193,6 +190,7 @@ export function SidebarOrganized(props: {
           }
 
           const preview = tabs.preview()
+
           if (preview?.server === server && (preview.sessionId === updated.sessionID || preview.sessionId === rootID)) {
             tabs.keepPreview()
           }
@@ -218,14 +216,17 @@ export function SidebarOrganized(props: {
     connections().forEach((item, index) => {
       const current = item.ctx
       const list = sessionQueries[index]?.data?.()
+
       if (!current.sync.project.ready() || !list || list.length === 0) return
 
       const attempted = attemptedProjectRefresh.get(current) ?? new Set<string>()
       attemptedProjectRefresh.set(current, attempted)
       const known = new Set(untrack(() => current.projects.list()).map((project) => project.id))
+
       const missing = list.flatMap((session) =>
         !known.has(session.projectID) && !attempted.has(session.projectID) ? [session.projectID] : [],
       )
+
       if (missing.length === 0) return
       missing.forEach((id) => attempted.add(id))
       void current.sync.project.refresh()
@@ -246,8 +247,11 @@ export function SidebarOrganized(props: {
       const sessionRank = (session: SessionInfo): number => {
         const projKey = projectSettingsKey(current.sdk.scope, session.projectID)
         const reqs = sessionRequests(current, session.id, true, settings.permissions.autoApproves(projKey))
+
         if (reqs.permission || reqs.form) return 0
+
         if (pins.isPinned(server, session.id)) return 1
+
         return 2
       }
 
@@ -257,14 +261,17 @@ export function SidebarOrganized(props: {
           .list()
           .some((child) => current.data.session.root(child.id) === session.id && sessionBusy(current.data, child.id))
 
+      const indexedSessions = pending ? undefined : query?.data?.()
+
       const records = buildHomeSessionRecords({
         sessions: () =>
           current.data.session
             .apply(
               mergeSidebarSessions(
-                pending ? [] : (query?.data?.() ?? []),
+                indexedSessions ?? [],
                 current.data.session.list(),
                 (id) => activity.get(server, id),
+                indexedSessions !== undefined,
               ),
               { activity: false },
             )
@@ -282,15 +289,20 @@ export function SidebarOrganized(props: {
 
       return serverProjects.map((project): UnifiedProjectEntry => {
         const rawSessions = grouped.get(pathKey(project.worktree)) ?? []
+
         const sortedSessions = rawSessions.toSorted((a, b) => {
           const rankDiff = sessionRank(a.session) - sessionRank(b.session)
+
           if (rankDiff !== 0) return rankDiff
+
           if (sessionRank(a.session) === 1) {
             const pinDiff =
               (pins.pinnedTimestamp(server, b.session.id) ?? 0) -
               (pins.pinnedTimestamp(server, a.session.id) ?? 0)
+
             if (pinDiff !== 0) return pinDiff
           }
+
           return (b.session.time.updated ?? 0) - (a.session.time.updated ?? 0)
         })
 
@@ -298,9 +310,11 @@ export function SidebarOrganized(props: {
           (max, rec) => Math.max(max, rec.session.time.updated ?? 0),
           0,
         )
+
         const latestTimestamp = Math.max(maxSessionTime, project.time.active ?? 0)
         const hasAttention = sortedSessions.some((rec) => sessionRank(rec.session) === 0)
         const hasWorking = sortedSessions.some((rec) => isSessionBusy(rec.session))
+
         const hasUnread = sortedSessions.some((rec) =>
           current.notification.session.unread(rec.session.id, rec.session),
         )
@@ -335,8 +349,11 @@ export function SidebarOrganized(props: {
       if (a.hasAttention !== b.hasAttention) return a.hasAttention ? -1 : 1
       const aHas = a.pending ? 1 : a.sessions.length > 0 ? 1 : 0
       const bHas = b.pending ? 1 : b.sessions.length > 0 ? 1 : 0
+
       if (aHas !== bHas) return bHas - aHas
+
       if (b.latestTimestamp !== a.latestTimestamp) return b.latestTimestamp - a.latestTimestamp
+
       return a.key.localeCompare(b.key)
     }),
   )
@@ -351,11 +368,15 @@ export function SidebarOrganized(props: {
       const effectiveCount = entry.pending ? Math.max(count, 1) : count
       const intrinsic = isIntrinsicArchivedProject(entry.project.worktree, effectiveCount)
       const rank = intrinsic ? 999 : activeRank
+
       if (!intrinsic) activeRank += 1
+
       if (!entry.hasAttention && archive.isProjectArchived(entry.project.worktree, effectiveCount, rank)) {
         archived.push(entry)
+
         return
       }
+
       active.push(entry)
     })
 
@@ -364,6 +385,7 @@ export function SidebarOrganized(props: {
 
   const visibleProjects = () =>
     local.showAll ? partitionedProjects().active : partitionedProjects().active.slice(0, 15)
+
   const archivedProjects = () => partitionedProjects().archived
 
   // Smooth FLIP glide when a project or session moves up on activity/completion.
@@ -373,9 +395,11 @@ export function SidebarOrganized(props: {
     const orderSignature = visibleProjects()
       .map((entry) => `${entry.key}[${entry.sessions.slice(0, 6).map((s) => s.session.id).join(",")}]`)
       .join("|")
+
     void orderSignature
 
     const container = local.hoverTarget
+
     if (!container) return
 
     const before = previousTops
@@ -387,13 +411,17 @@ export function SidebarOrganized(props: {
       const nodes = container.querySelectorAll<HTMLElement>("[data-sidebar-flip-key]")
       nodes.forEach((node) => {
         const flipKey = node.dataset.sidebarFlipKey
+
         if (!flipKey) return
         const logicalTop = node.getBoundingClientRect().top - containerTop + scrollTop
         nextTops.set(flipKey, logicalTop)
+
         if (prefersReducedMotion()) return
         const prevTop = before.get(flipKey)
+
         if (prevTop === undefined) return
         const delta = prevTop - logicalTop
+
         if (Math.abs(delta) < 4 || Math.abs(delta) > 600) return
         node.animate([{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }], {
           duration: 200,
@@ -482,6 +510,7 @@ export function SidebarOrganized(props: {
         onToggleArchive={() => archive.setProjectArchived(entry().project.worktree, !archivedProject)}
         onToggle={() => {
           const next = !isExpanded()
+
           if (!next) setLocal("sessionLimits", key(), 12)
           setState("expanded", key(), next)
         }}

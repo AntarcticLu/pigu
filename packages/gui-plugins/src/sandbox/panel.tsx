@@ -106,7 +106,7 @@ export default function SandboxPanelView(props: {
     <Show
       when={props.item()}
       fallback={
-        <div class="flex h-full flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div class="flex size-full flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
           <div class="flex size-10 items-center justify-center rounded-lg bg-surface-raised-base text-icon-weak">
             <Icon name="flask" size="normal" />
           </div>
@@ -116,7 +116,7 @@ export default function SandboxPanelView(props: {
       }
     >
       {(current) => (
-        <div data-slot="sandbox-panel" class="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div data-slot="sandbox-panel" class="flex size-full min-h-0 flex-1 flex-col overflow-hidden">
           <div class="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border-weak-base px-3">
             <div class="flex min-w-0 items-center gap-2">
               <Icon name="flask" size="small" class="shrink-0 text-icon-weak" />
@@ -187,18 +187,20 @@ export default function SandboxPanelView(props: {
               </div>
             }
           >
-            <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-white">
-              <Show when={blobUrl()} keyed>
-                {(src) => (
-                  <iframe
-                    class="block h-full w-full flex-1 border-0 bg-white"
-                    title={current().title}
-                    src={src}
-                    sandbox="allow-scripts allow-popups allow-forms allow-modals allow-downloads"
-                    referrerPolicy="no-referrer"
-                  />
-                )}
-              </Show>
+            <div class="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-white">
+              <div data-slot="sandbox-preview-frame" class="relative min-h-0 w-full flex-1 overflow-hidden">
+                <Show when={blobUrl()} keyed>
+                  {(src) => (
+                    <iframe
+                      class="absolute inset-0 block size-full border-0 bg-white"
+                      title={current().title}
+                      src={src}
+                      sandbox="allow-scripts allow-popups allow-forms allow-modals allow-downloads"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                </Show>
+              </div>
 
               <Show when={runtimeError()}>
                 {(err) => (

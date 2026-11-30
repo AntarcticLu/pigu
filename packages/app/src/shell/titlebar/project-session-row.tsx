@@ -20,8 +20,11 @@ import { isSessionUiLoading, startSessionUiLoading } from "@/session/loading-sta
 import { sessionTreeIDs } from "@/session/requests/session-request-tree"
 import { sessionLabel } from "@/session/title"
 import { notifySessionTabsRemoved } from "./session-events"
+import { resolveSessionSource } from "./sidebar-sessions"
 import { usePinState } from "./pin-store"
 import "./tab-nav.css"
+
+export { resolveSessionSource }
 
 export function PinGlyph(props: { filled?: boolean; class?: string }) {
   return (
@@ -39,78 +42,6 @@ export function PinGlyph(props: { filled?: boolean; class?: string }) {
       <path d="M9.8 1.5L14.5 6.2L13.1 7.6L11.6 6.8L8.8 9.6L9.4 12.4L8 13.8L5.2 11L1.8 14.4L1.1 13.7L4.5 10.3L1.7 7.5L3.1 6.1L5.9 6.7L8.7 3.9L7.9 2.4L9.8 1.5Z" />
     </svg>
   )
-}
-
-export function resolveSessionSource(session: SessionInfo) {
-  const raw = String(session.metadata?.source ?? "pigu").toLowerCase()
-
-  if (raw === "codex") {
-    return {
-      label: "Codex",
-      class: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-    }
-  }
-
-  if (raw === "claude") {
-    return {
-      label: "Claude",
-      class: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-    }
-  }
-
-  if (raw === "agy") {
-    return {
-      label: "Antigravity",
-      class: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
-    }
-  }
-
-  if (raw === "deepseek-harness" || raw === "dsh") {
-    return {
-      label: "DSH",
-      class: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-400",
-    }
-  }
-
-  if (raw === "workbuddy") {
-    return {
-      label: "WorkBuddy",
-      class: "bg-teal-500/15 text-teal-600 dark:text-teal-400",
-    }
-  }
-
-  if (raw === "opencode") {
-    return {
-      label: "OpenCode",
-      class: "bg-zinc-500/15 text-zinc-600 dark:text-zinc-400",
-    }
-  }
-
-  if (raw === "pi") {
-    return {
-      label: "Pi",
-      class: "bg-purple-500/15 text-purple-600 dark:text-purple-400",
-    }
-  }
-
-  if (raw === "cursor") {
-    return {
-      label: "Cursor",
-      class: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
-    }
-  }
-
-  if (raw === "grok") {
-    return {
-      label: "Grok",
-      class: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
-    }
-  }
-
-  return {
-    label: "Pigu",
-    class: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400",
-  }
 }
 
 export function ProjectSessionRow(props: {
@@ -143,6 +74,7 @@ export function ProjectSessionRow(props: {
 
   const pins = usePinState()
   const isPinned = () => pins.isPinned(props.server, props.session.id)
+
   const hasUnreadCompletion = () =>
     !props.active && !status.attention() && !status.loading() && status.unread()
 

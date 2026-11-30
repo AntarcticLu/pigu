@@ -26,6 +26,7 @@ import {
   INITIAL_TAIL_BYTES,
   isDshBrokenFallbackTitle,
   isInjectedPromptBoilerplate,
+  isPiguInternalCliHead,
   isRecord,
   normalizeCandidatePath,
   normalizeExternalToolCall,
@@ -356,6 +357,14 @@ const parseCodexRolloutFile = Effect.fnUntraced(function* (
 ) {
   const window = yield* readTailWindowEffect(fullPath, "codex")
   const headerLines = window.startOffset > 0 ? readJsonlHeaderLinesSync(fullPath, 25) : []
+  const initialHead = (window.startOffset > 0 ? headerLines.slice(0, 8) : window.lines.slice(0, 8)).join("\n")
+  if (
+    isPiguInternalCliHead(initialHead) ||
+    isPiguInternalCliHead(fallbackCwd ?? "") ||
+    isPiguInternalCliHead(fallbackFirstUser ?? "")
+  ) {
+    return undefined
+  }
   const headerParsed = headerLines.length > 0 ? parseCodexLines(headerLines, fallbackCreatedAt ?? window.mtimeMs) : undefined
   if (headerParsed?.meta.isSubagent) return undefined
 
@@ -586,11 +595,14 @@ const scanClaude = Effect.fn("SessionExternal.scanClaude")(function* (
 
         const fallbackTime = window.mtimeMs || Date.now()
         const headerLines = window.startOffset > 0 ? readJsonlHeaderLinesSync(fullPath, 30) : []
+        const initialHead = (window.startOffset > 0 ? headerLines.slice(0, 8) : window.lines.slice(0, 8)).join("\n")
+        if (isPiguInternalCliHead(initialHead)) return undefined
         const headerParsed = headerLines.length > 0 ? parseClaudeLines(headerLines, fallbackTime) : undefined
         const parsed = parseClaudeLines(window.lines, fallbackTime)
 
         const effectiveCwd =
           parsed.meta.cwd || headerParsed?.meta.cwd || resolveClaudeProjectFolder(path.dirname(rel))
+        if (isPiguInternalCliHead(effectiveCwd)) return undefined
         const detectedModel = parsed.meta.model || headerParsed?.meta.model || ""
         const explicitTitle = parsed.meta.title || headerParsed?.meta.title || ""
         const createdAt = headerParsed?.meta.createdAt || parsed.meta.createdAt || fallbackTime
@@ -793,6 +805,15 @@ const scanAgy = Effect.fn("SessionExternal.scanAgy")(function* (
 
       const summary = summariesByConvID.get(item.convID)
       const headerLines = window.startOffset > 0 ? readJsonlHeaderLinesSync(item.transcriptPath, 25) : []
+      const initialHead = (window.startOffset > 0 ? headerLines.slice(0, 8) : window.lines.slice(0, 8)).join("\n")
+      if (
+        isPiguInternalCliHead(initialHead) ||
+        isPiguInternalCliHead(summary?.title ?? "") ||
+        isPiguInternalCliHead(summary?.preview ?? "") ||
+        isPiguInternalCliHead(summary?.cwd ?? "")
+      ) {
+        return undefined
+      }
       const sampleHead = (headerLines.length > 0 ? headerLines : window.lines.slice(0, 25)).join("\n")
       const inferredCwd =
         summary?.cwd ??
@@ -856,6 +877,13 @@ const scanAgy = Effect.fn("SessionExternal.scanAgy")(function* (
     const ts = summary.updatedAt || Date.now()
     if (seenIDs.has(sessionID) || isBlocked(sessionID, ts)) continue
     if (!summary.title && !summary.preview) continue
+    if (
+      isPiguInternalCliHead(summary.title ?? "") ||
+      isPiguInternalCliHead(summary.preview ?? "") ||
+      isPiguInternalCliHead(summary.cwd ?? "")
+    ) {
+      continue
+    }
     seenIDs.add(sessionID)
     fromSummaryOnly.push({
       id: sessionID,
@@ -999,6 +1027,8 @@ const scanGenericJsonlSource = Effect.fn("SessionExternal.scanGenericJsonlSource
 
       const fallbackTime = window.mtimeMs || Date.now()
       const headerLines = window.startOffset > 0 ? readJsonlHeaderLinesSync(fullPath, 25) : []
+      const initialHead = (window.startOffset > 0 ? headerLines.slice(0, 8) : window.lines.slice(0, 8)).join("\n")
+      if (isPiguInternalCliHead(initialHead)) return undefined
       const headerParsed = headerLines.length > 0 ? parseGenericLines(headerLines, fallbackTime) : undefined
       const parsed = parseGenericLines(window.lines, fallbackTime)
 
@@ -1065,9 +1095,11 @@ const scanDsh = Effect.fn("SessionExternal.scanDsh")(function* (
 
       const window = yield* readTailWindowEffect(fullPath, "deepseek-harness")
       if (window.lines.length === 0) return undefined
+      if (window.startOffset === 0 && isPiguInternalCliHead(window.lines.slice(0, 8).join("\n"))) return undefined
 
       const fallbackTime = window.mtimeMs || Date.now()
       const parsed = parseDshLines(window.lines, fallbackTime)
+      if (isPiguInternalCliHead(parsed.meta.cwd)) return undefined
       const createdAt = parsed.meta.createdAt || fallbackTime
       const updatedAt = Math.max(createdAt, parsed.meta.updatedAt || fallbackTime, window.mtimeMs)
 
@@ -1129,7 +1161,9 @@ const scanDsh = Effect.fn("SessionExternal.scanDsh")(function* (
       const cwd =
         (typeof workingDirRow?.val === "string" ? workingDirRow.val : undefined) ??
         (typeof identity?.cwd === "string" ? identity.cwd : "")
-      const firstText = stripIdeMetadataTags(typeof firstInput?.text === "string" ? firstInput.text : "").trim()
+      const rawFirstText = typeof firstInput?.text === "string" ? firstInput.text : ""
+      if (isPiguInternalCliHead(rawFirstText) || isPiguInternalCliHead(cwd)) return undefined
+      const firstText = stripIdeMetadataTags(rawFirstText).trim()
       const rawTitleCandidate = typeof titleRow?.val === "string" ? titleRow.val.trim() : ""
       const rawTitle =
         rawTitleCandidate && !isDshBrokenFallbackTitle(rawTitleCandidate) ? rawTitleCandidate : firstText
@@ -2331,6 +2365,7 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     .select({
       id: SessionTable.id,
       project_id: SessionTable.project_id,
+      title: SessionTable.title,
       model: SessionTable.model,
       directory: SessionTable.directory,
       time_updated: SessionTable.time_updated,
@@ -2458,6 +2493,9 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     if (
       isBlocked(row.id, latestKnownActivity) ||
       isOwnedChildSession(row.id, filePath) ||
+      isPiguInternalCliHead(row.title ?? "") ||
+      isPiguInternalCliHead(row.directory) ||
+      isPiguInternalCliHead(filePath) ||
       (row.id.startsWith("ses_ext_opencode_") && externalID && nativeSessionIDs.has(externalID))
     ) {
       yield* input.db.delete(SessionTable).where(eq(SessionTable.id, row.id)).run().pipe(Effect.ignoreCause)

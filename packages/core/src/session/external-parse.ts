@@ -250,6 +250,17 @@ export function isDshBrokenFallbackTitle(raw: string): boolean {
   )
 }
 
+export function isPiguInternalCliHead(sample: string): boolean {
+  if (!sample) return false
+  return (
+    sample.includes("以下是此前由其他模型或会话产生的对话上下文") ||
+    sample.includes("<conversation_to_summarize>") ||
+    sample.includes("pigu-local-stateless") ||
+    (sample.includes("Here is the first message of the conversation:") && sample.includes("<message>")) ||
+    (sample.includes("Here is the conversation so far:") && sample.includes("<conversation>"))
+  )
+}
+
 export function buildUnifiedFileDiff(
   filePath: string,
   oldText: string,

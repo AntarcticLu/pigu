@@ -39,7 +39,10 @@ export const isUntitled = (session: SessionSchema.Info) =>
   isExactRootFallback({
     title: session.title,
     time: { created: DateTime.toEpochMillis(session.time.created) },
-  })
+  }) ||
+  session.title === "Here is the first message of the con" ||
+  (session.title?.startsWith("Here is the first message of the conversation") ?? false) ||
+  session.title === "Here is the conversation so far:"
 
 export const layer = Layer.effect(
   Service,

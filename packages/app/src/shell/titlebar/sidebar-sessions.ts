@@ -55,21 +55,105 @@ export function createSidebarSessionActivity() {
     },
     update(server: string, event: OpenCodeEvent, rootSessionID?: string) {
       const sessionID = sidebarActivitySessionID(event)
+
       if (!sessionID) return
       const created = "created" in event ? event.created : Date.now()
       setActivity(server, (sessions) => {
-        const next: Record<string, number | undefined> = {
+        const next = {
           ...sessions,
           [sessionID]: Math.max(sessions?.[sessionID] ?? 0, created),
         }
+
         if (rootSessionID && rootSessionID !== sessionID) {
-          next[rootSessionID] = Math.max(next[rootSessionID] ?? 0, created)
+          next[rootSessionID] = Math.max(sessions?.[rootSessionID] ?? 0, created)
         }
+
         return next
       })
 
       return { event, sessionID }
     },
+  }
+}
+
+export function resolveSessionSource(session: SessionInfo) {
+  const metadataSource = String(session.metadata?.source ?? "")
+    .trim()
+    .toLowerCase()
+
+  const localEngine =
+    !metadataSource && session.model?.providerID === "local"
+      ? (session.model.id.split("/")[0]?.trim().toLowerCase() ?? "")
+      : ""
+
+  const raw = metadataSource || localEngine || "pigu"
+
+  if (raw === "codex") {
+    return {
+      label: "Codex",
+      class: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+    }
+  }
+
+  if (raw === "claude") {
+    return {
+      label: "Claude",
+      class: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+    }
+  }
+
+  if (raw === "agy") {
+    return {
+      label: "Antigravity",
+      class: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
+    }
+  }
+
+  if (raw === "deepseek-harness" || raw === "dsh") {
+    return {
+      label: "DSH",
+      class: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-400",
+    }
+  }
+
+  if (raw === "workbuddy") {
+    return {
+      label: "WorkBuddy",
+      class: "bg-teal-500/15 text-teal-600 dark:text-teal-400",
+    }
+  }
+
+  if (raw === "opencode") {
+    return {
+      label: "OpenCode",
+      class: "bg-zinc-500/15 text-zinc-600 dark:text-zinc-400",
+    }
+  }
+
+  if (raw === "pi") {
+    return {
+      label: "Pi",
+      class: "bg-purple-500/15 text-purple-600 dark:text-purple-400",
+    }
+  }
+
+  if (raw === "cursor") {
+    return {
+      label: "Cursor",
+      class: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+    }
+  }
+
+  if (raw === "grok") {
+    return {
+      label: "Grok",
+      class: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+    }
+  }
+
+  return {
+    label: "Pigu",
+    class: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400",
   }
 }
 
@@ -79,15 +163,22 @@ export function mergeSidebarSessions(
   indexed: SessionInfo[],
   known: SessionInfo[],
   activity: (id: string) => number | undefined,
+  indexLoaded = true,
 ) {
   const timestamps = new Map(indexed.map((session) => [session.id, session.time.updated]))
 
+  const activeKnown = indexLoaded
+    ? known.filter((session) => !session.id.startsWith("ses_ext_") || timestamps.has(session.id))
+    : known
+
   return mergeHomeSessionIndex(
     indexed,
-    known.map((session) => {
+    activeKnown.map((session) => {
       const indexedUpdated = timestamps.get(session.id)
+
       if (indexedUpdated === undefined) return session
       const effective = Math.max(indexedUpdated, session.time.idle ?? 0)
+
       return { ...session, time: { ...session.time, updated: effective } }
     }),
   ).map((session) => {
