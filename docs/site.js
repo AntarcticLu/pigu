@@ -1,0 +1,1496 @@
+const RELEASE_BASE = "https://github.com/AntarcticLu/pigu/releases/latest/download"
+
+const SPEAKER_NOTES = {
+  en: {
+    "v1.0.0": [
+      "Welcome to Pigu v1.0.0: put frontier AI compute inside your everyday chat apps, unifying phone, desktop, and remote SSH servers.",
+      "Four v1.0 foundations: 9 AI engines in one workbench, zero-amnesia model hot-swapping, one-line SSH to bare servers, and unified MCP / Plugins / Skills.",
+      "Zero extra mobile apps: connect Feishu/Lark, WeChat, DingTalk, WeCom, and QQ via outbound long-connections — no public IP required.",
+      "Switch projects with .p, switch models with .m, and transfer files bidirectionally across Phone ⇄ Local Pigu ⇄ Remote SSH Server.",
+      "Collaborate in group chats with .access allowlist controls and full audit trails.",
+      "Slimmer binaries across all platforms: Windows down 42% to 278 MB, macOS 243 MB, Linux single-file CLI 86.5 MB.",
+      "Side-by-side comparison of Pigu against single-vendor and traditional AI IDEs.",
+      "Pigu v1.0.0 is live — click Guide at top-right to explore the 1:1 interactive desktop walkthrough.",
+    ],
+    "v0.0.1": [
+      "Looking back at Pigu v0.0.1: the origin of our multi-engine AI coding workbench.",
+      "Orchestrate Claude Code, Codex, Antigravity, DeepSeek Harness, Cursor, Grok, OpenCode, Pi, WorkBuddy, plus cloud APIs.",
+      "Hot-swap models inside one session: prior edits and diff context bridge automatically to the next model.",
+      "Manage third-party plugins, MCP servers, and SKILL.md directories from one control plane.",
+      "Connect remote SSH hosts in one command with automatic environment bootstrap and credential sync.",
+      "One-line shell install on macOS & Linux, plus zero-install portable zip on Windows.",
+      "Architecture comparison from the initial v0.0.1 release.",
+      "Every mobile workflow previewed in v0.0.1 is now shipped in v1.0.0.",
+    ],
+  },
+  zh: {
+    "v1.0.0": [
+      "欢迎来到 Pigu v1.0.0 正式版：把顶级 AI 算力装进日常聊天框，打通手机、电脑与远程服务器三端协同。",
+      "v1.0 四大底座：统管 9 大厂商、同会话换脑不失忆、空白机 SSH 直连、插件/MCP/Skill 统一聚合。",
+      "手机端免装新 App，直接通过出站长连接接入日常使用的飞书、微信、钉钉、企业微信和 QQ，无需公网 IP。",
+      "支持 .p 切项目、.m 换模型与「手机 ⇄ 本机 Pigu ⇄ 远程服务器」三端文件高速互传。",
+      "支持拉工作群共享算力、.access 白名单权限控制与全链路留痕。",
+      "全平台体积瘦身：Windows 直降 42% 至 278 MB，macOS 243 MB，Linux 单文件 86.5 MB。",
+      "四大产品核心能力横向对比。",
+      "v1.0.0 正式发布；点击右上角「教程」可按步骤体验真实桌面操作界面。",
+    ],
+    "v0.0.1": [
+      "回顾 Pigu v0.0.1 首发版：多引擎 AI 编程工作台起点。",
+      "统管 Claude Code、Codex、Antigravity、DeepSeek Harness、Cursor、Grok、OpenCode、Pi、WorkBuddy 9 大引擎及兼容云端 API。",
+      "同一会话跨模型切换：前序修改与补丁上下文自动桥接至下一模型。",
+      "统一管理第三方插件、MCP 服务与 Skill 技能目录。",
+      "一行 SSH 直连远程服务器，自动拉起远端环境并同步 API 密钥。",
+      "macOS 与 Linux 支持一行脚本安装，Windows 提供免安装便携包。",
+      "首发版核心架构对比。",
+      "v0.0.1 规划的移动端能力已在 v1.0.0 全面落地。",
+    ],
+  },
+}
+
+const langSubscribers = []
+
+function currentLang() {
+  return document.documentElement.getAttribute("data-lang") === "zh" ? "zh" : "en"
+}
+
+function onLangChange(fn) {
+  langSubscribers.push(fn)
+}
+
+function applyStaticLangDom(lang) {
+  const isZh = lang === "zh"
+  document.documentElement.setAttribute("data-lang", lang)
+  document.documentElement.setAttribute("lang", isZh ? "zh-CN" : "en")
+
+  if (document.getElementById("ppt-viewport")) {
+    document.title = isZh ? "Pigu — 新一代多引擎 AI 编程工作台" : "Pigu — Multi-Engine AI Coding Workbench"
+  } else if (document.getElementById("guide-viewport")) {
+    document.title = isZh ? "教程 — Pigu" : "Guide — Pigu"
+  }
+
+  const toggleBtn = document.getElementById("lang-toggle")
+  const toggleLabel = document.getElementById("lang-toggle-label")
+  if (toggleLabel) toggleLabel.textContent = isZh ? "EN" : "中文"
+  if (toggleBtn) toggleBtn.setAttribute("aria-label", isZh ? "Switch to English" : "切换为中文")
+
+  document.querySelectorAll("[data-zh]").forEach((el) => {
+    if (el.dataset.en === undefined) {
+      el.dataset.en = el.innerHTML
+    }
+    el.innerHTML = isZh ? el.dataset.zh : el.dataset.en
+  })
+
+  document.querySelectorAll("[data-zh-title]").forEach((el) => {
+    if (el.dataset.enTitle === undefined) {
+      el.dataset.enTitle = el.getAttribute("title") || ""
+    }
+    el.setAttribute("title", isZh ? el.dataset.zhTitle : el.dataset.enTitle)
+  })
+
+  document.querySelectorAll("[data-zh-aria]").forEach((el) => {
+    if (el.dataset.enAria === undefined) {
+      el.dataset.enAria = el.getAttribute("aria-label") || ""
+    }
+    el.setAttribute("aria-label", isZh ? el.dataset.zhAria : el.dataset.enAria)
+  })
+}
+
+function setLang(lang) {
+  const normalized = lang === "zh" ? "zh" : "en"
+  localStorage.setItem("pigu-site-lang", normalized)
+  applyStaticLangDom(normalized)
+  langSubscribers.forEach((fn) => fn(normalized))
+  requestAnimationFrame(drawAllStageArrows)
+}
+
+function initLang() {
+  const saved = localStorage.getItem("pigu-site-lang") === "zh" ? "zh" : "en"
+  applyStaticLangDom(saved)
+
+  const btn = document.getElementById("lang-toggle")
+  if (!btn) return
+  btn.addEventListener("click", () => {
+    setLang(currentLang() === "en" ? "zh" : "en")
+  })
+}
+
+function initTheme() {
+  const saved = localStorage.getItem("pigu-site-theme") || "dark"
+  document.documentElement.setAttribute("data-theme", saved)
+  syncThemeUI(saved)
+
+  onLangChange(() => {
+    syncThemeUI(document.documentElement.getAttribute("data-theme") || "dark")
+  })
+
+  const btn = document.getElementById("theme-toggle")
+  if (!btn) return
+  btn.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light"
+    document.documentElement.setAttribute("data-theme", next)
+    localStorage.setItem("pigu-site-theme", next)
+    syncThemeUI(next)
+    requestAnimationFrame(drawAllStageArrows)
+  })
+}
+
+function syncThemeUI(theme) {
+  const label = document.getElementById("theme-toggle-label")
+  const sun = document.getElementById("theme-icon-sun")
+  const moon = document.getElementById("theme-icon-moon")
+  const genSchemeVal = document.getElementById("gen-scheme-val")
+  const isDark = theme === "dark"
+  const isZh = currentLang() === "zh"
+
+  if (label) {
+    label.textContent = isZh ? (isDark ? "浅色" : "深色") : isDark ? "Light" : "Dark"
+  }
+  if (genSchemeVal) {
+    genSchemeVal.textContent = isZh ? (isDark ? "深色" : "浅色") : isDark ? "Dark" : "Light"
+  }
+  if (sun) sun.toggleAttribute("hidden", !isDark)
+  if (moon) moon.toggleAttribute("hidden", isDark)
+}
+
+function initSmartDownload() {
+  const btn = document.getElementById("smart-download-btn")
+  const label = document.getElementById("smart-download-label")
+  if (!btn || !label) return
+
+  const ua = navigator.userAgent.toLowerCase()
+  const platform = (navigator.platform || "").toLowerCase()
+  let targetKind = "mac-arm64"
+
+  const renderDownloadTarget = () => {
+    const isZh = currentLang() === "zh"
+    if (targetKind === "mobile") {
+      btn.setAttribute("href", "https://github.com/AntarcticLu/pigu/releases/latest")
+      label.textContent = isZh ? "查看桌面端安装包" : "View Desktop Releases"
+      return
+    }
+    if (targetKind === "win-x64") {
+      btn.setAttribute("href", `${RELEASE_BASE}/pigu-windows-x64.zip`)
+      label.textContent = isZh ? "下载 Windows 版" : "Download for Windows"
+      return
+    }
+    if (targetKind === "linux-arm64") {
+      btn.setAttribute("href", `${RELEASE_BASE}/pigu-linux-arm64.tar.gz`)
+      label.textContent = isZh ? "下载 Linux (ARM64) 版" : "Download for Linux (ARM64)"
+      return
+    }
+    if (targetKind === "linux-x64") {
+      btn.setAttribute("href", `${RELEASE_BASE}/pigu-linux-x64.tar.gz`)
+      label.textContent = isZh ? "下载 Linux 版" : "Download for Linux"
+      return
+    }
+    if (targetKind === "mac-intel") {
+      btn.setAttribute("href", `${RELEASE_BASE}/pigu-darwin-x64.tar.gz`)
+      label.textContent = isZh ? "下载 macOS (Intel) 版" : "Download for macOS (Intel)"
+      return
+    }
+    btn.setAttribute("href", `${RELEASE_BASE}/pigu-darwin-arm64.tar.gz`)
+    label.textContent = isZh ? "下载 macOS 版" : "Download for macOS"
+  }
+
+  onLangChange(renderDownloadTarget)
+
+  if (/iphone|ipad|ipod|android/.test(ua)) {
+    targetKind = "mobile"
+    renderDownloadTarget()
+    return
+  }
+
+  if (ua.includes("win") || platform.includes("win")) {
+    targetKind = "win-x64"
+    renderDownloadTarget()
+    return
+  }
+
+  if (ua.includes("linux") || platform.includes("linux")) {
+    const isArm = /aarch64|arm64/.test(ua) || /aarch64|arm64/.test(platform)
+    targetKind = isArm ? "linux-arm64" : "linux-x64"
+    renderDownloadTarget()
+    return
+  }
+
+  let detectedIntel = false
+  try {
+    const canvas = document.createElement("canvas")
+    const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl")
+    const dbg = gl && gl.getExtension("WEBGL_debug_renderer_info")
+    const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)).toLowerCase() : ""
+    if (renderer && (renderer.includes("intel") || renderer.includes("amd") || renderer.includes("radeon"))) {
+      detectedIntel = true
+    }
+  } catch {}
+  targetKind = detectedIntel ? "mac-intel" : "mac-arm64"
+  renderDownloadTarget()
+
+  if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === "function") {
+    navigator.userAgentData
+      .getHighEntropyValues(["architecture"])
+      .then((info) => {
+        if (info && info.architecture) {
+          targetKind = String(info.architecture).toLowerCase().includes("x86") ? "mac-intel" : "mac-arm64"
+          renderDownloadTarget()
+        }
+      })
+      .catch(() => {})
+  }
+}
+
+function initCopyButtons() {
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = btn.getAttribute("data-copy") || ""
+      await navigator.clipboard.writeText(text)
+      btn.textContent = currentLang() === "zh" ? "已复制" : "Copied"
+      setTimeout(() => {
+        const isZh = currentLang() === "zh"
+        btn.textContent = isZh ? btn.dataset.zh || "复制" : btn.dataset.en || "Copy"
+      }, 1500)
+    })
+  })
+}
+
+function initGitHubStars() {
+  const el = document.getElementById("gh-stars")
+  if (!el) return
+  fetch("https://api.github.com/repos/AntarcticLu/pigu")
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      if (data && typeof data.stargazers_count === "number") {
+        el.textContent = String(data.stargazers_count)
+      }
+    })
+    .catch(() => {})
+}
+
+/* =========================================================
+   DYNAMIC SVG POINTER ARROWS FOR AUTHENTIC CENTERED STAGES
+   ========================================================= */
+function drawStageArrows(stage) {
+  const svg = stage.querySelector("svg.arrow-layer")
+  if (!svg) return
+
+  const stageRect = stage.getBoundingClientRect()
+  if (stageRect.width < 880) {
+    svg.innerHTML = ""
+    return
+  }
+
+  const hasOpenModal = Boolean(stage.querySelector(".v2-modal-backdrop:not([hidden])"))
+  const notes = Array.from(stage.querySelectorAll(".callout-note[data-arrow-to]"))
+  const parts = []
+
+  const sorted = notes
+    .slice()
+    .sort((a, b) => Number(a.classList.contains("active")) - Number(b.classList.contains("active")))
+
+  sorted.forEach((note) => {
+    const isActive = note.classList.contains("active")
+    if (hasOpenModal && !isActive) return
+
+    const targetId = note.getAttribute("data-arrow-to")
+    const target = targetId ? document.getElementById(targetId) : null
+    if (!target) return
+
+    const nr = note.getBoundingClientRect()
+    const tr = target.getBoundingClientRect()
+    if (nr.width === 0 || tr.width === 0) return
+    const fromLeft = nr.left + nr.width / 2 < tr.left + tr.width / 2
+    const anchor = note.getAttribute("data-arrow-anchor")
+    const arcMode = note.getAttribute("data-arrow-arc")
+
+    const stroke = isActive ? "var(--primary)" : "var(--arrow-idle)"
+    const width = isActive ? "2" : "1.2"
+    const dash = isActive ? "" : 'stroke-dasharray="3 3"'
+
+    const sx = fromLeft ? nr.right - stageRect.left + 4 : nr.left - stageRect.left - 4
+    const sy = nr.top - stageRect.top + nr.height / 2
+
+    if (anchor === "bottom") {
+      const tx = tr.left - stageRect.left + tr.width / 2
+      const ty = tr.bottom - stageRect.top + 6
+      const cx1 = fromLeft ? sx + 44 : sx - 32
+      const cy = Math.max(sy, ty) + 18
+      parts.push(
+        `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${isActive ? 3 : 2}" fill="${stroke}" />`,
+        `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cx1.toFixed(1)} ${cy.toFixed(1)}, ${tx.toFixed(1)} ${cy.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" ${dash} />`,
+        `<path d="M ${(tx - 4.5).toFixed(1)} ${(ty + 6.5).toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)} L ${(tx + 4.5).toFixed(1)} ${(ty + 6.5).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" />`,
+      )
+      return
+    }
+
+    if (arcMode === "top") {
+      const tx = tr.left - stageRect.left + tr.width / 2
+      const ty = tr.top - stageRect.top - 5
+      const span = Math.abs(tx - sx)
+      const lift = Math.min(sy, ty) - 34
+      parts.push(
+        `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${isActive ? 3 : 2}" fill="${stroke}" />`,
+        `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${(fromLeft ? sx + span * 0.35 : sx - span * 0.35).toFixed(1)} ${lift.toFixed(1)}, ${tx.toFixed(1)} ${lift.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" ${dash} />`,
+        `<path d="M ${(tx - 4.5).toFixed(1)} ${(ty - 6.5).toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)} L ${(tx + 4.5).toFixed(1)} ${(ty - 6.5).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" />`,
+      )
+      return
+    }
+
+    const tx = fromLeft ? tr.left - stageRect.left - 6 : tr.right - stageRect.left + 6
+    const ty = tr.top - stageRect.top + tr.height / 2
+    const span = Math.abs(tx - sx)
+
+    const cx1 = fromLeft ? sx + span * 0.46 : sx - span * 0.46
+    const cx2 = fromLeft ? tx - span * 0.36 : tx + span * 0.36
+    const headX = fromLeft ? tx - 6.5 : tx + 6.5
+
+    parts.push(
+      `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${isActive ? 3 : 2}" fill="${stroke}" />`,
+      `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cx1.toFixed(1)} ${sy.toFixed(1)}, ${cx2.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" ${dash} />`,
+      `<path d="M ${headX.toFixed(1)} ${(ty - 4.2).toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)} L ${headX.toFixed(1)} ${(ty + 4.2).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" />`,
+    )
+
+    const nextHopId = note.getAttribute("data-arrow-hop")
+    const nextEl = nextHopId ? document.getElementById(nextHopId) : null
+    if (nextEl) {
+      const hr = nextEl.getBoundingClientRect()
+      if (hr.width > 0) {
+        const hx1 = tr.right - stageRect.left + 3
+        const hy1 = tr.top - stageRect.top + tr.height / 2
+        const hx2 = hr.left - stageRect.left - 5
+        const hy2 = hr.top - stageRect.top + hr.height / 2
+        const hSpan = Math.max(12, Math.abs(hx2 - hx1))
+        parts.push(
+          `<path d="M ${hx1.toFixed(1)} ${hy1.toFixed(1)} C ${(hx1 + hSpan * 0.55).toFixed(1)} ${hy1.toFixed(1)}, ${(hx2 - hSpan * 0.55).toFixed(1)} ${hy2.toFixed(1)}, ${hx2.toFixed(1)} ${hy2.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" ${dash} />`,
+          `<path d="M ${(hx2 - 5.5).toFixed(1)} ${(hy2 - 3.8).toFixed(1)} L ${hx2.toFixed(1)} ${hy2.toFixed(1)} L ${(hx2 - 5.5).toFixed(1)} ${(hy2 + 3.8).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" />`,
+        )
+      }
+    }
+  })
+
+  svg.innerHTML = parts.join("")
+}
+
+function drawAllStageArrows() {
+  document.querySelectorAll(".annotated-stage").forEach(drawStageArrows)
+}
+
+function bindHorizontalGestures(viewport, getPaneEl, onStep) {
+  if (!viewport) return
+  let wheelLock = false
+  let touchStartX = 0
+  let touchStartY = 0
+
+  viewport.addEventListener(
+    "wheel",
+    (e) => {
+      if (wheelLock) return
+      const absX = Math.abs(e.deltaX)
+      const absY = Math.abs(e.deltaY)
+
+      if (absX > absY && absX > 22) {
+        e.preventDefault()
+        wheelLock = true
+        onStep(e.deltaX > 0 ? 1 : -1)
+        setTimeout(() => {
+          wheelLock = false
+        }, 420)
+        return
+      }
+
+      if (absY < 28) return
+      const pane = getPaneEl()
+      if (pane) {
+        const canDown = pane.scrollTop + pane.clientHeight < pane.scrollHeight - 4
+        const canUp = pane.scrollTop > 4
+        if ((e.deltaY > 0 && canDown) || (e.deltaY < 0 && canUp)) return
+      }
+
+      e.preventDefault()
+      wheelLock = true
+      onStep(e.deltaY > 0 ? 1 : -1)
+      setTimeout(() => {
+        wheelLock = false
+      }, 420)
+    },
+    { passive: false },
+  )
+
+  viewport.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) return
+      touchStartX = e.touches[0].clientX
+      touchStartY = e.touches[0].clientY
+    },
+    { passive: true },
+  )
+
+  viewport.addEventListener(
+    "touchend",
+    (e) => {
+      if (e.changedTouches.length !== 1) return
+      const dx = e.changedTouches[0].clientX - touchStartX
+      const dy = e.changedTouches[0].clientY - touchStartY
+      if (Math.abs(dx) > 44 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        onStep(dx < 0 ? 1 : -1)
+      }
+    },
+    { passive: true },
+  )
+}
+
+/* Home Multi-Version PPT Horizontal Controller (index.html) */
+function initSlideDeck() {
+  const decks = Array.from(document.querySelectorAll(".ppt-deck"))
+  if (decks.length === 0) return
+
+  const viewport = document.getElementById("ppt-viewport")
+  const dotsWrap = document.getElementById("ppt-dots")
+  const counter = document.getElementById("ppt-counter")
+  const prevBtn = document.getElementById("ppt-prev")
+  const nextBtn = document.getElementById("ppt-next")
+  const noteBtn = document.getElementById("teleprompter-btn")
+  const noteBar = document.getElementById("teleprompter-bar")
+  const noteVer = document.getElementById("teleprompter-version")
+  const noteText = document.getElementById("teleprompter-text")
+
+  let activeDeckName = "v1.0.0"
+  let current = 0
+  let showNotes = false
+
+  const getActiveDeck = () => document.querySelector(`.ppt-deck[data-deck="${activeDeckName}"]`)
+  const getActiveSlides = () => {
+    const deck = getActiveDeck()
+    return deck ? Array.from(deck.querySelectorAll(".ppt-slide")) : []
+  }
+
+  const render = () => {
+    const deck = getActiveDeck()
+    const slides = getActiveSlides()
+    const total = slides.length
+    const isZh = currentLang() === "zh"
+    if (!deck || total === 0) return
+
+    deck.style.transform = `translate3d(-${current * 100}%, 0, 0)`
+    slides.forEach((s, i) => s.classList.toggle("active", i === current))
+
+    if (counter) {
+      counter.textContent = `${String(current + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`
+    }
+    if (dotsWrap) {
+      dotsWrap.innerHTML = ""
+      slides.forEach((_, i) => {
+        const dot = document.createElement("button")
+        dot.type = "button"
+        dot.className = i === current ? "slide-dot active" : "slide-dot"
+        dot.setAttribute("aria-label", isZh ? `第 ${i + 1} 页` : `Slide ${i + 1}`)
+        dot.addEventListener("click", () => {
+          current = i
+          render()
+        })
+        dotsWrap.appendChild(dot)
+      })
+    }
+    if (prevBtn) prevBtn.disabled = current === 0
+    if (nextBtn) {
+      if (current === total - 1) {
+        nextBtn.textContent =
+          activeDeckName === "v1.0.0"
+            ? isZh
+              ? "进入上手教程 →"
+              : "Open Guide →"
+            : isZh
+              ? "回到 v1.0.0 →"
+              : "Back to v1.0.0 →"
+      } else {
+        nextBtn.textContent = isZh ? "下一页 →" : "Next →"
+      }
+    }
+    if (noteVer) {
+      noteVer.textContent = isZh
+        ? `${activeDeckName} 提词 · 第 ${current + 1} 页`
+        : `${activeDeckName} Notes · Slide ${current + 1}`
+    }
+    if (noteText) {
+      const langNotes = SPEAKER_NOTES[isZh ? "zh" : "en"] || SPEAKER_NOTES.en
+      const notes = langNotes[activeDeckName] || []
+      noteText.textContent = notes[current] || ""
+    }
+  }
+
+  onLangChange(render)
+
+  const switchDeck = (deckName) => {
+    activeDeckName = deckName
+    current = 0
+    decks.forEach((d) => {
+      const match = d.getAttribute("data-deck") === deckName
+      d.hidden = !match
+      if (match) d.style.transform = "translate3d(0, 0, 0)"
+    })
+    document.querySelectorAll(".ghost-tab[data-switch-deck]").forEach((tab) => {
+      tab.classList.toggle("active", tab.getAttribute("data-switch-deck") === deckName)
+    })
+    render()
+  }
+
+  document.querySelectorAll("[data-switch-deck]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-switch-deck")
+      if (target) switchDeck(target)
+    })
+  })
+
+  const goTo = (index) => {
+    const slides = getActiveSlides()
+    if (index < 0 || index >= slides.length) return
+    current = index
+    render()
+  }
+
+  if (prevBtn) prevBtn.addEventListener("click", () => goTo(current - 1))
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      const slides = getActiveSlides()
+      if (current === slides.length - 1) {
+        if (activeDeckName === "v1.0.0") {
+          window.location.href = "guide.html"
+          return
+        }
+        switchDeck("v1.0.0")
+        return
+      }
+      goTo(current + 1)
+    })
+  }
+
+  const toggleNotes = () => {
+    showNotes = !showNotes
+    if (noteBar) noteBar.hidden = !showNotes
+    if (noteBtn) noteBtn.classList.toggle("active-note", showNotes)
+  }
+  if (noteBtn) noteBtn.addEventListener("click", toggleNotes)
+
+  document.querySelectorAll("[data-goto-slide]").forEach((trigger) => {
+    trigger.addEventListener("click", () => {
+      const target = Number(trigger.getAttribute("data-goto-slide"))
+      if (!Number.isNaN(target)) goTo(target)
+    })
+  })
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+      e.preventDefault()
+      goTo(current + 1)
+      return
+    }
+    if (e.key === "ArrowLeft" || e.key === "PageUp") {
+      e.preventDefault()
+      goTo(current - 1)
+      return
+    }
+    if (e.key === "s" || e.key === "S") {
+      toggleNotes()
+      return
+    }
+    const slides = getActiveSlides()
+    if (e.key >= "1" && e.key <= String(slides.length)) {
+      goTo(Number(e.key) - 1)
+    }
+  })
+
+  bindHorizontalGestures(
+    viewport,
+    () => getActiveSlides()[current],
+    (dir) => goTo(current + dir),
+  )
+
+  render()
+}
+
+/* Guide 6-Step Horizontal Deck Controller (guide.html) */
+let jumpToGuideStep = null
+
+function initGuideDeck() {
+  const track = document.getElementById("guide-track")
+  if (!track) return
+
+  const viewport = document.getElementById("guide-viewport")
+  const panes = Array.from(track.querySelectorAll(".h-pane"))
+  const tabs = Array.from(document.querySelectorAll("[data-guide-step]"))
+  const counter = document.getElementById("guide-counter")
+  const dotsWrap = document.getElementById("guide-dots")
+  const prevBtn = document.getElementById("guide-prev")
+  const nextBtn = document.getElementById("guide-next")
+
+  const hashMap = {
+    "#1": 0,
+    "#install-lab": 0,
+    "#2": 1,
+    "#workbench-lab": 1,
+    "#3": 2,
+    "#ssh-lab": 2,
+    "#4": 3,
+    "#ext-lab": 3,
+    "#5": 4,
+    "#mobile-lab": 4,
+    "#6": 5,
+    "#general-lab": 5,
+  }
+
+  let current = hashMap[window.location.hash] ?? 0
+
+  const render = () => {
+    const total = panes.length
+    const isZh = currentLang() === "zh"
+    track.style.transform = `translate3d(-${current * 100}%, 0, 0)`
+
+    tabs.forEach((tab) => {
+      tab.classList.toggle("active", Number(tab.getAttribute("data-guide-step")) === current)
+    })
+
+    if (counter) {
+      counter.textContent = `${String(current + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`
+    }
+
+    if (dotsWrap) {
+      dotsWrap.innerHTML = ""
+      panes.forEach((_, i) => {
+        const dot = document.createElement("button")
+        dot.type = "button"
+        dot.className = i === current ? "slide-dot active" : "slide-dot"
+        dot.setAttribute("aria-label", isZh ? `第 ${i + 1} 步` : `Step ${i + 1}`)
+        dot.addEventListener("click", () => goTo(i))
+        dotsWrap.appendChild(dot)
+      })
+    }
+
+    if (prevBtn) prevBtn.disabled = current === 0
+    if (nextBtn) nextBtn.disabled = current === total - 1
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  onLangChange(render)
+
+  const goTo = (index) => {
+    if (index < 0 || index >= panes.length) return
+    current = index
+    if (panes[current]) panes[current].scrollTop = 0
+    render()
+  }
+
+  jumpToGuideStep = goTo
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      goTo(Number(tab.getAttribute("data-guide-step")))
+    })
+  })
+
+  if (prevBtn) prevBtn.addEventListener("click", () => goTo(current - 1))
+  if (nextBtn) nextBtn.addEventListener("click", () => goTo(current + 1))
+
+  track.addEventListener("transitionend", () => {
+    drawAllStageArrows()
+  })
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight" || e.key === "PageDown") {
+      e.preventDefault()
+      goTo(current + 1)
+      return
+    }
+    if (e.key === "ArrowLeft" || e.key === "PageUp") {
+      e.preventDefault()
+      goTo(current - 1)
+      return
+    }
+    if (e.key >= "1" && e.key <= String(panes.length)) {
+      goTo(Number(e.key) - 1)
+    }
+  })
+
+  bindHorizontalGestures(
+    viewport,
+    () => panes[current],
+    (dir) => goTo(current + dir),
+  )
+
+  render()
+}
+
+/* Interactive 1:1 Pigu Desktop Replicas */
+function initGuideLab() {
+  // Step 2: 1:1 Workbench
+  const wbShell = document.getElementById("wb-shell")
+  const wbMain = document.getElementById("wb-main")
+  if (wbShell && wbMain) {
+    const modelModal = document.getElementById("wb-model-modal")
+    const memModal = document.getElementById("wb-mem-modal")
+    const pop5 = document.getElementById("wb-pop-5")
+    const effortPop = document.getElementById("wb-effort-pop")
+    const modelBtn = document.getElementById("wb-model-btn")
+    const effortBtn = document.getElementById("wb-effort-btn")
+    const archSesBtn = document.getElementById("wb-hs-2")
+    const archSesList = document.getElementById("wb-archived-ses-list")
+    const archProjBtn = document.getElementById("wb-archived-proj-btn")
+    const archProjList = document.getElementById("wb-archived-proj-list")
+    const sesCtxMenu = document.getElementById("wb-ses-ctx")
+    const ctxArchItem = document.getElementById("wb-ctx-archive-item")
+    const sbPane = document.getElementById("wb-sandbox-pane")
+    const sideToggle = document.getElementById("wb-side-toggle")
+    const closeSb = document.getElementById("wb-close-sandbox")
+    const bellBtn = document.getElementById("wb-bell-btn")
+    const followBtn = document.getElementById("wb-followup-btn")
+
+    let ctxTargetRow = null
+    let activeProjKey = "local"
+    let selectedEffort = "High"
+    let activeSbRange = "7"
+    let bellEnabled = true
+
+    const closeCtxMenu = () => {
+      if (sesCtxMenu) sesCtxMenu.hidden = true
+      ctxTargetRow = null
+    }
+
+    const positionEffortPop = () => {
+      if (!effortPop || !effortBtn) return
+      const dock = effortPop.parentElement
+      if (!dock) return
+      const btnRect = effortBtn.getBoundingClientRect()
+      const dockRect = dock.getBoundingClientRect()
+      if (btnRect.width > 0 && dockRect.width > 0) {
+        const left = Math.max(8, Math.min(dockRect.width - 156, btnRect.left - dockRect.left))
+        effortPop.style.left = `${left.toFixed(0)}px`
+      }
+    }
+
+    const toggleArchSessions = (forceOpen) => {
+      if (!archSesBtn || !archSesList) return
+      const next = typeof forceOpen === "boolean" ? forceOpen : archSesList.hidden
+      archSesList.hidden = !next
+      archSesBtn.setAttribute("aria-expanded", next ? "true" : "false")
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    const updateArchiveCounts = () => {
+      const activeWrap = document.getElementById("wb-active-ses-list")
+      const shownCountEl = document.getElementById("wb-shown-count")
+      const archLabelEl = document.getElementById("wb-archived-ses-label")
+      const isZh = currentLang() === "zh"
+      if (activeWrap && shownCountEl) {
+        shownCountEl.textContent = String(activeWrap.querySelectorAll(".v2-ses-row").length)
+      }
+      if (archSesList && archLabelEl) {
+        const count = archSesList.querySelectorAll(".v2-ses-row").length
+        archLabelEl.textContent = isZh ? `已收纳会话 (${count})` : `Archived sessions (${count})`
+      }
+    }
+
+    const syncBellVisual = () => {
+      if (!bellBtn) return
+      const fillPath = document.getElementById("wb-bell-fill")
+      const tip = document.getElementById("wb-bell-tip")
+      const isZh = currentLang() === "zh"
+      bellBtn.style.opacity = bellEnabled ? "1" : "0.45"
+      bellBtn.style.color = bellEnabled ? "var(--v2-text)" : "var(--v2-icon-muted)"
+      if (fillPath) fillPath.setAttribute("fill", bellEnabled ? "currentColor" : "none")
+      const msg = bellEnabled
+        ? isZh
+          ? "会话通知：已开启（任务完成或需要关注时提醒，点击关闭）"
+          : "Session notifications: On (alert when task completes or needs attention; click to turn off)"
+        : isZh
+          ? "会话通知：已关闭（点击开启任务完成或需要关注时的提醒）"
+          : "Session notifications: Off (click to enable task completion and permission alerts)"
+      bellBtn.setAttribute("title", msg)
+      if (tip) tip.textContent = msg
+    }
+
+    const syncWbSessionText = () => {
+      const userMsg = document.getElementById("wb-user-msg")
+      const userMetaModel = document.getElementById("wb-user-meta-model")
+      const toolPath = document.getElementById("wb-tool-path")
+      const asstMsg = document.getElementById("wb-asst-msg")
+      const isZh = currentLang() === "zh"
+
+      if (activeProjKey === "ssh" || activeProjKey === "ssh2") {
+        if (userMsg) {
+          userMsg.textContent = isZh
+            ? "排查远程训练流水线 DataLoader 瓶颈并合并融合算子"
+            : "Profile the remote DataLoader bottleneck and fuse step kernels"
+        }
+        if (userMetaModel) userMetaModel.textContent = "antigravity / gemini-3.1-pro"
+        if (toolPath) toolPath.textContent = "train/fused_step.py"
+        if (asstMsg) {
+          asstMsg.textContent = isZh
+            ? "已在 gpu-server 完成融合算子与预取队列改造，点击预览查看吞吐对比："
+            : "Fused step kernels and async prefetch queue on gpu-server — click Preview to inspect throughput:"
+        }
+        return
+      }
+      if (activeProjKey === "local2" || activeProjKey === "arch2") {
+        if (userMsg) {
+          userMsg.textContent = isZh
+            ? "收敛并发 401 下的 Token 刷新锁，避免重复失效跳转"
+            : "Serialize concurrent 401 token refreshes to prevent duplicate sign-out redirects"
+        }
+        if (userMetaModel) userMetaModel.textContent = "claude / claude-opus-4-6"
+        if (toolPath) toolPath.textContent = "src/auth/refreshClient.ts"
+        if (asstMsg) {
+          asstMsg.textContent = isZh
+            ? "已将并发刷新收敛为单飞 Promise，并补齐重放队列单测："
+            : "Collapsed concurrent token refreshes into a single-flight Promise with replay queue tests:"
+        }
+        return
+      }
+      if (userMsg) {
+        userMsg.textContent = isZh
+          ? "复用上一轮 Claude 梳理的接口结构，生成可交互转化漏斗组件"
+          : "Reuse the API schema from Claude's last turn and build an interactive checkout funnel"
+      }
+      if (userMetaModel) userMetaModel.textContent = "codex / gpt-5.4"
+      if (toolPath) toolPath.textContent = "src/components/FunnelView.tsx"
+      if (asstMsg) {
+        asstMsg.textContent = isZh
+          ? "已完成转化漏斗组件与周期切换逻辑，点击代码块右上角预览即可在右侧沙盒直接交互："
+          : "Built the checkout funnel component with range switching — click Preview on the code block to test it live in the sandbox:"
+      }
+    }
+
+    const syncWbComposerLang = () => {
+      const isZh = currentLang() === "zh"
+      const input = document.getElementById("wb-input-text")
+      if (input && !input.dataset.typed) {
+        input.textContent = isZh
+          ? "随便问点什么， / 可查看命令， @ 可添加上下文…"
+          : "Ask anything, / for commands, @ for context…"
+      }
+      const lbl = document.getElementById("wb-effort-label")
+      const metaEffortEl = document.getElementById("wb-user-meta-effort")
+      if (lbl) {
+        lbl.textContent = selectedEffort === "Default" ? (isZh ? "默认" : "Default") : selectedEffort
+      }
+      if (metaEffortEl) {
+        metaEffortEl.textContent = selectedEffort === "Default" ? "" : selectedEffort
+      }
+      if (followBtn) {
+        const isQueue = followBtn.dataset.mode === "queue"
+        followBtn.textContent = isZh ? (isQueue ? "排队" : "引导") : isQueue ? "Queue" : "Steer"
+      }
+    }
+
+    const syncSandboxBars = () => {
+      const is30 = activeSbRange === "30"
+      const isZh = currentLang() === "zh"
+      const b2 = document.getElementById("sb-bar-2")
+      const b3 = document.getElementById("sb-bar-3")
+      const b4 = document.getElementById("sb-bar-4")
+      if (b2) {
+        b2.style.width = is30 ? "86%" : "82%"
+        b2.textContent = isZh
+          ? is30
+            ? "加入购物车 · 74%"
+            : "加入购物车 · 68%"
+          : is30
+            ? "Add to Cart · 74%"
+            : "Add to Cart · 68%"
+      }
+      if (b3) {
+        b3.style.width = is30 ? "70%" : "64%"
+        b3.textContent = isZh
+          ? is30
+            ? "提交订单 · 49%"
+            : "提交订单 · 42%"
+          : is30
+            ? "Checkout · 49%"
+            : "Checkout · 42%"
+      }
+      if (b4) {
+        b4.style.width = is30 ? "55%" : "48%"
+        b4.textContent = isZh
+          ? is30
+            ? "完成支付 · 34%"
+            : "完成支付 · 29%"
+          : is30
+            ? "Payment · 34%"
+            : "Payment · 29%"
+      }
+    }
+
+    onLangChange(() => {
+      updateArchiveCounts()
+      syncBellVisual()
+      syncWbSessionText()
+      syncWbComposerLang()
+      syncSandboxBars()
+    })
+
+    const setSandboxOpen = (open) => {
+      if (sbPane) sbPane.hidden = !open
+      wbMain.classList.toggle("with-side", open)
+      wbShell.classList.toggle("compact-sidebar", open)
+      if (sideToggle) sideToggle.classList.toggle("pressed", open)
+    }
+
+    const setWbStep = (step, popupMode = "none") => {
+      closeCtxMenu()
+      document.querySelectorAll("[data-wb-step]").forEach((el) => {
+        el.classList.toggle("active", Number(el.getAttribute("data-wb-step")) === step)
+      })
+
+      if (modelModal) modelModal.hidden = !(step === 3 && popupMode === "model")
+      if (effortPop) {
+        const showEffort = step === 3 && popupMode === "effort"
+        effortPop.hidden = !showEffort
+        if (showEffort) positionEffortPop()
+      }
+      if (pop5) pop5.hidden = step !== 5
+      if (memModal) memModal.hidden = step !== 6
+      const bellTip = document.getElementById("wb-bell-tip")
+      if (bellTip) bellTip.hidden = step !== 7
+      setSandboxOpen(step === 4)
+
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    if (modelBtn) {
+      modelBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const nextOpen = modelModal ? modelModal.hidden : true
+        setWbStep(3, nextOpen ? "model" : "none")
+      })
+    }
+
+    if (effortBtn) {
+      effortBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const nextOpen = effortPop ? effortPop.hidden : true
+        setWbStep(3, nextOpen ? "effort" : "none")
+      })
+    }
+
+    if (archProjBtn && archProjList) {
+      archProjBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const next = archProjList.hidden
+        archProjList.hidden = !next
+        archProjBtn.setAttribute("aria-expanded", next ? "true" : "false")
+        requestAnimationFrame(drawAllStageArrows)
+      })
+    }
+
+    document.querySelectorAll("[data-wb-step]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const step = Number(el.getAttribute("data-wb-step"))
+        if (step === 2) {
+          toggleArchSessions()
+          setWbStep(2, "none")
+          return
+        }
+        if (step === 3) {
+          const nextEffort = effortPop ? effortPop.hidden : false
+          setWbStep(3, nextEffort ? "effort" : "none")
+          return
+        }
+        if (step === 4 && sbPane && !sbPane.hidden && el.classList.contains("active")) {
+          setWbStep(3, "none")
+          return
+        }
+        if (step === 7) {
+          if (el.id === "wb-bell-btn" && el.classList.contains("active")) {
+            bellEnabled = !bellEnabled
+            syncBellVisual()
+          }
+          setWbStep(7, "none")
+          return
+        }
+        setWbStep(step, "none")
+      })
+    })
+
+    if (sideToggle) {
+      sideToggle.addEventListener("click", () => {
+        const nextOpen = sbPane ? sbPane.hidden : true
+        setWbStep(nextOpen ? 4 : 3, "none")
+      })
+    }
+
+    if (closeSb) {
+      closeSb.addEventListener("click", () => setWbStep(3, "none"))
+    }
+
+    if (followBtn) {
+      followBtn.addEventListener("click", () => {
+        followBtn.dataset.mode = followBtn.dataset.mode === "queue" ? "steer" : "queue"
+        syncWbComposerLang()
+      })
+    }
+
+    document.querySelectorAll("[data-close-wb-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => setWbStep(3, "none"))
+    })
+
+    ;[modelModal, memModal].forEach((backdrop) => {
+      if (!backdrop) return
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) setWbStep(3, "none")
+      })
+    })
+
+    document.addEventListener("click", () => {
+      closeCtxMenu()
+    })
+
+    document.querySelectorAll("[data-pick-model]").forEach((opt) => {
+      opt.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const [prov, mod, meta] = (opt.getAttribute("data-pick-model") || "").split("|")
+        document.querySelectorAll("[data-pick-model]").forEach((o) => o.classList.remove("selected"))
+        opt.classList.add("selected")
+        const pEl = document.getElementById("wb-model-prov")
+        const mEl = document.getElementById("wb-model-name")
+        const metaModelEl = document.getElementById("wb-user-meta-model")
+        if (pEl && prov) pEl.textContent = prov
+        if (mEl && mod) mEl.textContent = mod
+        if (metaModelEl && meta) metaModelEl.textContent = meta
+        setWbStep(3, "none")
+      })
+    })
+
+    document.querySelectorAll("[data-pick-effort]").forEach((opt) => {
+      opt.addEventListener("click", (e) => {
+        e.stopPropagation()
+        selectedEffort = opt.getAttribute("data-pick-effort") || "High"
+        document.querySelectorAll("[data-pick-effort]").forEach((o) => {
+          const active = o === opt
+          o.classList.toggle("selected", active)
+          const chk = o.querySelector(".effort-chk")
+          if (chk) chk.textContent = active ? "✓" : ""
+        })
+        syncWbComposerLang()
+        setWbStep(3, "none")
+      })
+    })
+
+    document.querySelectorAll("[data-pick-slash]").forEach((opt) => {
+      opt.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const val = opt.getAttribute("data-pick-slash") || ""
+        const input = document.getElementById("wb-input-text")
+        if (input) {
+          input.dataset.typed = "true"
+          input.textContent = `${val} `
+          input.style.color = "var(--v2-text)"
+        }
+        if (pop5) pop5.hidden = true
+      })
+    })
+
+    document.querySelectorAll(".demo-mem-toggle").forEach((sw) => {
+      sw.addEventListener("click", (e) => {
+        e.stopPropagation()
+        sw.classList.toggle("on")
+        const gTotal = document.querySelectorAll('.demo-mem-toggle[data-scope="g"]').length
+        const pTotal = document.querySelectorAll('.demo-mem-toggle[data-scope="p"]').length
+        const gCount = document.querySelectorAll('.demo-mem-toggle[data-scope="g"].on').length
+        const pCount = document.querySelectorAll('.demo-mem-toggle[data-scope="p"].on').length
+        const gEl = document.getElementById("mem-g-count")
+        const pEl = document.getElementById("mem-p-count")
+        if (gEl) gEl.textContent = `${gCount} / ${gTotal}`
+        if (pEl) pEl.textContent = `${pCount} / ${pTotal}`
+      })
+    })
+
+    const bindSessionRow = (row) => {
+      row.addEventListener("click", (e) => {
+        e.stopPropagation()
+        closeCtxMenu()
+        document.querySelectorAll("[data-demo-proj]").forEach((r) => r.classList.remove("selected"))
+        row.classList.add("selected")
+        activeProjKey = row.getAttribute("data-demo-proj") || "local"
+        syncWbSessionText()
+      })
+
+      row.addEventListener("contextmenu", (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!sesCtxMenu || !ctxArchItem) return
+        ctxTargetRow = row
+        const isArchived = row.getAttribute("data-archived") === "true"
+        const isZh = currentLang() === "zh"
+        const span = ctxArchItem.querySelector("span")
+        if (span) {
+          span.textContent = isArchived
+            ? isZh
+              ? "恢复展示会话"
+              : "Unarchive session"
+            : isZh
+              ? "收纳会话"
+              : "Archive session"
+        }
+        const shellRect = wbShell.getBoundingClientRect()
+        sesCtxMenu.style.left = `${Math.min(shellRect.width - 146, e.clientX - shellRect.left)}px`
+        sesCtxMenu.style.top = `${Math.min(shellRect.height - 110, e.clientY - shellRect.top)}px`
+        sesCtxMenu.hidden = false
+      })
+    }
+
+    document.querySelectorAll("[data-demo-proj]").forEach(bindSessionRow)
+
+    if (sesCtxMenu) {
+      sesCtxMenu.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const item = e.target.closest("[data-ctx-act]")
+        if (!item) return
+        const act = item.getAttribute("data-ctx-act")
+        if (act === "archive" && ctxTargetRow && archSesList) {
+          const activeWrap = document.getElementById("wb-active-ses-list")
+          const isArchived = ctxTargetRow.getAttribute("data-archived") === "true"
+          if (isArchived && activeWrap) {
+            ctxTargetRow.removeAttribute("data-archived")
+            activeWrap.appendChild(ctxTargetRow)
+          } else if (!isArchived) {
+            ctxTargetRow.setAttribute("data-archived", "true")
+            archSesList.appendChild(ctxTargetRow)
+            toggleArchSessions(true)
+          }
+          updateArchiveCounts()
+          requestAnimationFrame(drawAllStageArrows)
+        }
+        closeCtxMenu()
+      })
+    }
+
+    const sbToggleSrc = document.getElementById("sb-toggle-src")
+    if (sbToggleSrc) {
+      sbToggleSrc.addEventListener("click", () => {
+        const canvas = document.getElementById("sb-live-canvas")
+        const src = document.getElementById("sb-live-source")
+        if (!canvas || !src) return
+        const showCode = !canvas.hidden
+        canvas.hidden = showCode
+        src.hidden = !showCode
+        sbToggleSrc.classList.toggle("pressed", showCode)
+      })
+    }
+
+    document.querySelectorAll(".sb-range-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeSbRange = btn.getAttribute("data-sb-range") || "7"
+        document.querySelectorAll(".sb-range-btn").forEach((b) => {
+          const active = b === btn
+          b.style.background = active ? "#161616" : "transparent"
+          b.style.color = active ? "#ffffff" : "#5c5c5c"
+        })
+        syncSandboxBars()
+      })
+    })
+
+    updateArchiveCounts()
+    syncBellVisual()
+    syncWbSessionText()
+    syncWbComposerLang()
+    syncSandboxBars()
+  }
+
+  // Step 3: 1:1 Settings -> Models (Add SSH Server + Add API Provider + Hot Upgrade)
+  const sshModal = document.getElementById("ssh-modal")
+  const provModal = document.getElementById("prov-modal")
+  const sshUpgBtn = document.getElementById("ssh-hs-upg")
+  const sshVer = document.getElementById("ssh-ver-badge")
+
+  const syncSshUpgradeText = () => {
+    if (!sshUpgBtn) return
+    const isZh = currentLang() === "zh"
+    const mode = sshUpgBtn.dataset.mode || "available"
+    if (mode === "busy") {
+      sshUpgBtn.textContent = isZh ? "升级中…" : "Upgrading…"
+    } else if (mode === "latest") {
+      sshUpgBtn.textContent = isZh ? "已是最新" : "Up to date"
+    } else {
+      sshUpgBtn.textContent = isZh ? "升级至 v1.0.4" : "Upgrade to v1.0.4"
+    }
+  }
+
+  onLangChange(syncSshUpgradeText)
+
+  const setSshFocus = (idx) => {
+    document.querySelectorAll("[data-ssh-focus]").forEach((el) => {
+      el.classList.toggle("active", Number(el.getAttribute("data-ssh-focus")) === idx)
+    })
+    if (sshModal) sshModal.hidden = idx !== 2
+    if (provModal) provModal.hidden = idx !== 3
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  document.querySelectorAll("[data-ssh-focus]").forEach((el) => {
+    el.addEventListener("click", () => {
+      setSshFocus(Number(el.getAttribute("data-ssh-focus")))
+    })
+  })
+
+  document.querySelectorAll("[data-close-ssh]").forEach((btn) => {
+    btn.addEventListener("click", () => setSshFocus(1))
+  })
+
+  ;[sshModal, provModal].forEach((backdrop) => {
+    if (!backdrop) return
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) setSshFocus(1)
+    })
+  })
+
+  if (sshUpgBtn) {
+    sshUpgBtn.dataset.mode = "available"
+    syncSshUpgradeText()
+    sshUpgBtn.addEventListener("click", () => {
+      if (sshUpgBtn.dataset.mode !== "available") return
+      sshUpgBtn.dataset.mode = "busy"
+      syncSshUpgradeText()
+      requestAnimationFrame(drawAllStageArrows)
+      setTimeout(() => {
+        sshUpgBtn.dataset.mode = "latest"
+        syncSshUpgradeText()
+        sshUpgBtn.className = "v2-btn ghost hl-target active"
+        if (sshVer) sshVer.textContent = "v1.0.4"
+        requestAnimationFrame(drawAllStageArrows)
+      }, 800)
+    })
+  }
+
+  // Step 4: 1:1 Settings -> Extensions (MCP / Plugins / Skills / Multimodal)
+  const mmModal = document.getElementById("mm-modal")
+  const extMcpForm = document.getElementById("ext-mcp-form")
+  const extSrvBtn = document.getElementById("ext-srv-btn")
+  const extSrvName = document.getElementById("ext-srv-name")
+
+  const syncExtSrvLabel = () => {
+    if (!extSrvName) return
+    const isLocal = extSrvName.dataset.srv !== "ssh"
+    extSrvName.textContent = isLocal ? (currentLang() === "zh" ? "本机" : "Local") : "gpu-server"
+  }
+
+  onLangChange(syncExtSrvLabel)
+  syncExtSrvLabel()
+
+  const switchExtTab = (tabName) => {
+    document.querySelectorAll("[data-ext-tab]").forEach((btn) => {
+      btn.classList.toggle("selected", btn.getAttribute("data-ext-tab") === tabName)
+    })
+    ;["mcps", "plugins", "skills"].forEach((name) => {
+      const pane = document.getElementById(`ext-pane-${name}`)
+      if (pane) pane.hidden = name !== tabName
+    })
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  const setExtFocus = (idx) => {
+    document.querySelectorAll("[data-ext-focus]").forEach((el) => {
+      el.classList.toggle("active", Number(el.getAttribute("data-ext-focus")) === idx)
+    })
+    if (idx === 3) {
+      switchExtTab("mcps")
+      if (extMcpForm) extMcpForm.hidden = !extMcpForm.hidden
+    }
+    if (mmModal) mmModal.hidden = idx !== 4
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  document.querySelectorAll("[data-ext-focus]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-ext-tab]")) return
+      setExtFocus(Number(el.getAttribute("data-ext-focus")))
+    })
+  })
+
+  document.querySelectorAll("[data-ext-tab]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      switchExtTab(btn.getAttribute("data-ext-tab") || "mcps")
+      setExtFocus(2)
+    })
+  })
+
+  if (extSrvBtn && extSrvName) {
+    extSrvBtn.addEventListener("click", () => {
+      extSrvName.dataset.srv = extSrvName.dataset.srv === "ssh" ? "local" : "ssh"
+      syncExtSrvLabel()
+    })
+  }
+
+  document.querySelectorAll("[data-close-ext]").forEach((btn) => {
+    btn.addEventListener("click", () => setExtFocus(1))
+  })
+
+  if (mmModal) {
+    mmModal.addEventListener("click", (e) => {
+      if (e.target === mmModal) setExtFocus(1)
+    })
+  }
+
+  // Step 5: 1:1 Settings -> Mobile & DialogAddMobileRobot
+  const mobModal = document.getElementById("mob-modal")
+  const mobTitle = document.getElementById("mob-modal-title")
+  const mobStep1 = document.getElementById("mob-step-1")
+  const mobStep2 = document.getElementById("mob-step-2")
+  const mobBack = document.getElementById("mob-back-step1")
+  let activePlatRow = null
+
+  const syncMobWizardTitle = () => {
+    if (!mobTitle) return
+    const isZh = currentLang() === "zh"
+    if (mobStep2 && !mobStep2.hidden && activePlatRow) {
+      const name = isZh
+        ? activePlatRow.getAttribute("data-pick-plat-zh") || "飞书 / Lark"
+        : activePlatRow.getAttribute("data-pick-plat") || "Feishu / Lark"
+      mobTitle.textContent = isZh ? `配置 · ${name}` : `Configure · ${name}`
+      return
+    }
+    mobTitle.textContent = isZh ? "选择接入平台" : "Select Platform"
+  }
+
+  onLangChange(syncMobWizardTitle)
+
+  const resetMobWizard = () => {
+    activePlatRow = null
+    if (mobStep1) mobStep1.hidden = false
+    if (mobStep2) mobStep2.hidden = true
+    syncMobWizardTitle()
+  }
+
+  const setMobFocus = (idx) => {
+    document.querySelectorAll("[data-mob-focus]").forEach((el) => {
+      el.classList.toggle("active", Number(el.getAttribute("data-mob-focus")) === idx)
+    })
+    if (mobModal) {
+      if (idx === 2) resetMobWizard()
+      mobModal.hidden = idx !== 2
+    }
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  document.querySelectorAll("[data-pick-plat]").forEach((row) => {
+    row.addEventListener("click", () => {
+      activePlatRow = row
+      if (mobStep1) mobStep1.hidden = true
+      if (mobStep2) mobStep2.hidden = false
+      syncMobWizardTitle()
+    })
+  })
+
+  if (mobBack) mobBack.addEventListener("click", resetMobWizard)
+
+  document.querySelectorAll("[data-mob-focus]").forEach((el) => {
+    el.addEventListener("click", () => {
+      setMobFocus(Number(el.getAttribute("data-mob-focus")))
+    })
+  })
+
+  document.querySelectorAll("[data-close-mob]").forEach((btn) => {
+    btn.addEventListener("click", () => setMobFocus(1))
+  })
+
+  // Step 6: 1:1 Settings -> General (Language, Color Scheme, Theme, Zoom)
+  const setGenFocus = (idx) => {
+    document.querySelectorAll("[data-gen-focus]").forEach((el) => {
+      el.classList.toggle("active", Number(el.getAttribute("data-gen-focus")) === idx)
+    })
+    requestAnimationFrame(drawAllStageArrows)
+  }
+
+  document.querySelectorAll("[data-gen-focus]").forEach((el) => {
+    el.addEventListener("click", () => {
+      setGenFocus(Number(el.getAttribute("data-gen-focus")))
+    })
+  })
+
+  const genLangBtn = document.getElementById("gen-hs-lang")
+  const genLangVal = document.getElementById("gen-lang-val")
+  const syncGenLangVal = () => {
+    if (genLangVal) {
+      genLangVal.textContent = currentLang() === "zh" ? "简体中文" : "English"
+    }
+  }
+  onLangChange(syncGenLangVal)
+  syncGenLangVal()
+
+  if (genLangBtn) {
+    genLangBtn.addEventListener("click", () => {
+      setLang(currentLang() === "en" ? "zh" : "en")
+    })
+  }
+
+  const genSchemeBtn = document.getElementById("gen-scheme-btn")
+  if (genSchemeBtn) {
+    genSchemeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      setGenFocus(3)
+      const themeToggle = document.getElementById("theme-toggle")
+      if (themeToggle) themeToggle.click()
+    })
+  }
+
+  const genThemeBtn = document.getElementById("gen-theme-btn")
+  const genThemeVal = document.getElementById("gen-theme-val")
+  if (genThemeBtn && genThemeVal) {
+    const themes = ["Pigu", "GitHub", "Catppuccin", "One Dark"]
+    genThemeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      setGenFocus(3)
+      const idx = themes.indexOf(genThemeVal.textContent || "Pigu")
+      genThemeVal.textContent = themes[(idx + 1) % themes.length]
+    })
+  }
+
+  const genZoomBtn = document.getElementById("gen-hs-zoom")
+  const genZoomVal = document.getElementById("gen-zoom-val")
+  if (genZoomBtn && genZoomVal) {
+    const zooms = ["100%", "110%", "125%", "90%"]
+    genZoomBtn.addEventListener("click", () => {
+      const idx = zooms.indexOf(genZoomVal.textContent || "100%")
+      genZoomVal.textContent = zooms[(idx + 1) % zooms.length]
+    })
+  }
+
+  // Allow clicking Settings sub-nav items ("Models" / "Extensions" / "Mobile" / "General") to jump directly between Steps 3–6
+  document.querySelectorAll(".pigu-settings-nav .v2-nav-item[data-jump-step]").forEach((item) => {
+    item.addEventListener("click", () => {
+      if (!jumpToGuideStep || item.classList.contains("selected")) return
+      const targetStep = Number(item.getAttribute("data-jump-step"))
+      if (!Number.isNaN(targetStep)) jumpToGuideStep(targetStep)
+    })
+  })
+
+  document.querySelectorAll(".demo-v2-sw").forEach((sw) => {
+    sw.addEventListener("click", (e) => {
+      e.stopPropagation()
+      sw.classList.toggle("on")
+    })
+  })
+
+  const guardToggle = document.getElementById("guard-toggle")
+  const guardBadge = document.getElementById("guard-badge")
+  if (guardToggle && guardBadge) {
+    guardToggle.addEventListener("click", (e) => {
+      e.stopPropagation()
+      const on = guardToggle.classList.toggle("on")
+      guardBadge.hidden = !on
+    })
+  }
+
+  window.addEventListener("resize", () => requestAnimationFrame(drawAllStageArrows))
+  setTimeout(drawAllStageArrows, 60)
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initLang()
+  initTheme()
+  initSmartDownload()
+  initCopyButtons()
+  initGitHubStars()
+  initSlideDeck()
+  initGuideDeck()
+  initGuideLab()
+})

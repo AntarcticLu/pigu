@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" fill="none">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", "Menlo", "Consolas", ui-monospace, monospace; }
+  </style>
+
+  <rect x="1" y="1" width="1198" height="538" rx="28" fill="#FBFBFD" stroke="#E5E5EA" stroke-width="1.5" />
+
+  <g transform="translate(556, 42)">
+    <rect x="0" y="0" width="88" height="88" rx="22" fill="#FFFFFF" stroke="#FF5A1F" stroke-width="2" />
+    <g transform="translate(22, 17) scale(0.55)">
+      <path opacity="0.25" d="M60 50H20V30H60V50Z" fill="#FF5A1F" />
+      <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="#FF5A1F" />
+    </g>
+  </g>
+
+  <text x="600" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#FF5A1F" letter-spacing="2.4">RELEASE v1.0.4</text>
+
+  <g transform="translate(514, 176) scale(1.5)" fill="none">
+    <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="#1D1D1F" />
+    <path d="M6 30H18V12H6V30ZM24 36H6V42H0V6H24V36Z" fill="#1D1D1F" />
+    <path opacity="0.22" d="M48 30H36V18H48V30Z" fill="#1D1D1F" />
+    <path d="M48 6H36V0H48V6ZM48 36H36V12H48V36Z" fill="#1D1D1F" />
+    <path opacity="0.22" d="M78 24H66V18H78V24Z" fill="#1D1D1F" />
+    <path d="M78 12H66V24H78V12ZM84 42H60V36H78V30H60V6H84V42Z" fill="#1D1D1F" />
+    <path opacity="0.22" d="M108 30H96V18H108V30Z" fill="#1D1D1F" />
+    <path d="M96 6V30H108V6H114V36H90V6H96Z" fill="#1D1D1F" />
+  </g>
+
+  <text x="600" y="280" text-anchor="middle" class="sans" font-size="28" font-weight="700" fill="#6E6E73" letter-spacing="-0.4">
+    把顶级 AI 算力，装进日常聊天框与桌面工作台。
+  </text>
+
+  <g transform="translate(64, 322)">
+    <rect x="0" y="0" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="26" y="36" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">统管 9 大厂商</text>
+    <text x="298" y="36" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">01</text>
+    <text x="26" y="60" class="sans" font-size="13" fill="#6E6E73">Claude · Codex · Antigravity · OpenCode 双向同步</text>
+
+    <rect x="364" y="0" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="390" y="36" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">换脑不失忆</text>
+    <text x="662" y="36" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">02</text>
+    <text x="390" y="60" class="sans" font-size="13" fill="#6E6E73">同窗无损切换 CLI 与云端 API，直通原生 /compact</text>
+
+    <rect x="728" y="0" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="754" y="36" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">免装新 App 远控</text>
+    <text x="1026" y="36" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">03</text>
+    <text x="754" y="60" class="sans" font-size="13" fill="#6E6E73">飞书 · 微信 · 钉钉 · 企微 · QQ 三端传文件与拉群</text>
+
+    <rect x="0" y="98" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="26" y="134" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">Artifacts 实时沙盒</text>
+    <text x="298" y="134" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">04</text>
+    <text x="26" y="158" class="sans" font-size="13" fill="#6E6E73">右侧即时渲染 HTML · React · 图表，全引擎共享</text>
+
+    <rect x="364" y="98" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="390" y="134" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">双栏长期记忆</text>
+    <text x="662" y="134" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">05</text>
+    <text x="390" y="158" class="sans" font-size="13" fill="#6E6E73">全局与项目 .md 独立开关，自动同步 CLAUDE.md</text>
+
+    <rect x="728" y="98" width="344" height="82" rx="20" fill="#FFFFFF" stroke="#E5E5EA" />
+    <text x="754" y="134" class="sans" font-size="20" font-weight="800" fill="#1D1D1F">任意 SSH 热升级</text>
+    <text x="1026" y="134" class="mono" font-size="16" font-weight="800" fill="#FF5A1F">06</text>
+    <text x="754" y="158" class="sans" font-size="13" fill="#6E6E73">86.5 MB 空白机自动装，设备独立版本与一键热升级</text>
+  </g>
+</svg>

@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pigu — Multi-Engine AI Coding Workbench</title>
+  <meta name="description" content="Put frontier AI compute inside your everyday chat apps and desktop workbench. Orchestrate 9 CLI engines, hot-swap models in one session, connect remote SSH servers, and code from mobile IMs with zero extra apps." />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="stage-shell">
+    <!-- Unified Borderless Top Bar -->
+    <header class="site-topbar">
+      <div class="topbar-left">
+        <a href="index.html" class="brand-row">
+          <span class="brand-box">
+            <svg width="13" height="16" viewBox="0 0 80 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path opacity="0.28" d="M60 50H20V30H60V50Z" fill="currentColor" />
+              <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-name">Pigu</span>
+        </a>
+
+        <span class="topbar-sep" aria-hidden="true"></span>
+
+        <div class="ghost-tabs" role="tablist" aria-label="PPT Version Switcher" data-zh-aria="选择发布会 PPT 版本">
+          <button type="button" class="ghost-tab active mono" data-switch-deck="v1.0.0">v1.0.0</button>
+          <button type="button" class="ghost-tab mono" data-switch-deck="v0.0.1">v0.0.1</button>
+        </div>
+
+        <span id="ppt-counter" class="top-meta mono">01 / 08</span>
+        <button type="button" id="teleprompter-btn" class="ghost-action" data-zh="提词器 (S)">Notes (S)</button>
+      </div>
+
+      <div class="topbar-right">
+        <nav class="mode-switch" aria-label="Page Switcher" data-zh-aria="页面切换">
+          <a href="index.html" class="mode-switch-item active" aria-current="page" data-zh="首页">Home</a>
+          <a href="guide.html" class="mode-switch-item" data-zh="教程">Guide</a>
+        </nav>
+
+        <a href="https://github.com/AntarcticLu/pigu" target="_blank" rel="noopener" class="ghost-action mono" aria-label="GitHub Repository" data-zh-aria="GitHub 仓库">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+          </svg>
+          <span id="gh-stars">271</span>
+        </a>
+
+        <button type="button" id="lang-toggle" class="ghost-action" aria-label="Switch language">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z" />
+          </svg>
+          <span id="lang-toggle-label">中文</span>
+        </button>
+
+        <button type="button" id="theme-toggle" class="ghost-action" aria-label="Toggle color theme" data-zh-aria="切换深浅色主题">
+          <svg id="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <span id="theme-toggle-label">Light</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Horizontal Slide Stage -->
+    <main id="ppt-viewport" class="h-viewport">
+
+      <!-- ========================================================
+           DECK A: v1.0.0 LAUNCH KEYNOTE (8 SLIDES)
+           ======================================================== -->
+      <div class="ppt-deck h-track" data-deck="v1.0.0">
+        <!-- v1.0.0 Slide 1 -->
+        <section class="ppt-slide active" style="text-align:center">
+          <div class="hero-emblem">
+            <svg width="44" height="54" viewBox="0 0 80 100" fill="none"><path opacity="0.25" d="M60 50H20V30H60V50Z" fill="currentColor"/><path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="currentColor"/></svg>
+          </div>
+          <p class="kicker">RELEASE v1.0.0</p>
+          <svg class="hero-wordmark" viewBox="0 0 114 42" fill="none">
+            <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="currentColor"/><path d="M6 30H18V12H6V30ZM24 36H6V42H0V6H24V36Z" fill="currentColor"/>
+            <path opacity="0.22" d="M48 30H36V18H48V30Z" fill="currentColor"/><path d="M48 6H36V0H48V6ZM48 36H36V12H48V36Z" fill="currentColor"/>
+            <path opacity="0.22" d="M78 24H66V18H78V24Z" fill="currentColor"/><path d="M78 12H66V24H78V12ZM84 42H60V36H78V30H60V6H84V42Z" fill="currentColor"/>
+            <path opacity="0.22" d="M108 30H96V18H108V30Z" fill="currentColor"/><path d="M96 6V30H108V6H114V36H90V6H96Z" fill="currentColor"/>
+          </svg>
+          <p class="hero-lead" data-zh="把顶级 AI 算力，装进日常聊天框。">Frontier AI compute, right inside your everyday chat.</p>
+          <div class="tag-row">
+            <span class="keynote-chip highlight" data-zh="免装新 App">Zero Extra App</span>
+            <span class="keynote-chip" data-zh="三端文件互传">3-Way File Sync</span>
+            <span class="keynote-chip" data-zh="群聊共享留痕">Group Share &amp; Audit</span>
+            <span class="keynote-chip" data-zh="全平台瘦身">Ultra-Slim Footprint</span>
+          </div>
+          <div class="hero-actions">
+            <a id="smart-download-btn" href="https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-darwin-arm64.tar.gz" class="cta-lg primary">
+              <span id="smart-download-label">Download for macOS</span>
+              <span>↓</span>
+            </a>
+            <a href="guide.html" class="cta-lg" data-zh="进入交互式操作教程 →">Interactive Guide →</a>
+            <a href="https://github.com/AntarcticLu/pigu/releases/latest" target="_blank" rel="noopener" class="cta-lg" data-zh="全平台安装包">All Platforms</a>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 2 -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">01 · FOUNDATION</p>
+            <h2 class="slide-title" data-zh="四大底座，全面硬化。">Four Pillars, Fully Hardened.</h2>
+          </div>
+          <div class="ppt-grid-2">
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between;padding:30px 28px">
+              <span style="font-size:26px;font-weight:800" data-zh="统管 9 大厂商">Unify 9 Agent Engines</span>
+              <span class="mono accent-text" style="font-size:22px;font-weight:800">01</span>
+            </div>
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between;padding:30px 28px">
+              <span style="font-size:26px;font-weight:800" data-zh="换脑不失忆">Hot-Swap Without Memory Loss</span>
+              <span class="mono accent-text" style="font-size:22px;font-weight:800">02</span>
+            </div>
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between;padding:30px 28px">
+              <span style="font-size:26px;font-weight:800" data-zh="任意 SSH 直连">Zero-Config SSH Connect</span>
+              <span class="mono accent-text" style="font-size:22px;font-weight:800">03</span>
+            </div>
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between;padding:30px 28px">
+              <span style="font-size:26px;font-weight:800" data-zh="插件 · MCP · Skill">Plugins · MCP · Skills</span>
+              <span class="mono accent-text" style="font-size:22px;font-weight:800">04</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 3 -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">02 · ZERO-APP MOBILE</p>
+            <h2 class="slide-title" data-zh="免装新 App。<br /><span class=&quot;accent-text&quot;>打开聊天框，直接写代码。</span>">No New App Required.<br /><span class="accent-text">Open your chat, ship real code.</span></h2>
+          </div>
+          <div class="ppt-grid-5">
+            <div class="im-card">
+              <div class="im-icon-wrap">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path fill="#00D6B9" d="M6.14 3.8a28.88 28.88 0 0 1 6.6 7.63l1.7-1.67a8.37 8.37 0 0 1 2.82-1.83 12.23 12.23 0 0 0-2.32-4.28.67.67 0 0 0-.53-.25H6.28c-.21 0-.3.27-.14.4Z"/><path fill="#1D5CFF" d="M1.63 9.75a.23.23 0 0 0-.4.16v7.96c0 .23.12.44.3.56a12.95 12.95 0 0 0 14.08.2c.78-.5 1.39-.92 2.04-1.55-1.05.3-2.2.33-3.37.01A28.99 28.99 0 0 1 1.63 9.75Z"/><path fill="#3370FF" d="M11.04 14.56c1.23.52 2.34.97 3.65 1.32a4.75 4.75 0 0 0 5.63-2.4l1.32-2.63c.3-.64.67-1.23 1.12-1.78a6.2 6.2 0 0 0-2.3-.44c-1.9 0-3.7.73-5.06 2.06l-2.02 2c-.72.7-1.5 1.33-2.34 1.87Z"/></svg>
+              </div>
+              <div class="im-label" data-zh="飞书">Feishu / Lark</div>
+            </div>
+            <div class="im-card">
+              <div class="im-icon-wrap">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path fill="#07C160" d="M18.575 13.711a.91.91 0 0 0 .898-.898.895.895 0 0 0-.898-.898.894.894 0 0 0-.898.898c0 .5.4.898.898.898m-4.425 0a.91.91 0 0 0 .898-.898c0-.498-.4-.898-.898-.898a.894.894 0 0 0-.898.898c0 .5.399.898.898.898m6.567 5.04a.35.35 0 0 0-.172.37c0 .048 0 .098.025.147.098.417.294 1.081.294 1.106 0 .073.025.122.025.172a.22.22 0 0 1-.221.22c-.05 0-.074-.024-.123-.048l-1.449-.836a.8.8 0 0 0-.344-.098c-.073 0-.147 0-.196.024-.688.197-1.4.295-2.161.295-3.66 0-6.607-2.457-6.607-5.505s2.947-5.505 6.607-5.505c3.659 0 6.606 2.458 6.606 5.505 0 1.647-.884 3.146-2.284 4.154M16.674 8.099a9 9 0 0 0-.28-.005c-4.174 0-7.606 2.86-7.606 6.505 0 .554.08 1.09.228 1.6h-.089a10 10 0 0 1-2.584-.368c-.074-.025-.148-.025-.222-.025a.83.83 0 0 0-.419.123l-1.747 1.005a.35.35 0 0 1-.148.05.273.273 0 0 1-.27-.27c0-.074.024-.123.049-.197.024-.024.246-.834.369-1.324 0-.05.024-.123.024-.172a.56.56 0 0 0-.221-.441C2.059 13.376 1 11.586 1 9.599 1.001 5.944 4.571 3 8.951 3c3.765 0 6.93 2.169 7.723 5.098"/></svg>
+              </div>
+              <div class="im-label" data-zh="微信">WeChat</div>
+            </div>
+            <div class="im-card">
+              <div class="im-icon-wrap">
+                <svg width="28" height="28" viewBox="0 0 1024 1024" fill="none"><path fill="#0089FF" d="M573.7 252.5C422.5 197.4 201.3 96.7 201.3 96.7c-15.7-4.1-17.9 11.1-17.9 11.1-5 61.1 33.6 160.5 53.6 182.8 19.9 22.3 319.1 113.7 319.1 113.7S326 357.9 270.5 341.9c-55.6-16-37.9 17.8-37.9 17.8 11.4 61.7 64.9 131.8 107.2 138.4 42.2 6.6 220.1 4 220.1 4s-35.5 4.1-93.2 11.9c-42.7 5.8-97 12.5-111.1 17.8-33.1 12.5 24 62.6 24 62.6 84.7 76.8 129.7 50.5 129.7 50.5 33.3-10.7 61.4-18.5 85.2-24.2L565 743.1h84.6L603 928l205.3-271.9H700.8l22.3-38.7S799.8 496.1 829 433.8c5-10.8 8.6-19.7 10-25.8 17-71.3-114.5-99.4-265.8-154.5"/></svg>
+              </div>
+              <div class="im-label" data-zh="钉钉">DingTalk</div>
+            </div>
+            <div class="im-card">
+              <div class="im-icon-wrap">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path fill="#0082EF" d="M17.326 8.158a6.6 6.6 0 0 0-1.178-1.674c-1.266-1.307-3.067-2.19-5.102-2.417a9.3 9.3 0 0 0-2.124 0c-2.061.228-3.882 1.107-5.14 2.405A6.7 6.7 0 0 0 2.588 8.15 5.7 5.7 0 0 0 2 10.657c0 1.106.332 2.218.988 3.201.391.594 1.092 1.39 1.637 1.83l.983.793-.208.875 1.235-.625.761.225c.84.24 1.72.35 2.548.349.82 0 1.66-.1 2.441-.318.095.7.43 1.337.932 1.81-1.1.35-2.25.51-3.373.508-1.05 0-2.1-.15-3.114-.432l-2.84 1.438c-.48.13-.83-.18-.702-.704l.522-2.493C3.08 16.53 2.25 15.57 1.76 14.83A7.76 7.76 0 0 1 0 10.658C0 6.1 4.1 2.5 9.26 2.07c3.9-.3 7.8 1.7 9.63 5.21.46.94.77 1.94.77 2.98h-2c0-.64-.19-1.33-.56-2.1z"/><circle cx="19" cy="17" r="3.5" fill="#20BA00"/></svg>
+              </div>
+              <div class="im-label" data-zh="企业微信">WeCom</div>
+            </div>
+            <div class="im-card">
+              <div class="im-icon-wrap">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path fill="#0099FF" d="M19.914 14.529a32 32 0 0 0-.676-1.886l-.91-2.246c.002-.026.013-.468.013-.696C18.34 5.86 16.508 2 12 2S5.66 5.86 5.66 9.7c0 .229.011.671.012.697l-.91 2.246a32 32 0 0 0-.675 1.886c-.86 2.737-.581 3.87-.369 3.895.455.054 1.771-2.06 1.771-2.06 0 1.224.637 2.822 2.016 3.976-.515.157-1.147.399-1.554.695-.365.267-.319.54-.253.65.289.481 4.955.307 6.303.157 1.347.15 6.014.324 6.302-.158.066-.11.112-.382-.253-.649-.407-.296-1.039-.538-1.555-.695 1.379-1.154 2.016-2.752 2.016-3.977 0 0 1.316 2.115 1.771 2.06.212-.025.49-1.157-.37-3.894"/></svg>
+              </div>
+              <div class="im-label">QQ</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 4 -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">03 · 3-HOP &amp; FILE SYNC</p>
+            <h2 class="slide-title" data-zh="手机控电脑，穿透服务器。<br /><span class=&quot;accent-text&quot;>三端文件高速互传。</span>">Phone to Mac, Through to GPU.<br /><span class="accent-text">High-Speed 3-Way File Sync.</span></h2>
+          </div>
+          <div class="hop-flow">
+            <div class="hop-node" data-zh="手机">Phone</div>
+            <div class="hop-arrow mono">⇄</div>
+            <div class="hop-node center" data-zh="本机 Pigu">Local Pigu</div>
+            <div class="hop-arrow mono">⇄</div>
+            <div class="hop-node" data-zh="远程服务器">Remote SSH</div>
+          </div>
+          <div class="ppt-grid-2">
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:20px;font-weight:800" data-zh="附件直达远端">Attachments Straight to Server</span><span class="ver-tag mono">UPLOAD →</span></div>
+            <div class="k-card" style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:20px;font-weight:800" data-zh="产物秒回手机">Artifacts Sent Back Instantly</span><span class="ver-tag mono">← .send</span></div>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 5 -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">04 · TEAM &amp; ENTERPRISE</p>
+            <h2 class="slide-title" data-zh="拉个工作群，共享 Pigu。<br /><span class=&quot;accent-text&quot;>权限可控，全程留痕。</span>">Spin Up a Group Chat, Share Pigu.<br /><span class="accent-text">Scoped Access, Full Audit Trail.</span></h2>
+          </div>
+          <div class="ppt-grid-3">
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">01</div><div style="font-size:24px;font-weight:800" data-zh="拉群共享算力">Group Compute Sharing</div></div>
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">02</div><div style="font-size:24px;font-weight:800" data-zh="精细权限管理">Fine-Grained Access</div></div>
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">03</div><div style="font-size:24px;font-weight:800" data-zh="Vibe Coding 留痕">Full Coding Audit Trail</div></div>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 6 -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <p class="kicker">05 · ULTRA SLIM</p>
+            <h2 class="slide-title" data-zh="全平台瘦身，<span class=&quot;accent-text&quot;>比同类更轻。</span>">Trimmed Across Every OS, <span class="accent-text">Lighter Than Peers.</span></h2>
+          </div>
+          <div class="ppt-grid-3" style="margin-bottom:14px">
+            <div class="k-card" style="text-align:center;padding:16px"><div style="font-size:13px;font-weight:700;color:var(--muted)">Windows</div><div class="stat-big mono">278<span style="font-size:16px;margin-left:4px">MB</span></div><span class="ver-tag mono">-42%</span></div>
+            <div class="k-card" style="text-align:center;padding:16px"><div style="font-size:13px;font-weight:700;color:var(--muted)">macOS</div><div class="stat-big mono">243<span style="font-size:16px;margin-left:4px">MB</span></div><span class="ver-tag mono">-25%</span></div>
+            <div class="k-card" style="text-align:center;padding:16px"><div style="font-size:13px;font-weight:700;color:var(--muted)">Linux</div><div class="stat-big mono">86.5<span style="font-size:16px;margin-left:4px">MB</span></div><span class="ver-tag mono" data-zh="单文件">Single Bin</span></div>
+          </div>
+          <div class="ppt-grid-2">
+            <div class="k-card" style="padding:18px 22px">
+              <div style="font-size:15px;font-weight:800" data-zh="桌面端对比（macOS）">Desktop Footprint (macOS)</div>
+              <div class="bar-group mono">
+                <div><div class="bar-row-head accent-text"><span>Pigu</span><span>243 MB</span></div><div class="bar-track"><div class="bar-fill primary" style="width:47.6%"></div></div></div>
+                <div><div class="bar-row-head" style="color:var(--muted)"><span>OpenCode</span><span>288 MB</span></div><div class="bar-track"><div class="bar-fill" style="width:56.5%"></div></div></div>
+                <div><div class="bar-row-head" style="color:var(--muted)"><span>Codex</span><span>510 MB</span></div><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div></div>
+              </div>
+            </div>
+            <div class="k-card" style="padding:18px 22px">
+              <div style="font-size:15px;font-weight:800" data-zh="服务端对比（Linux）">Server Footprint (Linux)</div>
+              <div class="bar-group mono">
+                <div><div class="bar-row-head accent-text"><span>Pigu</span><span>86.5 MB</span></div><div class="bar-track"><div class="bar-fill primary" style="width:47.3%"></div></div></div>
+                <div><div class="bar-row-head" style="color:var(--muted)"><span>OpenCode</span><span>116 MB</span></div><div class="bar-track"><div class="bar-fill" style="width:63.4%"></div></div></div>
+                <div><div class="bar-row-head" style="color:var(--muted)"><span>Codex</span><span>183 MB</span></div><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 7 -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <p class="kicker">06 · COMPARISON</p>
+            <h2 class="slide-title" data-zh="四大产品，同台对比。">Side-by-Side Comparison.</h2>
+          </div>
+          <div class="compare-box">
+            <table class="compare-table">
+              <thead><tr><th data-zh="核心维度">Dimension</th><th class="pigu-col">Pigu</th><th>Alma</th><th>T3 Code</th><th>Agents Anywhere</th></tr></thead>
+              <tbody>
+                <tr><td data-zh="手机免装新 App">Zero-App Mobile Control</td><td class="pigu-col" data-zh="✓ 5 大日常 IM">✓ 5 Daily IMs</td><td class="dim" data-zh="✕ 需装 App">✕ Extra App</td><td class="dim" data-zh="✕ 需装 App">✕ Extra App</td><td class="dim" data-zh="✕ 需装 App">✕ Extra App</td></tr>
+                <tr><td data-zh="三端文件高速互传">3-Way File Transfer</td><td class="pigu-col" data-zh="✓ 直通服务器">✓ Direct to SSH</td><td class="dim" data-zh="✕ 不支持">✕ None</td><td class="dim" data-zh="✕ 不支持">✕ None</td><td class="dim" data-zh="✕ 仅客户端内">✕ Client Only</td></tr>
+                <tr><td data-zh="拉群共享与留痕">Group Share &amp; Audit</td><td class="pigu-col" data-zh="✓ 权限 + 留痕">✓ ACL + Audit</td><td class="dim" data-zh="✕ 单人配对">✕ 1:1 Only</td><td class="dim" data-zh="✕ 个人绑定">✕ Single User</td><td class="dim" data-zh="✕ 无群聊协同">✕ No Groups</td></tr>
+                <tr><td data-zh="开源与原生引擎">Open Source &amp; Native Core</td><td class="pigu-col" data-zh="✓ MIT + 内置引擎">✓ MIT + Built-in</td><td class="dim" data-zh="✕ 闭源应用">✕ Closed</td><td class="dim" data-zh="✕ 无内置引擎">✕ Wrapper</td><td class="dim" data-zh="✕ 无内置引擎">✕ Wrapper</td></tr>
+                <tr><td data-zh="本地与云端同窗热切">In-Session CLI / API Swap</td><td class="pigu-col" data-zh="✓ 无缝混排">✓ Seamless</td><td class="dim" data-zh="✕ 会话割裂">✕ Split Chats</td><td class="dim" data-zh="✕ 仅外部 CLI">✕ CLI Only</td><td class="dim" data-zh="✕ 锁死单引擎">✕ Locked Engine</td></tr>
+                <tr><td data-zh="空白算力机 SSH 自装">Bare-Metal SSH Bootstrap</td><td class="pigu-col" data-zh="✓ 86MB 自动装">✓ 86MB Auto</td><td class="dim" data-zh="✕ 手动 215MB">✕ 215MB Manual</td><td class="dim" data-zh="✕ 免费限 3 台">✕ Max 3 Hosts</td><td class="dim" data-zh="✕ 需配重后端">✕ Heavy Stack</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- v1.0.0 Slide 8 -->
+        <section class="ppt-slide" style="text-align:center">
+          <div class="slide-head">
+            <p class="kicker">07 · NEXT STOP</p>
+            <h2 class="slide-title" data-zh="v1.0.0 正式发布，<span class=&quot;accent-text&quot;>下一站待办。</span>">v1.0.0 Shipped. <span class="accent-text">What’s Next.</span></h2>
+          </div>
+          <div class="ppt-grid-3" style="margin-bottom:24px">
+            <div class="k-card" style="padding:26px 20px"><div class="mono accent-text" style="font-size:20px;font-weight:800;margin-bottom:6px">01</div><div style="font-size:22px;font-weight:800" data-zh="活跃项目动态上浮">Live Project Auto-Float</div></div>
+            <div class="k-card" style="padding:26px 20px"><div class="mono accent-text" style="font-size:20px;font-weight:800;margin-bottom:6px">02</div><div style="font-size:22px;font-weight:800" data-zh="可视化长期记忆">Visual Long-Term Memory</div></div>
+            <div class="k-card" style="padding:26px 20px"><div class="mono accent-text" style="font-size:20px;font-weight:800;margin-bottom:6px">03</div><div style="font-size:22px;font-weight:800" data-zh="Artifacts 实时沙盒">Live Artifacts Sandbox</div></div>
+          </div>
+          <div class="hero-actions">
+            <a href="guide.html" class="cta-lg primary" data-zh="进入交互式操作教程 →">Interactive Guide →</a>
+            <button type="button" data-switch-deck="v0.0.1" class="cta-lg" data-zh="回顾 v0.0.1 首发 PPT">View v0.0.1 Debut PPT</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ========================================================
+           DECK B: v0.0.1 DEBUT LAUNCH KEYNOTE ARCHIVE (8 SLIDES)
+           ======================================================== -->
+      <div class="ppt-deck h-track" data-deck="v0.0.1" hidden>
+        <!-- v0.0.1 Slide 1 -->
+        <section class="ppt-slide active" style="text-align:center">
+          <div class="hero-emblem">
+            <svg width="44" height="54" viewBox="0 0 80 100" fill="none"><path opacity="0.25" d="M60 50H20V30H60V50Z" fill="currentColor"/><path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="currentColor"/></svg>
+          </div>
+          <p class="kicker">RELEASE v0.0.1</p>
+          <svg class="hero-wordmark" viewBox="0 0 114 42" fill="none">
+            <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="currentColor"/><path d="M6 30H18V12H6V30ZM24 36H6V42H0V6H24V36Z" fill="currentColor"/>
+            <path opacity="0.22" d="M48 30H36V18H48V30Z" fill="currentColor"/><path d="M48 6H36V0H48V6ZM48 36H36V12H48V36Z" fill="currentColor"/>
+            <path opacity="0.22" d="M78 24H66V18H78V24Z" fill="currentColor"/><path d="M78 12H66V24H78V12ZM84 42H60V36H78V30H60V6H84V42Z" fill="currentColor"/>
+            <path opacity="0.22" d="M108 30H96V18H108V30Z" fill="currentColor"/><path d="M96 6V30H108V6H114V36H90V6H96Z" fill="currentColor"/>
+          </svg>
+          <p class="hero-lead" data-zh="新一代多引擎 AI 编程工作台。">Next-Gen Multi-Engine AI Coding Workbench.</p>
+          <div class="tag-row">
+            <span class="keynote-chip" data-zh="统管 9 大厂商">9 Agent Engines</span>
+            <span class="keynote-chip" data-zh="单会话跨模型热切">In-Session Model Hot-Swap</span>
+            <span class="keynote-chip" data-zh="SSH 远程服务器零配直连">Zero-Config Remote SSH</span>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 2: 9 Supported Vendors -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <p class="kicker">01 · ECOSYSTEM</p>
+            <h2 class="slide-title" data-zh="一端统管，9 大厂商。">One Workbench, 9 Agent Engines.</h2>
+          </div>
+          <div class="ppt-grid-3" style="margin-bottom:14px">
+            <div class="vendor-card"><div class="vendor-icon" style="color:#D97757"><svg width="22" height="22" viewBox="-11.5 -11.5 123 123" fill="currentColor"><path d="m19.6 66.5 19.7-11 .3-1-.3-.5h-1l-3.3-.2-11.2-.3L14 53l-9.5-.5-2.4-.5L0 49l.2-1.5 2-1.3 2.9.2 6.3.5 9.5.6 6.9.4L38 49.1h1.6l.2-.7-.9-.8L29 41l-10.6-7-8.6-6.1-1.5-2-.6-4.2 2.7-3 4.6.5 11.7 9L37 36l1.5 1.2.7-.7-.7-1.1L33 25l-8.7-14.7-.7-2.6-.4-3 3-4.2L28 0l4.2.6L33.8 2l6.7 15.3L47 29.9l3 7.2.3 1h.7v-.5l2.5-27.1.3-3.2 1.6-3.8 3-2L61 2.6l2 2.9-1.4 9.5L59 27.1l-1.5 8.2h.9l5.1-6.5 9.9-12.1L77 13l2.3-1.8h4.3l3.1 4.7-1.4 4.9-8.1 10.3-8.5 12.8.3.4h.7l26-5 3.5 1.6.4 1.6-1.4 3.4-32.1 7.3.2.3 9.2.8h6.8l12.6 1 3.3 2 1.9 2.7-.3 2-5.1 2.6-28.2-6.7h-.8v.4l12.9 12L89 80.1l.5 2.4-1.3 2-1.4-.2-20.8-16.8h-.5v.7l11.6 17.4.5 4.5-.7 1.4-2.6 1-2.7-.6-16.5-25.2-.5.4-2.9 30.2-1.3 1.5-3 1.2-2.5-2-1.4-3 6.2-31.1v-.2H49L43 72l-16.2 19.9-1.7.7-3-1.5.3-2.8L44 60.2l-.1-.5h-.3L17.2 77.4l-4.7.6-2-2 .2-3 9-6.5Z"/></svg></div><span>Claude Code</span></div>
+            <div class="vendor-card"><div class="vendor-icon" style="color:#10A37F"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 4v16M4 12h16"/></svg></div><span>OpenAI Codex</span></div>
+            <div class="vendor-card"><div class="vendor-icon" style="color:#3186FF"><svg width="22" height="22" viewBox="0 0 40 40" fill="currentColor"><path d="M33 34.7c1.8 1.4 4.5.5 2-2.1C27.6 25 29.2 4 20 4S12.5 25 5.1 32.6c-2.7 2.8.2 3.6 2 2.1 6.9-5 6.5-13.8 13-13.8s6 8.8 12.9 13.8Z"/></svg></div><span>Antigravity</span></div>
+            <div class="vendor-card"><div class="vendor-icon" style="color:#4D6BFE"><span class="mono" style="font-weight:800">DS</span></div><span>DeepSeek Harness</span></div>
+            <div class="vendor-card"><div class="vendor-icon"><svg width="22" height="22" viewBox="0 0 40 40" fill="currentColor"><path d="M29.6 14.2 21 9.1a1 1 0 0 0-.9 0l-8.7 5.1c-.2.1-.4.4-.4.7v10.2c0 .3.2.6.4.7l8.7 5.1c.3.2.6.2.9 0l8.6-5.1c.3-.1.4-.4.4-.7V14.9c0-.3-.1-.6-.4-.7Z"/></svg></div><span>Cursor</span></div>
+            <div class="vendor-card"><div class="vendor-icon"><span class="mono" style="font-weight:800">X</span></div><span>Grok</span></div>
+            <div class="vendor-card"><div class="vendor-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8.4 17.4H19.2V21H4.8V13.8H8.4V17.4ZM15.6 10.2V13.8H8.4V10.2H15.6ZM19.2 10.2H15.6V6.6H4.8V3H19.2V10.2Z"/></svg></div><span>OpenCode</span></div>
+            <div class="vendor-card"><div class="vendor-icon" style="color:#A855F7"><span class="mono" style="font-weight:800">π</span></div><span>Pi</span></div>
+            <div class="vendor-card"><div class="vendor-icon" style="color:#00A4FF"><span class="mono" style="font-weight:800">WB</span></div><span>WorkBuddy</span></div>
+          </div>
+          <div class="k-card" style="padding:12px 20px;text-align:center;font-size:14.5px;font-weight:700" data-zh="同时支持接入任意 <span class=&quot;accent-text&quot;>OpenAI · Anthropic · Gemini</span> 兼容云端 API">
+            Plus any <span class="accent-text">OpenAI · Anthropic · Gemini</span> compatible cloud API
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 3: Hot Swap -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <p class="kicker">02 · HOT-SWAP</p>
+            <h2 class="slide-title" data-zh="换脑，不失忆。">Swap Models, Keep Full Memory.</h2>
+          </div>
+          <div class="hotswap-box">
+            <div class="hotswap-head">
+              <span data-zh="同一个对话窗口">Single Conversation Thread</span>
+              <span class="ver-tag" data-zh="全程共享同一份上下文记忆">Shared Context &amp; Diffs End-to-End</span>
+            </div>
+            <div style="padding:18px 22px;display:flex;flex-direction:column;gap:10px">
+              <div class="hotswap-step">
+                <span data-zh="<strong style=&quot;color:#D97757;margin-right:10px&quot;>Claude Code</strong> 完成架构设计与 <code>auth.ts</code> 重构"><strong style="color:#D97757;margin-right:10px">Claude Code</strong> designs architecture &amp; refactors <code>auth.ts</code></span>
+                <span class="mono" style="color:var(--muted)">01</span>
+              </div>
+              <div class="mono accent-text" style="font-size:11.5px;font-weight:700;padding-left:8px" data-zh="↓ 直接切换模型 · 记忆自动延续">↓ Switch model in place · context carried over automatically</div>
+              <div class="hotswap-step featured">
+                <span data-zh="<strong style=&quot;color:#10A37F;margin-right:10px&quot;>OpenAI Codex</strong> 读取刚才改好的 <code>auth.ts</code>，修复并发漏洞"><strong style="color:#10A37F;margin-right:10px">OpenAI Codex</strong> inspects updated <code>auth.ts</code> &amp; fixes race condition</span>
+                <span class="mono accent-text">02</span>
+              </div>
+              <div class="mono accent-text" style="font-size:11.5px;font-weight:700;padding-left:8px" data-zh="↓ 再次切换模型 · 记忆继续保持">↓ Switch model again · zero context lost</div>
+              <div class="hotswap-step">
+                <span data-zh="<strong style=&quot;color:#4D6BFE;margin-right:10px&quot;>DeepSeek API</strong> 基于前两轮代码与补丁，补齐全部单测"><strong style="color:#4D6BFE;margin-right:10px">DeepSeek API</strong> writes full unit tests from prior diffs</span>
+                <span class="mono accent-text">03</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 4: Extensions -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">03 · EXTENSIONS</p>
+            <h2 class="slide-title" data-zh="不止聚合模型。<br /><span class=&quot;accent-text&quot;>插件、MCP、Skill 一并统管。</span>">More Than Models.<br /><span class="accent-text">Plugins, MCP &amp; Skills Unified.</span></h2>
+          </div>
+          <div class="ppt-grid-3">
+            <div class="k-card" style="text-align:center;border-color:var(--primary)"><div class="mono accent-text" style="font-size:12px;font-weight:800;margin-bottom:8px">PLUGINS</div><div style="font-size:23px;font-weight:800;margin-bottom:8px" data-zh="第三方插件聚合">Plugin Aggregation</div><p class="foundation-desc" data-zh="支持自由切换底层模型">Swap backing models freely</p></div>
+            <div class="k-card" style="text-align:center"><div class="mono" style="font-size:12px;font-weight:800;color:var(--muted);margin-bottom:8px">MCP SERVERS</div><div style="font-size:23px;font-weight:800;margin-bottom:8px" data-zh="MCP 服务互通">Shared MCP Servers</div><p class="foundation-desc" data-zh="一次配置 · 9 大引擎全局复用">Configure once · reuse across 9 engines</p></div>
+            <div class="k-card" style="text-align:center"><div class="mono" style="font-size:12px;font-weight:800;color:var(--muted);margin-bottom:8px">SKILLS</div><div style="font-size:23px;font-weight:800;margin-bottom:8px" data-zh="Skill 技能继承">Skill Inheritance</div><p class="foundation-desc" data-zh="自动扫描加载 · 跨模型共享">Auto-discovered · shared across models</p></div>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 5: SSH -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">04 · REMOTE SSH</p>
+            <h2 class="slide-title" data-zh="连上远程服务器，只需一行 SSH。">Connect Any Remote Server in One SSH Line.</h2>
+          </div>
+          <div class="ppt-grid-3">
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">01</div><div style="font-size:23px;font-weight:800" data-zh="支持任意服务器">Any Linux / GPU Host</div></div>
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">02</div><div style="font-size:23px;font-weight:800" data-zh="空白环境自动安装">Zero-Preinstall Bootstrap</div></div>
+            <div class="k-card" style="text-align:center;padding:34px 22px"><div class="mono accent-text" style="font-size:32px;font-weight:800;margin-bottom:8px">03</div><div style="font-size:23px;font-weight:800" data-zh="API 密钥自动同步">Auto-Synced API Keys</div></div>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 6: 3 Platforms -->
+        <section class="ppt-slide">
+          <div class="slide-head">
+            <p class="kicker">05 · PLATFORMS</p>
+            <h2 class="slide-title" data-zh="三大平台，极简安装。">Three Platforms, Effortless Setup.</h2>
+          </div>
+          <div class="ppt-grid-3">
+            <div class="k-card"><div class="mono accent-text" style="font-size:11.5px;font-weight:700" data-zh="Desktop + CLI 二合一">Desktop + CLI in One</div><div style="font-size:26px;font-weight:800;margin:6px 0 12px">macOS</div><code class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AntarcticLu/pigu/dev/install | bash</code></div>
+            <div class="k-card"><div class="mono accent-text" style="font-size:11.5px;font-weight:700" data-zh="纯 CLI · 支持 SSH 自动部署">Single-File CLI · Auto SSH Deploy</div><div style="font-size:26px;font-weight:800;margin:6px 0 12px">Linux</div><code class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AntarcticLu/pigu/dev/install | bash</code></div>
+            <div class="k-card"><div class="mono accent-text" style="font-size:11.5px;font-weight:700" data-zh="免安装便携包 .zip">Portable .zip Archive</div><div style="font-size:26px;font-weight:800;margin:6px 0 12px">Windows</div><div class="mono" style="font-size:12px;color:var(--muted)" data-zh="1. 解压 pigu-windows-x64.zip<br />2. 双击 Pigu.exe 直接运行">1. Unzip pigu-windows-x64.zip<br />2. Run Pigu.exe directly</div></div>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 7: Comparison -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <p class="kicker">06 · COMPARISON</p>
+            <h2 class="slide-title" data-zh="六大优势，全面领先。">Six Architectural Advantages.</h2>
+          </div>
+          <div class="compare-box">
+            <table class="compare-table">
+              <thead><tr><th data-zh="核心维度">Dimension</th><th class="pigu-col">Pigu</th><th>Agents Anywhere</th><th>T3 Code</th></tr></thead>
+              <tbody>
+                <tr><td data-zh="自带原生引擎 + 直连云端 API">Built-in Engine + Direct Cloud API</td><td class="pigu-col" data-zh="✓ 原生内置">✓ Native Built-in</td><td class="dim" data-zh="✕ 纯遥控壳">✕ Remote Shell</td><td class="dim" data-zh="✕ 纯前端壳">✕ UI Wrapper</td></tr>
+                <tr><td data-zh="本地 Agent 厂商统管数量">Local CLI Engines Unified</td><td class="pigu-col" data-zh="✓ 9 大厂商">✓ 9 Engines</td><td class="dim" data-zh="3 家">3 Engines</td><td class="dim" data-zh="5 家">5 Engines</td></tr>
+                <tr><td data-zh="插件 · MCP · Skill 跨引擎聚合">Cross-Engine Plugins · MCP · Skills</td><td class="pigu-col" data-zh="✓ 全面聚合">✓ Unified</td><td class="dim" data-zh="✕ 不支持">✕ None</td><td class="dim" data-zh="✕ 不支持">✕ None</td></tr>
+                <tr><td data-zh="单会话跨模型“换脑不失忆”">In-Session Model Hot-Swap</td><td class="pigu-col" data-zh="✓ 同窗无缝切换">✓ Seamless</td><td class="dim" data-zh="✕ 锁死单一 CLI">✕ Locked CLI</td><td class="dim" data-zh="✕ 锁死单一 CLI">✕ Locked CLI</td></tr>
+                <tr><td data-zh="空白服务器 SSH 自动安装与同步密钥">Bare-Server SSH Auto-Bootstrap</td><td class="pigu-col" data-zh="✓ 全自动部署">✓ Automated</td><td class="dim" data-zh="✕ 手动配环境">✕ Manual Setup</td><td class="dim" data-zh="✕ 手动装 CLI">✕ Manual CLI</td></tr>
+                <tr><td data-zh="零中心服务器依赖">Zero Central Relay Dependency</td><td class="pigu-col" data-zh="✓ 纯点对点直连">✓ Direct P2P</td><td class="dim" data-zh="✕ 需 PG + Redis">✕ PG + Redis</td><td class="dim" data-zh="✓ 本地运行">✓ Local</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- v0.0.1 Slide 8: Roadmap -->
+        <section class="ppt-slide" style="text-align:center">
+          <div class="slide-head">
+            <p class="kicker">07 · ROADMAP</p>
+            <h2 class="slide-title" style="font-size:clamp(34px,4.8vw,56px)" data-zh="v0.0.1 夯实底座。<br /><span class=&quot;accent-text&quot;>v1.0.0 发力手机端。</span>">
+              v0.0.1 Built the Core.<br />
+              <span class="accent-text">v1.0.0 Unleashed Mobile.</span>
+            </h2>
+          </div>
+          <p class="hero-lead" style="font-size:18px;margin-bottom:26px" data-zh="这一页当年立下的目标，已在 v1.0.0 全部兑现落地。">Every milestone set on this debut roadmap shipped in v1.0.0.</p>
+          <button type="button" data-switch-deck="v1.0.0" class="cta-lg primary" data-zh="切换查看 v1.0.0 正式版 PPT →">Switch to v1.0.0 Keynote →</button>
+        </section>
+      </div>
+    </main>
+
+    <!-- Collapsible Speaker Teleprompter -->
+    <div id="teleprompter-bar" class="teleprompter-bar" hidden>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;color:var(--primary);margin-bottom:3px">
+        <span id="teleprompter-version">Slide Notes</span>
+        <span style="color:var(--muted);font-weight:400" data-zh="按 S 隐藏 · 左右方向键翻页 · 顶栏可切换历史版本 PPT">Press S to hide · ←/→ to navigate · Switch PPT versions in topbar</span>
+      </div>
+      <div id="teleprompter-text"></div>
+    </div>
+
+    <!-- Bottom Navigation Dock -->
+    <footer class="site-bottombar">
+      <button type="button" id="ppt-prev" class="nav-ghost" data-zh="← 上一页">← Prev</button>
+      <div id="ppt-dots" class="dots-row"></div>
+      <button type="button" id="ppt-next" class="nav-ghost next" data-zh="下一页 →">Next →</button>
+    </footer>
+  </div>
+
+  <script src="site.js"></script>
+</body>
+</html>
