@@ -19,8 +19,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check:
+    name: Check Pages Configuration
+    runs-on: ubuntu-latest
+    outputs:
+      workflow_pages: ${{ steps.detect.outputs.workflow_pages }}
+    steps:
+      - name: Detect GitHub Pages mode
+        id: detect
+        run: |
+          STATUS_CODE=$(curl -s -o /tmp/pages.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages" || echo "000")
+          if [ "$STATUS_CODE" = "200" ] && grep -q '"build_type":[[:space:]]*"workflow"' /tmp/pages.json; then
+            echo "workflow_pages=true" >> "$GITHUB_OUTPUT"
+          elif [ "$STATUS_CODE" = "200" ]; then
+            echo "workflow_pages=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages is active via branch deployment (/docs)."
+          else
+            echo "workflow_pages=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Enable GitHub Pages once in Settings -> Pages (Source: GitHub Actions, or Branch: dev /docs) to publish https://antarcticlu.github.io/pigu/."
+          fi
+
   deploy:
     name: Deploy to GitHub Pages
+    needs: check
+    if: needs.check.outputs.workflow_pages == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -31,8 +56,6 @@ jobs:
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
