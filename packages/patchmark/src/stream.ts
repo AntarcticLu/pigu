@@ -777,7 +777,8 @@ export class PatchmarkStream {
         return {
           type: "math",
           source: node.literal.trim(),
-          delimiter: node.mathDelimiter === "$" ? "dollar" : "double-dollar",
+          delimiter:
+            node.mathDelimiter === "$" ? "dollar" : node.mathDelimiter === "\\]" ? "bracket" : "double-dollar",
           complete: node.mathClosed,
         }
       case "block_quote": {

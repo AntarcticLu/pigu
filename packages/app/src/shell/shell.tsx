@@ -204,7 +204,7 @@ export default function Layout(props: ParentProps) {
     },
   ])
   const bottomTitlebar = () => mobile() && preferences.general.mobileTitlebarPosition() === "bottom"
-  const dragInset = () => windowDragEnabled(platform) && !mobile()
+  const dragInset = () => windowDragEnabled(platform)
   const notifiedNewerServers = new Set<string>()
 
   createEffect(() => {
@@ -269,7 +269,11 @@ export default function Layout(props: ParentProps) {
           <div
             data-slot="shell-drag-inset"
             aria-hidden="true"
-            class="absolute inset-x-0 top-0 h-[var(--shell-top-inset,8px)]"
+            class={
+              bottomTitlebar()
+                ? "absolute inset-x-0 top-0 z-30 h-3"
+                : "absolute inset-x-0 top-0 h-[var(--shell-top-inset,8px)]"
+            }
             data-tauri-drag-region
           />
         </Show>

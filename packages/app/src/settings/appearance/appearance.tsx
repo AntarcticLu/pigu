@@ -1,4 +1,6 @@
 import { Component, Show } from "solid-js"
+import { Icon } from "@opencode/ui/icon"
+import { IconButton } from "@opencode/ui/icon-button"
 import { Select } from "@opencode/ui/select"
 import { TextInput } from "@opencode/ui/text-input"
 import { useLanguage } from "@/runtime/i18n/language"
@@ -140,16 +142,40 @@ export const SettingsAppearance: Component = () => {
                 title={language.t("settings.appearance.row.zoom.title")}
                 description={language.t("settings.appearance.row.zoom.description")}
               >
-                <Select
-                  data-action="settings-zoom"
-                  options={appearance.zoom.options}
-                  current={appearance.zoom.current()}
-                  placement="bottom-end"
-                  gutter={6}
-                  value={(level) => String(level)}
-                  label={appearance.zoom.label}
-                  onSelect={(level) => level && appearance.zoom.select(level)}
-                />
+                <div class="flex items-center gap-1">
+                  <IconButton
+                    type="button"
+                    data-action="settings-zoom-out"
+                    variant="ghost-muted"
+                    size="small"
+                    icon={<Icon name="minus" size="small" />}
+                    disabled={!appearance.zoom.canZoomOut()}
+                    onClick={appearance.zoom.zoomOut}
+                    aria-label={language.tr("缩小", "Zoom out")}
+                  />
+                  <Select
+                    data-action="settings-zoom"
+                    options={appearance.zoom.options}
+                    current={appearance.zoom.current()}
+                    placement="bottom-end"
+                    fitViewport
+                    gutter={6}
+                    numeric
+                    value={(level) => String(level)}
+                    label={appearance.zoom.label}
+                    onSelect={(level) => level && appearance.zoom.select(level)}
+                  />
+                  <IconButton
+                    type="button"
+                    data-action="settings-zoom-in"
+                    variant="ghost-muted"
+                    size="small"
+                    icon={<Icon name="plus" size="small" />}
+                    disabled={!appearance.zoom.canZoomIn()}
+                    onClick={appearance.zoom.zoomIn}
+                    aria-label={language.tr("放大", "Zoom in")}
+                  />
+                </div>
               </SettingsRow>
             </Show>
 

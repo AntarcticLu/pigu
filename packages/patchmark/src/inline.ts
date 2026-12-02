@@ -93,8 +93,9 @@ const reMainGfmMath = /[^\n`[\]\\!<&*_'"~$]+/y
 
 // OpenCode's marked math extension (packages/ui/src/context/marked-parser.tsx), verbatim
 const reInlineDollarMath =
-  /\$\$(?!\$)((?:\\.|[^\\\n])*?(?:\\.|[^\\\n$]))\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
+  /\$\$(?!\$)((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
 const reInlineParenMath = /\\\(((?:\\.|[^\\\n])*?)\\\)/y
+const reInlineBracketMath = /\\\[((?:\\(?![[\]])[\s\S]|[^\\])+?)\\\](?!\()/y
 
 type NodeType =
   | "text"
@@ -321,12 +322,22 @@ class InlineParser {
     if (this.math) {
       reInlineParenMath.lastIndex = this.pos
       const m = reInlineParenMath.exec(subj)
-      if (m) {
+      if (m && m[1]!.trim()) {
         const node = new INode("math", m[1]!.trim())
         node.delimiter = "paren"
         node.display = false
         block.appendChild(node)
         this.pos += m[0].length
+        return true
+      }
+      reInlineBracketMath.lastIndex = this.pos
+      const bm = reInlineBracketMath.exec(subj)
+      if (bm && bm[1]!.trim()) {
+        const node = new INode("math", bm[1]!.trim())
+        node.delimiter = "bracket"
+        node.display = true
+        block.appendChild(node)
+        this.pos += bm[0].length
         return true
       }
     }
@@ -349,8 +360,10 @@ class InlineParser {
     reInlineDollarMath.lastIndex = this.pos
     const m = reInlineDollarMath.exec(this.subject)
     if (!m) return false
+    const inner = (m[1] ?? m[2])!.trim()
+    if (!inner) return false
     const display = m[1] !== undefined
-    const node = new INode("math", (m[1] ?? m[2])!.trim())
+    const node = new INode("math", inner)
     node.delimiter = display ? "double-dollar" : "dollar"
     node.display = display
     block.appendChild(node)

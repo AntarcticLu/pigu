@@ -119,22 +119,29 @@ describe("patchmark streaming parser", () => {
   test("parses inline and display math while keeping currency ($5, $10) as text", () => {
     const stream = createMarkdownStream()
     const frame = stream.update(
-      "Lunch costs $5 and $10, while $A = \\pi r^2$ and \\(e^{i\\pi} + 1 = 0\\).\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n",
+      "Lunch costs $5 and $10, while $A = \\pi r^2$, \\(e^{i\\pi} + 1 = 0\\), and \\[x_1 + y_1 = z_1\\].\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n\\[\n\\begin{cases}\n1/p, & x=t,\\\\\n1/q, & \\text{other}.\n\\end{cases}\n\\]\n",
       { streaming: false },
     )
-    expect(frame.blocks).toHaveLength(2)
+    expect(frame.blocks).toHaveLength(3)
     expect(frame.blocks[0]!.kind.type).toBe("paragraph")
     if (frame.blocks[0]!.kind.type === "paragraph") {
       const mathNodes = frame.blocks[0]!.kind.inlines.filter((n) => n.type === "math")
       expect(mathNodes).toEqual([
         { type: "math", source: "A = \\pi r^2", delimiter: "dollar", display: false },
         { type: "math", source: "e^{i\\pi} + 1 = 0", delimiter: "paren", display: false },
+        { type: "math", source: "x_1 + y_1 = z_1", delimiter: "bracket", display: true },
       ])
     }
     expect(frame.blocks[1]!.kind).toEqual({
       type: "math",
       source: "\\int_0^1 x^2\\,dx = \\frac{1}{3}",
       delimiter: "double-dollar",
+      complete: true,
+    })
+    expect(frame.blocks[2]!.kind).toEqual({
+      type: "math",
+      source: "\\begin{cases}\n1/p, & x=t,\\\\\n1/q, & \\text{other}.\n\\end{cases}",
+      delimiter: "bracket",
       complete: true,
     })
   })

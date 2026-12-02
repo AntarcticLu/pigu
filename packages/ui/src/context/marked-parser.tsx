@@ -25,20 +25,37 @@ const markdownCode: MarkedExtension = {
   },
 }
 
-// `$$...$$` renders as display math anywhere in a line.
+// `$$...$$` and `\[...\]` render as display math both inline and across lines.
 // `$...$` follows Pandoc's boundaries so prices and shell variables stay text: the opening `$` needs a non-space
 // after it, the closing `$` needs a non-space before it and no letter, digit, or underscore after it.
-// Neither form spans a newline, and `$...$` cannot contain an unescaped `$`, so a failed `$...$` attempt stops at
-// the next `$` and a failed `$$...$$` attempt stops at the end of the line.
+// Single `$...$` and `\(...\)` never span a newline; `\[...\]` stops at the next unescaped `\[` or `\]` and yields to
+// escaped Markdown links (`\[label\](url)`).
 const inlineDollarMathRegex =
-  /\$\$(?!\$)((?:\\.|[^\\\n])*?(?:\\.|[^\\\n$]))\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
+  /\$\$(?!\$)((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
 
 const inlineParenMathRegex = /^\\\(((?:\\.|[^\\\n])*?)\\\)/
 
-const blockMathRegex = /^(\${1,2})\n((?:\\[^]|[^\\])+?)\n\1(?:\n|$)/
+const inlineBracketMathRegex = /^\\\[((?:\\(?![[\]])[\s\S]|[^\\])+?)\\\](?!\()/
+
+const blockDollarMathRegex =
+  /^ {0,3}\$\$(?!\$)((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$[ \t]*(?:\n|$)|^ {0,3}\$(?!\$)[ \t]*\n((?:\\[\s\S]|[^\\])+?)\n {0,3}\$[ \t]*(?:\n|$)/
+
+const blockBracketMathRegex = /^ {0,3}\\\[((?:\\(?![[\]])[\s\S]|[^\\])+?)\\\][ \t]*(?:\n|$)/
+
+const blockMathStartRegex = /\n {0,3}(?:\$\$|\\\[)/
 
 function renderMath(token: Tokens.Generic) {
   return katex.renderToString(token.text, { throwOnError: false, displayMode: token.displayMode })
+}
+
+function nextLatexInlineStart(src: string) {
+  const paren = src.indexOf("\\(")
+  const bracket = src.indexOf("\\[")
+
+  if (paren === -1) return bracket === -1 ? undefined : bracket
+  if (bracket === -1) return paren
+
+  return Math.min(paren, bracket)
 }
 
 export const markdownMath: MarkedExtension = {
@@ -60,11 +77,14 @@ export const markdownMath: MarkedExtension = {
         const match = inlineDollarMathRegex.exec(src)
 
         if (!match) return
+        const text = (match[1] ?? match[2]).trim()
+
+        if (!text) return
 
         return {
           type: "inlineDollarKatex",
           raw: match[0],
-          text: (match[1] ?? match[2]).trim(),
+          text,
           displayMode: match[1] !== undefined,
         }
       },
@@ -73,22 +93,35 @@ export const markdownMath: MarkedExtension = {
     {
       name: "inlineParenKatex",
       level: "inline",
-      start(src) {
-        const index = src.indexOf("\\(")
-
-        if (index === -1) return
-
-        return index
-      },
+      start: nextLatexInlineStart,
       tokenizer(src) {
+        if (src.startsWith("\\[")) {
+          const match = src.match(inlineBracketMathRegex)
+
+          if (!match) return
+          const text = match[1].trim()
+
+          if (!text) return
+
+          return {
+            type: "inlineParenKatex",
+            raw: match[0],
+            text,
+            displayMode: true,
+          }
+        }
+
         const match = src.match(inlineParenMathRegex)
 
         if (!match) return
+        const text = match[1].trim()
+
+        if (!text) return
 
         return {
           type: "inlineParenKatex",
           raw: match[0],
-          text: match[1].trim(),
+          text,
           displayMode: false,
         }
       },
@@ -97,16 +130,41 @@ export const markdownMath: MarkedExtension = {
     {
       name: "blockKatex",
       level: "block",
-      tokenizer(src) {
-        const match = src.match(blockMathRegex)
+      start(src) {
+        const match = blockMathStartRegex.exec(src)
 
         if (!match) return
+
+        return match.index + 1
+      },
+      tokenizer(src) {
+        const bracket = src.match(blockBracketMathRegex)
+
+        if (bracket) {
+          const text = bracket[1].trim()
+
+          if (!text) return
+
+          return {
+            type: "blockKatex",
+            raw: bracket[0],
+            text,
+            displayMode: true,
+          }
+        }
+
+        const match = src.match(blockDollarMathRegex)
+
+        if (!match) return
+        const text = (match[1] ?? match[2]).trim()
+
+        if (!text) return
 
         return {
           type: "blockKatex",
           raw: match[0],
-          text: match[2].trim(),
-          displayMode: match[1].length === 2,
+          text,
+          displayMode: match[1] !== undefined,
         }
       },
       renderer: (token) => renderMath(token) + "\n",

@@ -234,7 +234,7 @@
 }
 
 [data-component="menu-v2-content"][data-slot="select-v2-content"] > [data-component="menu-scroll"] {
-  max-height: 12rem;
+  max-height: min(24rem, var(--kb-popper-content-available-height, 24rem));
 
   > [data-scrollable] {
     overflow-x: hidden;

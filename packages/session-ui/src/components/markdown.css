@@ -376,7 +376,8 @@
     }
   }
 
-  [data-component="markdown-code"]:hover :is([data-slot="markdown-copy-button"], [data-slot="markdown-code-actions"]),
+  :is([data-component="markdown-code"], [data-component="markdown-table"]):hover
+    :is([data-slot="markdown-copy-button"], [data-slot="markdown-code-actions"]),
   :is([data-slot="markdown-copy-button"], [data-slot="markdown-code-actions"]):focus-within {
     opacity: 1;
   }
@@ -435,12 +436,16 @@
 
   /* Tables: the Console's data table, a raised body inside a muted frame that also holds the header */
   [data-component="markdown-table"] {
+    position: relative;
     margin: 16px 0;
-    overflow-x: auto;
     padding: 2px;
     border-radius: 6px;
     background: var(--v2-background-bg-layer-01);
     box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
+  }
+
+  [data-slot="markdown-table-scroll"] {
+    overflow-x: auto;
   }
 
   table {

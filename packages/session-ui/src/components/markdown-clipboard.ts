@@ -89,3 +89,72 @@ export function markdownClipboardHtml(root: Element, range: Range) {
 
   return container.innerHTML
 }
+
+function tableCellText(cell: Element) {
+  const clone = cell.cloneNode(true)
+
+  if (!(clone instanceof Element)) return (cell.textContent ?? "").trim()
+
+  clone.querySelectorAll<HTMLElement>(".katex, .katex-display").forEach((math) => {
+    const tex = math.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim()
+
+    if (!tex) return
+    const display = math.classList.contains("katex-display") || !!math.closest(".katex-display")
+    math.replaceWith(display ? `$$${tex}$$` : `$${tex}$`)
+  })
+  clone.querySelectorAll(removedSelector).forEach((element) => element.remove())
+
+  return (clone.textContent ?? "").replace(/\s*\n\s*/g, " ").trim()
+}
+
+export function markdownTableText(table: HTMLTableElement) {
+  return Array.from(table.querySelectorAll("tr"))
+    .map((row) =>
+      Array.from(row.children)
+        .filter((cell) => cell.tagName === "TH" || cell.tagName === "TD")
+        .map(tableCellText)
+        .join("\t"),
+    )
+    .filter((line) => line.length > 0)
+    .join("\n")
+}
+
+export function markdownTableHtml(root: Element, table: HTMLTableElement) {
+  const range = document.createRange()
+  range.selectNode(table)
+
+  return markdownClipboardHtml(root, range)
+}
+
+export async function copyMarkdownTable(root: Element, table: HTMLTableElement) {
+  const clipboard = navigator?.clipboard
+
+  if (!clipboard) return false
+  const text = markdownTableText(table)
+
+  if (!text) return false
+  const html = `<meta charset="utf-8">${markdownTableHtml(root, table)}`
+
+  if (typeof ClipboardItem !== "undefined" && typeof clipboard.write === "function") {
+    return clipboard
+      .write([
+        new ClipboardItem({
+          "text/plain": new Blob([text], { type: "text/plain" }),
+          "text/html": new Blob([html], { type: "text/html" }),
+        }),
+      ])
+      .then(
+        () => true,
+        () =>
+          clipboard.writeText(text).then(
+            () => true,
+            () => false,
+          ),
+      )
+  }
+
+  return clipboard.writeText(text).then(
+    () => true,
+    () => false,
+  )
+}

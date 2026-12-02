@@ -1,6 +1,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { markdownClipboardHtml } from "./markdown-clipboard"
+import { markdownClipboardHtml, markdownTableHtml, markdownTableText } from "./markdown-clipboard"
 
 beforeAll(() => GlobalRegistrator.register())
 
@@ -102,6 +102,39 @@ test("keeps web links and drops local paths, scripts, and decorative icons", () 
       "<a>app</a> ",
       '<img src="https://example.com/chart.png" alt="chart"> <img alt="local">',
       "</p>",
+    ].join(""),
+  )
+})
+
+test("formats Markdown tables as TSV text and clean HTML without duplicating KaTeX glyphs", () => {
+  const root = markdownRoot(
+    [
+      '<div data-component="markdown-table">',
+      '<div data-slot="markdown-table-scroll">',
+      "<table>",
+      '<thead><tr><th style="text-align: left">Model</th><th>Complexity</th></tr></thead>',
+      "<tbody>",
+      '<tr><td><strong>Node2Vec</strong></td><td><span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>O</mi><mo>(</mo><mi>V</mi><mo>)</mo></mrow><annotation encoding="application/x-tex">O(V)</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">O(V)</span></span></td></tr>',
+      '<tr><td><code>DeepWalk</code></td><td colspan="1">Linear</td></tr>',
+      "</tbody>",
+      "</table>",
+      "</div>",
+      '<div data-slot="markdown-copy-button"><button aria-label="Copy"><svg></svg></button></div>',
+      "</div>",
+    ].join(""),
+  )
+
+  const table = root.querySelector("table")!
+  expect(markdownTableText(table)).toBe(["Model\tComplexity", "Node2Vec\t$O(V)$", "DeepWalk\tLinear"].join("\n"))
+  expect(markdownTableHtml(root, table)).toBe(
+    [
+      "<table>",
+      "<thead><tr><th>Model</th><th>Complexity</th></tr></thead>",
+      "<tbody>",
+      "<tr><td><strong>Node2Vec</strong></td><td><span><span><math><semantics><mrow><mi>O</mi><mo>(</mo><mi>V</mi><mo>)</mo></mrow><annotation>O(V)</annotation></semantics></math></span></span></td></tr>",
+      '<tr><td><code>DeepWalk</code></td><td colspan="1">Linear</td></tr>',
+      "</tbody>",
+      "</table>",
     ].join(""),
   )
 })

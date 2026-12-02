@@ -59,7 +59,7 @@ import { createMarkdownImages } from "./markdown-image"
 import { createImagePreview } from "./image-preview"
 import { setupFragmentLinks } from "./markdown-fragment-links"
 import { markSessionLinks, setupSessionLinks } from "./markdown-session-links"
-import { markdownClipboardHtml } from "./markdown-clipboard"
+import { copyMarkdownTable, markdownClipboardHtml } from "./markdown-clipboard"
 
 type RenderedBlock =
   | (MarkdownCacheEntry & { key: string; mode: Exclude<Block["mode"], "code"> })
@@ -449,13 +449,23 @@ function markCodeLinks(root: HTMLDivElement) {
   }
 }
 
-// Tables scroll inside a rounded frame.
+// Tables scroll inside a rounded frame while keeping their copy action pinned to the frame's corner.
 function wrapTables(root: HTMLDivElement) {
   root.querySelectorAll("table").forEach((table) => {
     const wrapper = document.createElement("div")
     wrapper.dataset.component = "markdown-table"
+    const scroller = document.createElement("div")
+    scroller.dataset.slot = "markdown-table-scroll"
     table.replaceWith(wrapper)
-    wrapper.appendChild(table)
+    scroller.appendChild(table)
+    wrapper.appendChild(scroller)
+  })
+}
+
+function attachTableCopyButtons(root: ParentNode, labels: CopyLabels) {
+  root.querySelectorAll<HTMLElement>('[data-component="markdown-table"]').forEach((wrapper) => {
+    if (wrapper.querySelector(':scope > [data-slot="markdown-copy-button"]')) return
+    wrapper.appendChild(createCopyButton(labels))
   })
 }
 
@@ -627,6 +637,21 @@ function setupLocalLinks(root: HTMLDivElement, open: () => OpenMarkdownLocalFile
   }
 }
 
+async function writeButtonClipboard(root: Element, button: HTMLElement) {
+  const table = button.closest('[data-component="markdown-table"]')?.querySelector("table")
+
+  if (table instanceof HTMLTableElement) return copyMarkdownTable(root, table)
+  const code = button.closest('[data-component="markdown-code"]')?.querySelector("code")
+  const content = code?.textContent ?? ""
+
+  if (!content || !navigator?.clipboard) return false
+
+  return navigator.clipboard.writeText(content).then(
+    () => true,
+    () => false,
+  )
+}
+
 function setupCodeCopy(root: HTMLDivElement, getLabels: () => CopyLabels) {
   const timeouts = new Map<HTMLElement, ReturnType<typeof setTimeout>>()
 
@@ -644,14 +669,9 @@ function setupCodeCopy(root: HTMLDivElement, getLabels: () => CopyLabels) {
     const button = target.closest('[data-slot="markdown-copy-button"]')
 
     if (!(button instanceof HTMLElement)) return
-    const code = button.closest('[data-component="markdown-code"]')?.querySelector("code")
-    const content = code?.textContent ?? ""
 
-    if (!content) return
-    const clipboard = navigator?.clipboard
+    if (!(await writeButtonClipboard(root, button))) return
 
-    if (!clipboard) return
-    await clipboard.writeText(content)
     const labels = getLabels()
     setCopyState(button, labels, true)
     const existing = timeouts.get(button)
@@ -1196,6 +1216,7 @@ function updateBlock(
     // A block that finishes streaming keeps its DOM and the user's selection; only its file paths get checked now.
     if (existing.dataset.markdownMode === "live" && block.mode !== "live") {
       existing.dataset.markdownMode = block.mode
+      attachTableCopyButtons(existing, labels)
 
       return markInlineCode(existing, existing, false, signal, localFileExists)
     }
@@ -1238,6 +1259,7 @@ function updateBlock(
   }
 
   if (block.mode !== "live") {
+    attachTableCopyButtons(next, labels)
     next.querySelectorAll<HTMLElement>("pre > code").forEach((code) => {
       const pre = code.parentElement!
       const wrapper = document.createElement("div")

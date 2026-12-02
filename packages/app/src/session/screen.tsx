@@ -44,9 +44,9 @@ import { createTimelineQuote, TimelineQuote } from "./timeline/quote"
 import { createTimelineQuoteHighlight } from "./timeline/quote-highlight"
 import { ActiveSessionComposerRegion, createActiveSessionRegion } from "./composer/region"
 import { isTimelineWarm, startSessionUiLoading, stopSessionUiLoading } from "./loading-state"
-import { SessionLocation } from "./session-identity-header"
 import { SessionLoadingIndicator } from "./session-loading-indicator"
 import { SessionHeaderDrag, windowDragEnabled } from "./header/drag-area"
+import { setMobileHeaderPickerSlot } from "@/shell/mobile-header-slot"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServer } from "@/runtime/server/current"
 import { reviewGlyphFill, SessionReviewToggle } from "./header/session-header-actions"
@@ -186,15 +186,6 @@ function SessionScreenContent(props: {
   })
 
   const sideVisible = createMemo(() => isDesktop() && screen.side.open())
-
-  const location = {
-    directory: () => session.data.info()?.location.directory,
-    project: createMemo(() => {
-      const info = session.data.info()
-
-      return info ? server.ctx.projects.forSession(info) : undefined
-    }),
-  }
 
   // The chat keeps its open width as the far end of a close's travel.
   const chatOpenWidth = createMemo<string>((previous) => (sideVisible() ? screen.panel.width() : previous), "100%")
@@ -377,11 +368,12 @@ function SessionScreenContent(props: {
     (sessionID) => server.ctx.data.session.message.list(sessionID),
   )
 
-  const mobileTabs = () => (
+  const mobileTabs = (compact = false) => (
     <Show when={session.identity.sessionKey()} keyed>
       {(_key) => (
         <MobileViewTabs
-          bottom={bottomMobileTabs()}
+          bottom={!compact && bottomMobileTabs()}
+          compact={compact}
           screen={props.screen}
           views={mobile}
           region={region}
@@ -402,24 +394,27 @@ function SessionScreenContent(props: {
         identity={session.layout.tabKey}
       />
       <TimelineQuote controller={quote} />
-      <Show when={!isDesktop() && !!session.identity.params.id && !bottomMobileTabs()}>{mobileTabs()}</Show>
-      {/* Narrow screens hide the timeline header, so the session's location gets its own bar. */}
-      <Show when={!isDesktop() && !!session.identity.params.id && mobileView() === "session"}>
+      <Show when={!isDesktop() && !!session.identity.params.id && !bottomMobileTabs()}>
         <div
-          data-slot="session-location-bar"
-          class="flex h-9 shrink-0 items-center border-b border-v2-border-border-base px-2"
+          data-slot="session-compact-bar"
+          class="flex h-9 shrink-0 items-center gap-2 border-b border-v2-border-border-base px-2"
+          data-tauri-drag-region={windowDragEnabled(platform) ? "" : undefined}
         >
-          <SessionLocation
-            project={location.project()}
-            directory={location.directory()}
-            compact={!!session.data.info()?.parentID}
-            context={{
-              get session() {
-                return props.view()
-              },
-              screen: props.screen,
+          <div
+            ref={(el) => {
+              setMobileHeaderPickerSlot(el)
+              onCleanup(() => setMobileHeaderPickerSlot((current) => (current === el ? undefined : current)))
             }}
+            data-slot="session-mobile-picker-slot"
+            class="flex min-w-0 shrink items-center [app-region:no-drag]"
           />
+          <div
+            data-slot="session-compact-drag"
+            aria-hidden="true"
+            class="min-w-3 flex-1 self-stretch"
+            data-tauri-drag-region={windowDragEnabled(platform) ? "" : undefined}
+          />
+          {mobileTabs(true)}
         </div>
       </Show>
       {/* Surface query errors without suspending session metadata while messages load. */}
@@ -493,7 +488,9 @@ function SessionScreenContent(props: {
           )}
         </Show>
       </div>
-      <Show when={!isDesktop() && !!session.identity.params.id && bottomMobileTabs()}>{mobileTabs()}</Show>
+      <Show when={!isDesktop() && !!session.identity.params.id && platform.platform !== "desktop" && bottomMobileTabs()}>
+        {mobileTabs()}
+      </Show>
     </>
   )
 

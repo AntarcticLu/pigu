@@ -59,14 +59,35 @@ test("keeps an escaped dollar inside dollar math", async () => {
   expect(html).toContain('<annotation encoding="application/x-tex">a\\$b</annotation>')
 })
 
-test.each(["$$E = mc^2$$", "Inline $$x$$ display", "($$x$$)", "$$\na\n\nb\n$$\n"])(
-  "renders dollar display math: %s",
-  async (text) => {
-    const html = await parser.parse(text)
-    expect(html).toContain('<span class="katex-display">')
-    expect(html).not.toContain("$$")
-  },
-)
+test.each([
+  "$$E = mc^2$$",
+  "Inline $$x$$ display",
+  "($$x$$)",
+  "$$\na\n\nb\n$$\n",
+  "$$\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}$$",
+  "临时转移权重为：\n$$\n\\pi_{vx}=w_{vx}\\alpha_{pq}(t,x),\n$$\n其中：",
+])("renders dollar display math: %s", async (text) => {
+  const html = await parser.parse(text)
+  expect(html).toContain('<span class="katex-display">')
+  expect(html).not.toContain("$$")
+})
+
+test.each([
+  "\\[ \\pi_{vx}=w_{vx}\\alpha_{pq}(t,x), \\]",
+  "Inline \\[x^2 + y^2\\] display",
+  "\\[\n\\alpha_{pq}(t,x)=\n\\begin{cases}\n1/p, & x=t,\\\\\n1, & x\\ne t \\text{ 且 }x\\text{ 与 }t\\text{ 相邻},\\\\\n1/q, & \\text{其他情况}.\n\\end{cases}\n\\]",
+  "\\[\na\n\nb\n\\]\n",
+  "\\[\\begin{aligned}\na &= b \\\\[4pt]\nc &= d\n\\end{aligned}\\]",
+  "临时转移权重为：\n\\[\n\\pi_{vx}=w_{vx}\\alpha_{pq}(t,x),\n\\]\n其中：",
+  "- 采样权重：\n  \\[\n  P(x\\mid t,v)=\\frac{\\pi_{vx}}{\\sum_{y\\in N(v)}\\pi_{vy}}\n  \\]",
+])("renders bracket display math: %s", async (text) => {
+  const html = await parser.parse(text)
+  const visible = html.replace(/<annotation[\s\S]*?<\/annotation>/g, "")
+  expect(html).toContain('<span class="katex-display">')
+  expect(visible).not.toContain("\\[")
+  expect(visible).not.toContain("\\]")
+  expect(html).not.toContain("katex-error")
+})
 
 test.each([
   "It costs $5 and $10.",
@@ -78,7 +99,12 @@ test.each([
   "Use $HOME and $PATH",
   "Use $HOME/$USER or $PATH:$HOME",
   "Use `$x$` as a placeholder",
+  "Use `\\[x\\]` as a placeholder",
   "An escaped \\$x$ dollar",
+  "An escaped \\\\[x\\\\] bracket",
+  "Escaped link \\[label\\](https://opencode.ai) in text",
+  "Paragraph\n\\[label\\](https://opencode.ai)\ncontinues",
+  "Empty \\[\\] and \\[   \\] brackets",
   "$ x $ has space inside its delimiters",
 ])("leaves prices, shell variables, and code as text: %s", async (text) => {
   expect(await parser.parse(text)).not.toContain("katex")
@@ -138,6 +164,7 @@ test.each([
   "- item\n\n      nested code",
   "foo\n```",
   "\\(x^2\\)",
+  "\\[x^2\\]",
   "$$\nx^2\n$$\n",
   "Energy is $E = mc^2$.",
   "a".repeat(1025),

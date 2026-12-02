@@ -56,7 +56,10 @@ export function titlebarOverlay(mode: "light" | "dark" = tone(), zoom = 1) {
 
 // macOS and Windows hide the titlebar; Windows draws its window controls in an overlay sized to the zoom.
 export function platformFrame(mode: "light" | "dark", zoom: number) {
-  const frame: BrowserWindowConstructorOptions = {}
+  const frame: BrowserWindowConstructorOptions = {
+    minWidth: 420,
+    minHeight: 360,
+  }
 
   if (process.platform === "darwin") {
     frame.titleBarStyle = "hidden"

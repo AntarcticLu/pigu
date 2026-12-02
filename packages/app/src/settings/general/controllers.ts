@@ -15,7 +15,7 @@ import {
   useSettings,
 } from "@/settings/model"
 import { usePlatform } from "@/runtime/platform/platform"
-import { desktopZoomLevels, type DesktopZoomLevel } from "@/shell/commands/desktop-menu"
+import { desktopZoomLevels, nextDesktopZoomLevel, type DesktopZoomLevel } from "@/shell/commands/desktop-menu"
 import { playSoundById, SOUND_OPTIONS } from "@/shell/notifications/sound"
 import { createSoundPreviewController } from "./behavior"
 import { ServerConnection } from "@/runtime/server/registry"
@@ -103,8 +103,12 @@ export function createAppearanceSettingsController() {
       available: () => platform.zoomLevel !== undefined,
       options: [...desktopZoomLevels],
       current: () => platform.zoomLevel?.() ?? 1,
+      canZoomOut: () => (platform.zoomLevel?.() ?? 1) > desktopZoomLevels[0] + 0.01,
+      canZoomIn: () => (platform.zoomLevel?.() ?? 1) < desktopZoomLevels[desktopZoomLevels.length - 1] - 0.01,
       label: (level: DesktopZoomLevel) => new Intl.NumberFormat(language.intl(), { style: "percent" }).format(level),
       select: (level: DesktopZoomLevel) => void platform.setZoomLevel?.(level),
+      zoomOut: () => void platform.setZoomLevel?.(nextDesktopZoomLevel(platform.zoomLevel?.() ?? 1, "out")),
+      zoomIn: () => void platform.setZoomLevel?.(nextDesktopZoomLevel(platform.zoomLevel?.() ?? 1, "in")),
     },
     reduceMotion: {
       current: settings.appearance.reduceMotion,

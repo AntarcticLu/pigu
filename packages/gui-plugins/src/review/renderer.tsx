@@ -213,7 +213,8 @@ const setup: Plugin.Setup<typeof Review> = (ctx) => {
         return ctx.plural("mobile.title", 0)
       },
       order: 10,
-      kind: "tab",
+      kind: "menu",
+      icon: "review",
     },
     list: (input) => (!layout.narrow() && input.session.project ? [tab] : []),
     // Lists as "Review" rather than the tab's change count.

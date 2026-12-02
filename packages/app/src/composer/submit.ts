@@ -42,6 +42,7 @@ type ComposerSubmitInput = {
   resetHistory: () => void
   setMode: (mode: "normal" | "shell") => void
   closePopover: () => void
+  blurOnSubmit?: () => boolean
   delivery?: (alternate: boolean) => ComposerDelivery
   clientCommand?: (text: string) => (() => void | Promise<void>) | undefined
   notify: {
@@ -348,7 +349,8 @@ function clearSubmission(
   input.setMode("normal")
   input.closePopover()
 
-  if (window.matchMedia("(max-width: 767px)").matches) input.editor()?.blur()
+  if (input.blurOnSubmit ? input.blurOnSubmit() : window.matchMedia("(max-width: 767px)").matches)
+    input.editor()?.blur()
   const restore = () => restoreSubmission(input, effect, cleared, following)
 
   if (effect.prompt) return void effect.prompt.settled(restore)

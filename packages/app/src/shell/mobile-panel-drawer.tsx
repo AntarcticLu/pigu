@@ -3,6 +3,7 @@ import { createStore } from "solid-js/store"
 import { Button } from "@opencode/ui/button"
 import { DrawerContext } from "@opencode/plugin/gui/host"
 import { useLanguage } from "@/runtime/i18n/language"
+import { usePlatform } from "@/runtime/platform/platform"
 import { MobileDrawer, MobileDrawerClose, MobileDrawerContent, MobileDrawerLabel } from "./mobile-drawer"
 import "./mobile-panel-drawer.css"
 
@@ -21,6 +22,7 @@ export function MobilePanelDrawer(
   }>,
 ) {
   const language = useLanguage()
+  const platform = usePlatform()
   const [store, setStore] = createStore<{ view?: DrawerView }>({})
   createEffect(
     on(
@@ -45,6 +47,7 @@ export function MobilePanelDrawer(
     <DrawerContext.Provider value={navigation}>
       <MobileDrawer
         open={props.open}
+        side={platform.platform === "desktop" ? "right" : "bottom"}
         onOpenChange={props.onOpenChange}
         onContentPresentChange={props.onContentPresentChange}
         initialFocus={props.initialFocus}

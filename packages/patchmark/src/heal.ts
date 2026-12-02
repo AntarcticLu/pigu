@@ -9,8 +9,9 @@ export interface TailHeal {
 }
 
 const reInlineDollarMath =
-  /\$\$(?!\$)((?:\\.|[^\\\n])*?(?:\\.|[^\\\n$]))\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
+  /\$\$(?!\$)((?:\\[\s\S]|[^\\$]|\$(?!\$))+?)\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
 const reInlineParenMath = /\\\(((?:\\.|[^\\\n])*?)\\\)/y
+const reInlineBracketMath = /\\\[((?:\\(?![[\]])[\s\S]|[^\\])+?)\\\](?!\()/y
 const reLinkTail = /(!?)\[([^\]\n]*)\]\(([^)\n]*)$/
 
 function isSpace(c: number): boolean {
@@ -108,8 +109,14 @@ export function computeTailHeal(input: string): TailHeal {
     if (c === 0x5c /* \ */) {
       reInlineParenMath.lastIndex = i
       const pm = reInlineParenMath.exec(text)
-      if (pm) {
+      if (pm && pm[1]!.trim()) {
         i += pm[0].length
+        continue
+      }
+      reInlineBracketMath.lastIndex = i
+      const bm = reInlineBracketMath.exec(text)
+      if (bm && bm[1]!.trim()) {
+        i += bm[0].length
         continue
       }
       i += 2

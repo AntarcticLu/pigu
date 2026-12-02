@@ -68,6 +68,7 @@ describe("markdown stream", () => {
     ["*foo*bar*baz", "*foo*bar*baz*"],
     ["\\(P(x_{t+1})\\)", "\\(P(x_{t+1})\\)"],
     ["\\(w^{*}\\) and *next", "\\(w^{*}\\) and *next*"],
+    ["\\[w^{*}_{1}\\] and *next", "\\[w^{*}_{1}\\] and *next*"],
   ])("preserves math and intraword emphasis in %s", (raw, src) => {
     expect(stream(raw, true)).toEqual([{ raw, src, mode: "live" }])
   })
@@ -75,6 +76,10 @@ describe("markdown stream", () => {
   test("keeps a display math block with a blank line in one stable block", () => {
     expect(stream("$$\na\n\nb\n$$\n\nafter", true)).toEqual([
       { raw: "$$\na\n\nb\n$$\n\n", src: "$$\na\n\nb\n$$\n\n", mode: "full" },
+      { raw: "after", src: "after", mode: "live" },
+    ])
+    expect(stream("\\[\na\n\nb\n\\]\n\nafter", true)).toEqual([
+      { raw: "\\[\na\n\nb\n\\]\n\n", src: "\\[\na\n\nb\n\\]\n\n", mode: "full" },
       { raw: "after", src: "after", mode: "live" },
     ])
   })

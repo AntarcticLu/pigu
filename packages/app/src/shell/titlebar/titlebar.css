@@ -47,13 +47,26 @@
   min-height: 0;
   flex-direction: column;
   gap: 8px;
-  margin-block-start: 8px;
+  margin-block-start: 4px;
 }
 
 [data-slot="mobile-tabs-drawer-list"] {
   display: flex;
   min-height: 0;
   flex-direction: column;
+}
+
+[data-slot="mobile-tabs-drawer"][data-organized],
+[data-slot="mobile-tabs-drawer"][data-organized] [data-slot="mobile-tabs-drawer-list"],
+[data-slot="mobile-drawer-content"][data-side="left"]
+  :is([data-slot="mobile-tabs-drawer"], [data-slot="mobile-tabs-drawer-list"]) {
+  flex: 1 1 0%;
+}
+
+@media (hover: none) {
+  [data-slot="mobile-tabs-drawer"] .hover-reveal {
+    opacity: 1;
+  }
 }
 
 [data-slot="mobile-tabs-drawer"] [data-slot="vertical-tabs"] {

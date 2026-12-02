@@ -69,6 +69,7 @@ type UnifiedProjectEntry = {
 
 export function SidebarOrganized(props: {
   currentTab: Tab | undefined
+  onSelectSession?: () => void
   children: (highlightActive: Accessor<boolean>, onNavigate: () => void) => JSX.Element
 }) {
   const language = useLanguage()
@@ -507,6 +508,7 @@ export function SidebarOrganized(props: {
         actions={projectActions}
         archived={archivedProject}
         expanded={isExpanded()}
+        onSelectSession={props.onSelectSession}
         onToggleArchive={() => archive.setProjectArchived(entry().project.worktree, !archivedProject)}
         onToggle={() => {
           const next = !isExpanded()
@@ -543,6 +545,7 @@ export function SidebarOrganized(props: {
                   actions.openProjectSession(entry().conn, entry().project.worktree, record().session, {
                     preview: true,
                   })
+                  props.onSelectSession?.()
                 }}
               />
             </div>
@@ -598,6 +601,7 @@ export function SidebarOrganized(props: {
                         actions.openProjectSession(entry().conn, entry().project.worktree, record().session, {
                           preview: true,
                         })
+                        props.onSelectSession?.()
                       }}
                     />
                   )}
@@ -751,6 +755,7 @@ function ProjectRow(props: {
   actions: ReturnType<typeof createProjectActions>
   archived?: boolean
   expanded: boolean
+  onSelectSession?: () => void
   onToggleArchive: () => void
   onToggle: () => void
   children: JSX.Element
@@ -852,7 +857,10 @@ function ProjectRow(props: {
                   archived={props.archived}
                   canImportSession={props.actions.canImportSession}
                   canRevealProject={props.actions.canReveal}
-                  onOpenProjectNewSession={props.actions.openNewSession}
+                  onOpenProjectNewSession={(srv, worktree) => {
+                    props.actions.openNewSession(srv, worktree)
+                    props.onSelectSession?.()
+                  }}
                   onImportSession={props.actions.importSession}
                   onEditProject={props.actions.edit}
                   onRevealProject={props.actions.reveal}
@@ -868,7 +876,10 @@ function ProjectRow(props: {
             variant="ghost-muted"
             size="small"
             aria-label={language.t("command.session.new")}
-            onClick={() => props.actions.openNewSession(props.server, props.project.worktree)}
+            onClick={() => {
+              props.actions.openNewSession(props.server, props.project.worktree)
+              props.onSelectSession?.()
+            }}
           />
         </span>
       </div>

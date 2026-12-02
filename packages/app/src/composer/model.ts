@@ -371,6 +371,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
     resetHistory: () => controller.resetHistory(),
     setMode: (next) => controller.dispatch({ type: next === "shell" ? "mode.shell" : "mode.normal" }),
     closePopover: () => controller.dispatch({ type: "popover.close" }),
+    blurOnSubmit: () => platform.platform !== "desktop" && window.matchMedia("(max-width: 767px)").matches,
     delivery: (alternate) => {
       const queue = options?.queue
 

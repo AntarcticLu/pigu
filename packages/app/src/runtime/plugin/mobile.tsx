@@ -55,6 +55,7 @@ export function MobileViewTabs(props: {
   screen: SessionScreen
   sidebar: PanelSidebar
   bottom?: boolean
+  compact?: boolean
   onSelect: (key: string) => void
 }): JSX.Element {
   const language = useLanguage()
@@ -81,16 +82,32 @@ export function MobileViewTabs(props: {
 
   return (
     <div
-      class="relative flex shrink-0 items-center before:pointer-events-none before:absolute before:inset-x-0 before:h-px before:bg-v2-border-border-base before:content-['']"
-      classList={{ "before:top-0": props.bottom, "before:bottom-0": !props.bottom }}
+      class={
+        props.compact
+          ? "relative flex shrink-0 items-center [app-region:no-drag]"
+          : "relative flex shrink-0 items-center before:pointer-events-none before:absolute before:inset-x-0 before:h-px before:bg-v2-border-border-base before:content-['']"
+      }
+      classList={props.compact ? undefined : { "before:top-0": props.bottom, "before:bottom-0": !props.bottom }}
       data-slot="session-mobile-view-navigation"
     >
-      <Tabs value={tab()} variant="line" class="!h-auto min-w-0 flex-1" data-slot="session-mobile-view-tabs">
-        <Tabs.List aria-label={language.t("session.view.select")} class="!h-9 !gap-0 !px-0 before:!hidden">
+      <Tabs
+        value={tab()}
+        variant={props.compact ? "pill" : "line"}
+        class={props.compact ? "!h-auto !w-auto shrink-0" : "!h-auto min-w-0 flex-1"}
+        data-slot="session-mobile-view-tabs"
+      >
+        <Tabs.List
+          aria-label={language.t("session.view.select")}
+          class={
+            props.compact
+              ? "!h-7 !w-auto !items-center !gap-1 !px-0 !pb-0 before:!hidden"
+              : "!h-9 !gap-0 !px-0 before:!hidden"
+          }
+        >
           <Tabs.Trigger
             value="session"
-            class="min-w-0 flex-1"
-            classes={{ button: "w-full justify-center" }}
+            class={props.compact ? undefined : "min-w-0 flex-1"}
+            classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
             onClick={() => props.onSelect("session")}
           >
             {language.t("session.tab.session")}
@@ -99,8 +116,8 @@ export function MobileViewTabs(props: {
             {(entry) => (
               <Tabs.Trigger
                 value={entry.key}
-                class="min-w-0 flex-1"
-                classes={{ button: "w-full justify-center" }}
+                class={props.compact ? undefined : "min-w-0 flex-1"}
+                classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
                 onClick={() => props.onSelect(entry.key)}
               >
                 {entry.mobile.title}
@@ -113,8 +130,8 @@ export function MobileViewTabs(props: {
               ref={(element: HTMLButtonElement) => {
                 trigger = element
               }}
-              class="min-w-0 flex-1"
-              classes={{ button: "w-full justify-center" }}
+              class={props.compact ? undefined : "min-w-0 flex-1"}
+              classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
               aria-haspopup="dialog"
               aria-expanded={store.open}
               onClick={() => setStore({ open: true, loaded: true, drawer: undefined })}
