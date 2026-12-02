@@ -7,6 +7,7 @@ import {
   probeGitHubRelease,
   resolveMacAppBundlePath,
   resolveReleaseAssetName,
+  resolveWindowsInstallDir,
 } from "./self-update-probe"
 
 describe("self-update probe", () => {
@@ -44,8 +45,56 @@ describe("self-update probe", () => {
     expect(resolveReleaseAssetName("win32", "x64")).toBe("pigu-windows-x64.zip")
     expect(resolveReleaseAssetName("linux", "arm64")).toBe("pigu-linux-arm64.tar.gz")
 
-    expect(resolveMacAppBundlePath("/Applications/Pigu.app/Contents/MacOS/Pigu")).toBe("/Applications/Pigu.app")
-    expect(resolveMacAppBundlePath("/path/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron")).toBeUndefined()
+    const macCases: ReadonlyArray<[string, string | undefined]> = [
+      ["/Applications/Pigu.app/Contents/MacOS/Pigu", "/Applications/Pigu.app"],
+      ["/Users/demo/Applications/Pigu.app/Contents/MacOS/Pigu", "/Users/demo/Applications/Pigu.app"],
+      ["/Volumes/Pigu/Pigu.app/Contents/MacOS/Pigu", undefined],
+      ["/private/var/folders/xx/yy/T/AppTranslocation/1234-5678/d/Pigu.app/Contents/MacOS/Pigu", undefined],
+      ["/path/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron", undefined],
+    ]
+    for (const [exePath, expected] of macCases) {
+      expect(resolveMacAppBundlePath(exePath)).toBe(expected)
+    }
+  })
+
+  test("relocates Windows transient zip-viewer temp launches while preserving normal portable directories", () => {
+    const tempRoot = "C:\\Users\\demo\\AppData\\Local\\Temp"
+    const localAppData = "C:\\Users\\demo\\AppData\\Local"
+
+    const winCases: ReadonlyArray<[string, { targetDir: string; relocatedFromTemp: boolean }]> = [
+      [
+        "D:\\Apps\\Pigu\\Pigu.exe",
+        { targetDir: "D:\\Apps\\Pigu", relocatedFromTemp: false },
+      ],
+      [
+        "C:\\Users\\demo\\Desktop\\Pigu [portable]\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\Desktop\\Pigu [portable]", relocatedFromTemp: false },
+      ],
+      [
+        "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu", relocatedFromTemp: false },
+      ],
+      [
+        "C:\\Users\\demo\\AppData\\Local\\Temp\\Temp1_pigu-windows-x64.zip\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu", relocatedFromTemp: true },
+      ],
+      [
+        "C:\\Users\\demo\\AppData\\Local\\Temp\\Rar$EXa1840.29104\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu", relocatedFromTemp: true },
+      ],
+      [
+        "C:\\Users\\demo\\AppData\\Local\\Temp\\7zO8A41F2B1\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu", relocatedFromTemp: true },
+      ],
+      [
+        "C:\\Users\\demo\\AppData\\Local\\Temp\\BNZ.66c1a2b3\\Pigu.exe",
+        { targetDir: "C:\\Users\\demo\\AppData\\Local\\Programs\\Pigu", relocatedFromTemp: true },
+      ],
+    ]
+
+    for (const [exePath, expected] of winCases) {
+      expect(resolveWindowsInstallDir(exePath, tempRoot, localAppData)).toEqual(expected)
+    }
   })
 
   test("reports available, up-to-date, and offline when asset CDN is blocked", async () => {

@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process"
 import { createWriteStream } from "node:fs"
 import http from "node:http"
-import { chmod, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -17,6 +17,7 @@ import {
   probeGitHubRelease,
   resolveMacAppBundlePath,
   resolveReleaseAssetName,
+  resolveWindowsInstallDir,
 } from "./self-update-probe"
 
 const execFileAsync = promisify(execFile)
@@ -251,7 +252,12 @@ async function downloadAndStageUpdate(input: {
       }
 
       if (process.platform === "win32") {
-        await stageWindowsUpdate({ archivePath, extractDir, stageDir })
+        await stageWindowsUpdate({
+          archivePath,
+          extractDir,
+          stageDir,
+          latestVersion: input.latestVersion,
+        })
 
         return currentState
       }
@@ -261,6 +267,25 @@ async function downloadAndStageUpdate(input: {
       return currentState
     })
     .catch(cleanupOnFailure)
+}
+
+async function fetchWithProxyFallback(url: string, proxyUrl: string | undefined) {
+  const first = await fetch(url, { redirect: "follow" }).catch((err) => {
+    if (!proxyUrl) throw err
+
+    return undefined
+  })
+
+  if (first?.ok) return first
+
+  if (!proxyUrl) {
+    throw new Error(`下载更新包失败 (HTTP ${first?.status ?? "network"})`)
+  }
+
+  first?.body?.cancel().catch(() => undefined)
+  applyNodeFetchProxy(undefined)
+
+  return fetch(url, { redirect: "follow" })
 }
 
 async function downloadArchiveWithProgress(input: {
@@ -282,7 +307,7 @@ async function downloadArchiveWithProgress(input: {
 
   const proxyUrl = await detectSystemHttpProxy()
   applyNodeFetchProxy(proxyUrl)
-  const res = await fetch(input.downloadUrl, { redirect: "follow" })
+  const res = await fetchWithProxyFallback(input.downloadUrl, proxyUrl)
 
   if (!res.ok || !res.body) {
     throw new Error(`下载更新包失败 (HTTP ${res.status})`)
@@ -345,7 +370,7 @@ async function downloadArchiveWithProgress(input: {
 
 async function stageMacUpdate(input: { archivePath: string; extractDir: string; stageDir: string }) {
   await writeFile(path.join(input.stageDir, ".keep"), "")
-  await execFileAsync("mkdir", ["-p", input.extractDir])
+  await mkdir(input.extractDir, { recursive: true })
   await execFileAsync("tar", ["-xzf", input.archivePath, "-C", input.extractDir], { timeout: 120_000 })
 
   const entries = await readdir(input.extractDir)
@@ -382,7 +407,16 @@ async function stageMacUpdate(input: { archivePath: string; extractDir: string; 
     '  cp -f "$CLI_SRC" "$HOME/.opencode/bin/.opencode.tmp.$$" && chmod 755 "$HOME/.opencode/bin/.opencode.tmp.$$" && mv -f "$HOME/.opencode/bin/.opencode.tmp.$$" "$HOME/.opencode/bin/opencode"',
     '  ln -sf "$HOME/.opencode/bin/opencode" "$HOME/.opencode/bin/pigu" 2>/dev/null || true',
     '  ln -sf "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/pigu" 2>/dev/null || true',
-    '  "$HOME/.opencode/bin/opencode" service stop >/dev/null 2>&1 || pkill -f "opencode.*serve --service" >/dev/null 2>&1 || true',
+    '  if [ -d "$HOME/.pigu/bin" ]; then',
+    '    printf "#!/bin/sh\\nexec \\"%s\\" \\"\\$@\\"\\n" "$HOME/.opencode/bin/opencode" > "$HOME/.pigu/bin/pigu" 2>/dev/null && chmod 755 "$HOME/.pigu/bin/pigu" 2>/dev/null || true',
+    "  fi",
+    '  "$HOME/.opencode/bin/opencode" service stop >/dev/null 2>&1 || true',
+    '  pkill -f "opencode.*serve --service" >/dev/null 2>&1 || true',
+    "fi",
+    'DEST_PARENT="$(dirname "$DEST_APP")"',
+    'if [ ! -w "$DEST_PARENT" ]; then',
+    '  mkdir -p "$HOME/Applications" 2>/dev/null || true',
+    '  DEST_APP="$HOME/Applications/Pigu.app"',
     "fi",
     'BACKUP_APP="${DEST_APP}.bak.$$"',
     'if [ -d "$DEST_APP" ]; then',
@@ -411,21 +445,52 @@ async function stageMacUpdate(input: { archivePath: string; extractDir: string; 
   setTimeout(() => app.quit(), 150)
 }
 
-async function stageWindowsUpdate(input: { archivePath: string; extractDir: string; stageDir: string }) {
+async function extractWindowsArchive(archivePath: string, extractDir: string) {
+  await mkdir(extractDir, { recursive: true })
+  const systemRoot = process.env.SystemRoot || "C:\\Windows"
+  const tarExe = path.join(systemRoot, "System32", "tar.exe")
+  const extractedWithTar = await execFileAsync(tarExe, ["-xf", archivePath, "-C", extractDir], {
+    windowsHide: true,
+    timeout: 120_000,
+  })
+    .then(() => true)
+    .catch(() => false)
+
+  if (extractedWithTar) return
+
   await execFileAsync(
     "powershell.exe",
     [
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "Expand-Archive -LiteralPath $env:PIGU_ZIP -DestinationPath $env:PIGU_DEST -Force",
+      "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $env:PIGU_ZIP -DestinationPath $env:PIGU_DEST -Force",
     ],
     {
-      env: { ...process.env, PIGU_ZIP: input.archivePath, PIGU_DEST: input.extractDir },
+      env: { ...process.env, PIGU_ZIP: archivePath, PIGU_DEST: extractDir },
       windowsHide: true,
-      timeout: 180_000,
+      timeout: 240_000,
     },
   )
+}
+
+async function canWriteWindowsTarget(targetDir: string): Promise<boolean> {
+  const probeFile = path.join(targetDir, `.pigu-write-probe-${process.pid}`)
+
+  return mkdir(targetDir, { recursive: true })
+    .then(() => writeFile(probeFile, "ok", "utf8"))
+    .then(() => unlink(probeFile))
+    .then(() => true)
+    .catch(() => false)
+}
+
+async function stageWindowsUpdate(input: {
+  archivePath: string
+  extractDir: string
+  stageDir: string
+  latestVersion: string
+}) {
+  await extractWindowsArchive(input.archivePath, input.extractDir)
 
   const rootExe = path.join(input.extractDir, "Pigu.exe")
   const hasRootExe = await stat(rootExe)
@@ -447,44 +512,226 @@ async function stageWindowsUpdate(input: { archivePath: string; extractDir: stri
     return nestedDir
   })()
 
-  const targetDir = path.dirname(app.getPath("exe"))
+  const installTarget = resolveWindowsInstallDir(app.getPath("exe"), tmpdir(), process.env.LOCALAPPDATA)
+  const targetDir = installTarget.targetDir
+  const needsElevation = !(await canWriteWindowsTarget(targetDir))
+  const configPath = path.join(input.stageDir, "update-config.json")
   const scriptPath = path.join(input.stageDir, "apply-update.ps1")
+
+  await writeFile(
+    configPath,
+    JSON.stringify(
+      {
+        appPid: process.pid,
+        sourceDir,
+        targetDir,
+        stageDir: input.stageDir,
+        userDataCliDir: path.join(app.getPath("userData"), "cli"),
+        userHome: app.getPath("home"),
+        expectedVersion: input.latestVersion.replace(/^v/i, ""),
+        elevated: needsElevation,
+        createDesktopShortcut: installTarget.relocatedFromTemp,
+        failureTitle: "Pigu 更新失败",
+        failureMessage: "无法覆盖写入应用目录，请完全退出 Pigu 并检查目录权限或杀毒软件拦截后手动解压更新：",
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  )
+
   const script = [
+    "param([string]$ConfigPath)",
     "$ErrorActionPreference = 'SilentlyContinue'",
-    "Wait-Process -Id ([int]$env:PIGU_APP_PID) -Timeout 20",
-    "Start-Sleep -Milliseconds 400",
-    "$cliBin = Join-Path $env:USERPROFILE '.opencode\\bin\\opencode.exe'",
-    "if (Test-Path $cliBin) { & $cliBin service stop | Out-Null }",
-    "Copy-Item -Path (Join-Path $env:PIGU_SRC_DIR '*') -Destination $env:PIGU_TARGET_DIR -Recurse -Force",
-    "$bundledCli = Join-Path $env:PIGU_TARGET_DIR 'resources\\opencode-cli.exe'",
-    "if (Test-Path $bundledCli) {",
-    "  $binDir = Join-Path $env:USERPROFILE '.opencode\\bin'",
-    "  New-Item -ItemType Directory -Force -Path $binDir | Out-Null",
-    "  Copy-Item -Path $bundledCli -Destination (Join-Path $binDir 'opencode.exe') -Force",
-    "  Copy-Item -Path $bundledCli -Destination (Join-Path $binDir 'pigu.exe') -Force",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "",
+    "if (-not $ConfigPath -or -not [System.IO.File]::Exists($ConfigPath)) { exit 1 }",
+    "$cfg = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json",
+    "$srcDir = [string]$cfg.sourceDir",
+    "$targetDir = [string]$cfg.targetDir",
+    "$stageDir = [string]$cfg.stageDir",
+    "$cliCacheDir = [string]$cfg.userDataCliDir",
+    "$userHome = [string]$cfg.userHome",
+    "$expectedVer = [string]$cfg.expectedVersion",
+    "$appPid = [int]$cfg.appPid",
+    "",
+    "if ($appPid -gt 0) {",
+    "  Wait-Process -Id $appPid -Timeout 20 -ErrorAction SilentlyContinue",
     "}",
-    "Start-Process -FilePath (Join-Path $env:PIGU_TARGET_DIR 'Pigu.exe')",
-    "Remove-Item -LiteralPath $env:PIGU_STAGE_DIR -Recurse -Force",
+    "",
+    "$cliCandidates = @(",
+    "  (Join-Path $targetDir 'resources\\opencode-cli.exe'),",
+    "  (Join-Path $userHome '.opencode\\bin\\opencode.exe'),",
+    "  (Join-Path $srcDir 'resources\\opencode-cli.exe')",
+    ")",
+    "foreach ($cli in $cliCandidates) {",
+    "  if ([System.IO.File]::Exists($cli)) {",
+    "    & $cli service stop *> $null",
+    "    break",
+    "  }",
+    "}",
+    "",
+    "$normTarget = $targetDir.TrimEnd('\\') + '\\'",
+    "$normCliCache = if ($cliCacheDir) { $cliCacheDir.TrimEnd('\\') + '\\' } else { '' }",
+    "",
+    "function Get-LockingProcesses {",
+    "  Get-Process -ErrorAction SilentlyContinue | Where-Object {",
+    "    if ($_.Id -eq $PID) { return $false }",
+    "    $p = $_.Path",
+    "    if (-not $p) { return $false }",
+    "    $inTarget = $p.StartsWith($normTarget, [System.StringComparison]::OrdinalIgnoreCase)",
+    "    $inCache = $normCliCache -and $p.StartsWith($normCliCache, [System.StringComparison]::OrdinalIgnoreCase)",
+    "    return ($inTarget -or $inCache)",
+    "  }",
+    "}",
+    "",
+    "for ($w = 0; $w -lt 12; $w++) {",
+    "  if (@(Get-LockingProcesses).Count -eq 0) { break }",
+    "  Start-Sleep -Milliseconds 250",
+    "}",
+    "foreach ($proc in @(Get-LockingProcesses)) {",
+    "  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue",
+    "}",
+    "for ($w = 0; $w -lt 20; $w++) {",
+    "  if (@(Get-LockingProcesses).Count -eq 0) { break }",
+    "  Start-Sleep -Milliseconds 250",
+    "}",
+    "",
+    "[System.IO.Directory]::CreateDirectory($targetDir) | Out-Null",
+    "Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.pigu-old.*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
+    "",
+    "$robocopy = Join-Path $env:SystemRoot 'System32\\robocopy.exe'",
+    "if ([System.IO.File]::Exists($robocopy)) {",
+    "  & $robocopy $srcDir $targetDir /E /IS /IT /IM /R:6 /W:1 /NP /NFL /NDL /NJH /NJS *> $null",
+    "}",
+    "",
+    "function Test-UpdateApplied {",
+    "  $dstExe = Join-Path $targetDir 'Pigu.exe'",
+    "  if (-not [System.IO.File]::Exists($dstExe)) { return $false }",
+    "  $srcAsar = Join-Path $srcDir 'resources\\app.asar'",
+    "  $dstAsar = Join-Path $targetDir 'resources\\app.asar'",
+    "  if ([System.IO.File]::Exists($srcAsar)) {",
+    "    if (-not [System.IO.File]::Exists($dstAsar)) { return $false }",
+    "    $srcHash = (Get-FileHash -LiteralPath $srcAsar -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash",
+    "    $dstHash = (Get-FileHash -LiteralPath $dstAsar -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash",
+    "    if ($srcHash -and $dstHash -and ($srcHash -ne $dstHash)) { return $false }",
+    "  }",
+    "  $srcVerFile = Join-Path $srcDir 'resources\\opencode-cli.version'",
+    "  $dstVerFile = Join-Path $targetDir 'resources\\opencode-cli.version'",
+    "  if ($expectedVer -and [System.IO.File]::Exists($srcVerFile)) {",
+    "    if (-not [System.IO.File]::Exists($dstVerFile)) { return $false }",
+    "    $actualVer = [System.IO.File]::ReadAllText($dstVerFile, [System.Text.Encoding]::UTF8).Trim()",
+    "    if ($actualVer -ne $expectedVer) { return $false }",
+    "  }",
+    "  return $true",
+    "}",
+    "",
+    "function Copy-FileResilient([string]$srcFile, [string]$dstFile, [long]$stamp) {",
+    "  $parent = [System.IO.Path]::GetDirectoryName($dstFile)",
+    "  if ($parent -and -not [System.IO.Directory]::Exists($parent)) {",
+    "    [System.IO.Directory]::CreateDirectory($parent) | Out-Null",
+    "  }",
+    "  for ($attempt = 0; $attempt -lt 6; $attempt++) {",
+    "    try {",
+    "      if ([System.IO.File]::Exists($dstFile)) {",
+    "        [System.IO.File]::SetAttributes($dstFile, [System.IO.FileAttributes]::Normal)",
+    "      }",
+    "      [System.IO.File]::Copy($srcFile, $dstFile, $true)",
+    "      return $true",
+    "    } catch {",
+    "      if ([System.IO.File]::Exists($dstFile)) {",
+    "        $oldFile = \"$dstFile.pigu-old.$stamp.$attempt\"",
+    "        try { [System.IO.File]::Move($dstFile, $oldFile) } catch {}",
+    "      }",
+    "      Start-Sleep -Milliseconds 400",
+    "    }",
+    "  }",
+    "  return $false",
+    "}",
+    "",
+    "$ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+    "if (-not (Test-UpdateApplied)) {",
+    "  $srcRoot = $srcDir.TrimEnd('\\')",
+    "  foreach ($item in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force -ErrorAction SilentlyContinue)) {",
+    "    $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\\')",
+    "    $dst = Join-Path $targetDir $rel",
+    "    Copy-FileResilient $item.FullName $dst $ts | Out-Null",
+    "  }",
+    "}",
+    "",
+    "$bundledCli = Join-Path $targetDir 'resources\\opencode-cli.exe'",
+    "if ([System.IO.File]::Exists($bundledCli) -and $userHome) {",
+    "  $binDir = Join-Path $userHome '.opencode\\bin'",
+    "  [System.IO.Directory]::CreateDirectory($binDir) | Out-Null",
+    "  Copy-FileResilient $bundledCli (Join-Path $binDir 'opencode.exe') $ts | Out-Null",
+    "  Copy-FileResilient $bundledCli (Join-Path $binDir 'pigu.exe') $ts | Out-Null",
+    "  $piguLibexec = Join-Path $userHome '.pigu\\libexec\\pigu-bin.exe'",
+    "  if ([System.IO.File]::Exists($piguLibexec)) {",
+    "    Copy-FileResilient $bundledCli $piguLibexec $ts | Out-Null",
+    "  }",
+    "}",
+    "",
+    "Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.pigu-old.*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue",
+    "",
+    "if (Test-UpdateApplied) {",
+    "  $finalExe = Join-Path $targetDir 'Pigu.exe'",
+    "  if ($cfg.createDesktopShortcut) {",
+    "    try {",
+    "      $desktopDir = [Environment]::GetFolderPath('Desktop')",
+    "      if ($desktopDir) {",
+    "        $wsh = New-Object -ComObject WScript.Shell",
+    "        $lnk = $wsh.CreateShortcut((Join-Path $desktopDir 'Pigu.lnk'))",
+    "        $lnk.TargetPath = $finalExe",
+    "        $lnk.WorkingDirectory = $targetDir",
+    "        $lnk.Save()",
+    "      }",
+    "    } catch {}",
+    "  }",
+    "  if ($cfg.elevated) {",
+    "    Start-Process -FilePath 'explorer.exe' -ArgumentList @($finalExe)",
+    "  } else {",
+    "    Start-Process -FilePath $finalExe -WorkingDirectory $targetDir",
+    "  }",
+    "  Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue",
+    "} else {",
+    "  try {",
+    "    Add-Type -AssemblyName System.Windows.Forms",
+    "    [void][System.Windows.Forms.MessageBox]::Show(([string]$cfg.failureMessage + \"`r`n\" + $targetDir), [string]$cfg.failureTitle, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)",
+    "  } catch {}",
+    "}",
     "",
   ].join("\r\n")
 
-  await writeFile(scriptPath, script, "utf8")
-  const child = spawn(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
-    {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        PIGU_APP_PID: String(process.pid),
-        PIGU_SRC_DIR: sourceDir,
-        PIGU_TARGET_DIR: targetDir,
-        PIGU_STAGE_DIR: input.stageDir,
-      },
-    },
-  )
+  await writeFile(scriptPath, `\uFEFF${script}`, "utf8")
+
+  const escapedScript = scriptPath.replaceAll("'", "''")
+  const escapedConfig = configPath.replaceAll("'", "''")
+  const psArgs = needsElevation
+    ? [
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        `Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File','${escapedScript}','${escapedConfig}')`,
+      ]
+    : [
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        configPath,
+      ]
+
+  const child = spawn("powershell.exe", psArgs, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  })
   child.unref()
   setTimeout(() => app.quit(), 150)
 }
@@ -495,7 +742,7 @@ async function stageLinuxUpdate(input: {
   stageDir: string
   onLinuxRelaunch?: () => void
 }) {
-  await execFileAsync("mkdir", ["-p", input.extractDir])
+  await mkdir(input.extractDir, { recursive: true })
   await execFileAsync("tar", ["-xzf", input.archivePath, "-C", input.extractDir], { timeout: 120_000 })
   const candidates = [
     path.join(input.extractDir, "opencode"),
@@ -505,11 +752,20 @@ async function stageLinuxUpdate(input: {
   const found = await findFirstFile(candidates)
 
   if (!found) throw new Error("更新包内未找到可执行文件")
-  const installDir = path.join(app.getPath("home"), ".opencode", "bin")
-  await execFileAsync("mkdir", ["-p", installDir])
-  await execFileAsync("cp", ["-f", found, path.join(installDir, "opencode")])
-  await chmod(path.join(installDir, "opencode"), 0o755)
-  await execFileAsync("ln", ["-sf", path.join(installDir, "opencode"), path.join(installDir, "pigu")])
+  const homeDir = app.getPath("home")
+  const installDir = path.join(homeDir, ".opencode", "bin")
+  const targetBin = path.join(installDir, "opencode")
+  const tempBin = path.join(installDir, `.opencode.tmp.${process.pid}`)
+
+  await mkdir(installDir, { recursive: true })
+  await copyFile(found, tempBin)
+  await chmod(tempBin, 0o755)
+  await rename(tempBin, targetBin)
+  await execFileAsync("ln", ["-sf", targetBin, path.join(installDir, "pigu")]).catch(() => undefined)
+  const localBinDir = path.join(homeDir, ".local", "bin")
+  await mkdir(localBinDir, { recursive: true }).catch(() => undefined)
+  await execFileAsync("ln", ["-sf", targetBin, path.join(localBinDir, "pigu")]).catch(() => undefined)
+  await execFileAsync(targetBin, ["service", "stop"], { timeout: 5_000 }).catch(() => undefined)
   await rm(input.stageDir, { recursive: true, force: true }).catch(() => undefined)
   input.onLinuxRelaunch?.()
 }

@@ -57,9 +57,40 @@ export function resolveMacAppBundlePath(exePath: string): string | undefined {
 
   if (!match?.[1]) return undefined
 
-  if (path.basename(match[1]).toLowerCase() === "electron.app") return undefined
+  const bundlePath = match[1]
 
-  return match[1]
+  if (path.basename(bundlePath).toLowerCase() === "electron.app") return undefined
+
+  // Mounted DMG volumes and Gatekeeper AppTranslocation paths are read-only mounts; install to /Applications instead.
+  if (bundlePath.startsWith("/Volumes/") || bundlePath.includes("/AppTranslocation/")) return undefined
+
+  return bundlePath
+}
+
+const TRANSIENT_ZIP_DIR_PATTERN =
+  /(?:^|[\\/])(?:Temp\d+_.+\.zip|Rar\$EX[^\\/]*|7z[OE][^\\/]*|BNZ\.[^\\/]*|wz[0-9a-f]{4,}|.+\.zip)(?:[\\/]|$)/i
+
+export function resolveWindowsInstallDir(exePath: string, tempRoot: string, localAppData?: string) {
+  const exeDir = path.win32.dirname(exePath)
+  const normExeDir = exeDir.replaceAll("/", "\\").replace(/\\+$/, "")
+  const normTemp = tempRoot.replaceAll("/", "\\").replace(/\\+$/, "")
+
+  const insideTemp =
+    normTemp.length > 0 && normExeDir.toLowerCase().startsWith(`${normTemp.toLowerCase()}\\`)
+
+  const transientArchive = insideTemp && TRANSIENT_ZIP_DIR_PATTERN.test(normExeDir.slice(normTemp.length))
+
+  if (transientArchive && localAppData?.trim()) {
+    return {
+      targetDir: path.win32.join(localAppData.trim(), "Programs", "Pigu"),
+      relocatedFromTemp: true,
+    }
+  }
+
+  return {
+    targetDir: normExeDir,
+    relocatedFromTemp: false,
+  }
 }
 
 export function parseMacScutilProxy(output: string): string | undefined {
