@@ -245,7 +245,7 @@ export function ServerConnectionRow(props: {
 function LocalServerUpdateActions(props: { fallbackVersion?: string }) {
   const language = useLanguage()
   const platform = usePlatform()
-  const currentVer = () => props.fallbackVersion ?? (platform.version ?? "1.0.5").replace(/^v/i, "")
+  const currentVer = () => props.fallbackVersion ?? (platform.version ?? "1.0.6").replace(/^v/i, "")
   const [state, setState] = createSignal<SelfUpdateState>({
     status: "idle",
     currentVersion: currentVer(),

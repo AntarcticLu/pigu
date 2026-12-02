@@ -5074,7 +5074,7 @@ async function runCodexNativeCompact(input: {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
-      params: { clientInfo: { name: "pigu", version: "1.0.5" } },
+      params: { clientInfo: { name: "pigu", version: "1.0.6" } },
     })
   })
 }
