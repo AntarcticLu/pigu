@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.7 (2026-12-02)
+
+### 🛠️ 修复 Windows 桌面端原地升级循环与全平台自更新可靠性加固
+
+- **🪟 根治 Windows 桌面端在线升级后回退旧版本死循环问题**：
+  - 升级脚本等待主进程退出后，主动停止后台 `opencode-cli.exe` 服务，并等待与清理应用目录及 `%APPDATA%\ai.opencode.desktop\cli` 下所有残留的 `Pigu.exe`（`crashpad-handler`、`gpu-process` 等）与 `opencode-cli.exe` 子进程，消除 Windows 文件独占锁导致的覆盖失败。
+  - 解压优先调用系统内置 `tar.exe` 提速，并采用带重试的 `robocopy` + 占用文件先重命名 `.pigu-old` 的兜底替换策略，脚本携带 UTF-8 BOM 并通过独立 UTF-8 JSON 配置传参，完整兼容中文路径及含 `[]`/空格目录。
+  - 若检测到在压缩包预览临时目录（WinRAR / 7-Zip / Bandizip / 资源管理器）内直接运行，自动迁移安装至 `%LOCALAPPDATA%\Programs\Pigu` 并创建桌面快捷方式；若位于 `C:\Program Files` 等受保护目录则自动请求一次 UAC 提权更新并以普通桌面用户身份重启。
+  - 重启前严格校验 `resources\app.asar` SHA-256 与 `opencode-cli.version`，若被第三方安全软件拦截则明确弹窗提示，杜绝静默重启旧版陷入循环。
+- **🍎 / 🐧 加固 macOS、Linux 与下载阶段代理回退稳定性**：
+  - macOS 只读 `.dmg` 挂载卷或 Gatekeeper `AppTranslocation` 路径下触发自更新时，自动落盘至 `/Applications/Pigu.app`（无写权限时回退 `~/Applications/Pigu.app`）。
+  - Linux 自更新改用临时文件写入 + `chmod` + `rename` 原子替换，消除后台服务运行时的 `ETXTBSY (Text file busy)` 报错；更新包下载阶段补齐失效系统代理自动回退直连机制。
+
+---
+
 ## v1.0.6 (2026-12-02)
 
 ### ✨ LaTeX 数学公式渲染补全、Markdown 表格一键复制、小窗口与界面缩放体验升级

@@ -91,7 +91,7 @@ function handleIdleRpcMessage(msg: Record<string, unknown>) {
       result: {
         protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: "pigu-builtin", version: "1.0.6" },
+        serverInfo: { name: "pigu-builtin", version: "1.0.7" },
       },
     })
     return

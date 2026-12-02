@@ -17,7 +17,7 @@
   </g>
 
   <!-- Kicker -->
-  <text x="600" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#FF6B2B" letter-spacing="2.4">RELEASE v1.0.6</text>
+  <text x="600" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#FF6B2B" letter-spacing="2.4">RELEASE v1.0.7</text>
 
   <!-- Official PIGU Vector Wordmark -->
   <g transform="translate(514, 176) scale(1.5)" fill="none">

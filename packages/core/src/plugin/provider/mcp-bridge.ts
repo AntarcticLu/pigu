@@ -202,7 +202,7 @@ function handleIdle(msg) {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "pigu-builtin", version: "1.0.6" } }
+      result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "pigu-builtin", version: "1.0.7" } }
     }) + "\\n");
     return;
   }
@@ -525,7 +525,7 @@ export function createBridgeServer(deps: {
         result: {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "pigu-builtin", version: "1.0.6" },
+          serverInfo: { name: "pigu-builtin", version: "1.0.7" },
           instructions: activeMemories ? `${baseInstructions}\n\n${activeMemories}` : baseInstructions,
         },
       }
