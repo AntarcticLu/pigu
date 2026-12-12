@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { decide, type LocalService } from "../src/service-probe"
+import { connectableUrl, decide, type LocalService } from "../src/service-probe"
 
 const protocolError =
   "Background service uses an incompatible health protocol. Update this client or explicitly restart the service."
@@ -51,4 +51,11 @@ test("a version mismatch replaces the service, handing off terminals only when i
     _tag: "replace",
     pty: "clear",
   })
+})
+
+test("connectableUrl rewrites wildcard listen hosts to loopback and preserves concrete addresses", () => {
+  expect(connectableUrl("http://0.0.0.0:3084")).toBe("http://127.0.0.1:3084")
+  expect(connectableUrl("http://[::]:3084/")).toBe("http://[::1]:3084")
+  expect(connectableUrl("http://127.0.0.1:4096")).toBe("http://127.0.0.1:4096")
+  expect(connectableUrl("http://localhost:4096")).toBe("http://localhost:4096")
 })

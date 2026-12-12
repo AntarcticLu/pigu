@@ -426,6 +426,7 @@ export function normalizeExternalToolCall(input: {
   readonly id?: string
   readonly seed: string
   readonly rawName: string
+  readonly namespace?: string
   readonly rawArgs: Record<string, unknown>
   readonly rawOutput: string
   readonly isError?: boolean
@@ -699,7 +700,17 @@ export function normalizeExternalToolCall(input: {
   }
 
   // 9. Subagent / Task
+  const namespaceLower = input.namespace?.trim().toLowerCase() ?? ""
+  const isPiguSubagentTool =
+    lower === "mcp__pigu__subagent" ||
+    lower === "pigu/subagent" ||
+    (lower === "subagent" &&
+      (namespaceLower === "mcp__pigu" ||
+        namespaceLower === "pigu" ||
+        (typeof args.agent === "string" && typeof args.prompt === "string")))
+
   if (
+    isPiguSubagentTool ||
     lower === "invoke_subagent" ||
     lower === "define_subagent" ||
     lower === "manage_subagents" ||
@@ -723,6 +734,7 @@ export function normalizeExternalToolCall(input: {
       },
       output: truncateToolOutput(input.rawOutput) || "Done",
       isError: input.isError,
+      ...(isPiguSubagentTool ? { metadata: { piguSubagent: true } } : {}),
       time,
     }
   }
@@ -1695,6 +1707,7 @@ export function parseCodexLines(
   type MutableCodexTool = {
     callID: string
     rawName: string
+    namespace?: string
     rawArgs: Record<string, unknown>
     rawOutput: string
     isError: boolean
@@ -1936,6 +1949,7 @@ export function parseCodexLines(
         turnHasExplicitToolCall = true
         const callID = asString(payload.call_id ?? payload.id) ?? `codex_fn_${lineIdx}`
         const rawName = asString(payload.name) ?? "tool"
+        const namespace = asString(payload.namespace)
         const rawArgStr = asString(payload.arguments) ?? "{}"
         const decodedArgs = Option.getOrUndefined(decodeJson(rawArgStr))
         const rawArgs = isRecord(decodedArgs)
@@ -1946,6 +1960,7 @@ export function parseCodexLines(
         attachToolCall({
           callID,
           rawName,
+          ...(namespace ? { namespace } : {}),
           rawArgs,
           rawOutput: "Done",
           isError: false,
@@ -2005,6 +2020,7 @@ export function parseCodexLines(
         id: t.callID,
         seed: t.seed,
         rawName: t.rawName,
+        namespace: t.namespace,
         rawArgs: t.rawArgs,
         rawOutput: t.rawOutput,
         isError: t.isError,

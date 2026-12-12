@@ -48,24 +48,28 @@ export function sanitizeMcpToolName(raw: string): string {
   return (cleaned || "tool").slice(0, 64)
 }
 
-export function shouldExposeCoreToolToMcp(tool: {
-  readonly name: string
-  readonly options?: Tool.Options
-}): boolean {
+export function shouldExposeCoreToolToMcp(
+  tool: {
+    readonly name: string
+    readonly options?: Tool.Options
+  },
+  options?: { readonly enableSubagent?: boolean },
+): boolean {
+  const fullName = effectiveName(tool)
+
+  if (options?.enableSubagent && fullName === "subagent") return true
+
   const ns = tool.options?.namespace
+
   if (ns === "sandbox" || ns === "memory") return true
 
-  const fullName = effectiveName(tool)
   if (fullName.startsWith("opencode_artifact_")) return true
 
   if (ns === "browser" || ns?.startsWith("browser.")) {
-    if (
-      ns === "browser.trace" ||
-      ns === "browser.cpu" ||
-      ns === "browser.heap"
-    ) {
+    if (ns === "browser.trace" || ns === "browser.cpu" || ns === "browser.heap") {
       return false
     }
+
     return true
   }
 
@@ -131,6 +135,8 @@ export type BridgeLease = {
   readonly callUrl: string
   readonly stdioCommand: string
   readonly stdioArgs: readonly string[]
+  readonly enableSubagent?: boolean
+  readonly availableSubagents?: readonly string[]
   readonly release: () => void
 }
 
@@ -140,6 +146,7 @@ type ActiveLease = {
   readonly cwd: string
   readonly home: string
   readonly expiresAt: number
+  readonly enableSubagent?: boolean
   readonly onToolCall?: (toolName: string) => void
 }
 
@@ -339,6 +346,7 @@ export type BridgeServer = {
     readonly sessionID: string
     readonly cwd: string
     readonly home: string
+    readonly enableSubagent?: boolean
     readonly onToolCall?: (toolName: string) => void
   }) => Promise<BridgeLease>
   readonly close: () => Promise<void>
@@ -347,6 +355,7 @@ export type BridgeServer = {
 export function createBridgeServer(deps: {
   readonly runEffect: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
   readonly toolService?: Tool.Interface
+  readonly agentService?: Agent.Interface
   readonly mcpService?: Mcp.Interface
   readonly dataDir?: string
   readonly homeDir?: string
@@ -354,7 +363,30 @@ export function createBridgeServer(deps: {
   const leases = new Map<string, ActiveLease>()
   let serverPromise: Promise<{ server: http.Server; port: number }> | undefined
 
-  const listCatalog = async () => {
+  const listAvailableSubagents = async (): Promise<readonly Agent.Info[]> => {
+    if (!deps.agentService) return []
+    const list = await deps.runEffect(deps.agentService.list()).catch((): Agent.Info[] => [])
+
+    return list
+      .filter((agent) => agent.mode !== "primary" && !agent.hidden)
+      .toSorted((a, b) => a.id.localeCompare(b.id))
+  }
+
+  const formatSubagentList = (available: readonly Agent.Info[]): string => {
+    if (available.length === 0) return ""
+
+    return [
+      "",
+      "Available subagents:",
+      ...available.map((agent) => {
+        const configured = agent.model ? ` [configured model: ${agent.model.providerID}/${agent.model.id}]` : ""
+
+        return `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}${configured}`
+      }),
+    ].join("\n")
+  }
+
+  const listCatalog = async (lease?: ActiveLease) => {
     type ResolvedEntry =
       | {
           readonly kind: "core"
@@ -376,14 +408,20 @@ export function createBridgeServer(deps: {
 
     if (deps.toolService) {
       const coreTools = await deps.runEffect(deps.toolService.list())
+      const availableSubagents = lease?.enableSubagent ? await listAvailableSubagents() : []
+      const exposeSubagent = Boolean(lease?.enableSubagent && availableSubagents.length > 0)
+      const subagentAppendix = exposeSubagent ? formatSubagentList(availableSubagents) : ""
+
       coreTools.forEach((tool) => {
-        if (!shouldExposeCoreToolToMcp(tool)) return
+        if (!shouldExposeCoreToolToMcp(tool, { enableSubagent: exposeSubagent })) return
         const def = definition(tool)
         const mcpName = sanitizeMcpToolName(def.name)
+        const description =
+          def.name === "subagent" && subagentAppendix ? `${def.description}\n${subagentAppendix}` : def.description
         entries.set(mcpName, {
           kind: "core",
           mcpName,
-          description: def.description,
+          description,
           inputSchema: ensureObjectInputSchema(def.inputSchema),
           tool,
         })
@@ -416,7 +454,7 @@ export function createBridgeServer(deps: {
     toolName: string,
     rawArgs: Record<string, unknown>,
   ): Promise<{ readonly isError?: boolean; readonly content: readonly McpContentItem[] }> => {
-    const catalog = await listCatalog()
+    const catalog = await listCatalog(lease)
     const target = catalog.get(toolName)
     if (!target) {
       return {
@@ -516,8 +554,13 @@ export function createBridgeServer(deps: {
         requested === "2025-06-18" || requested === "2025-03-26" || requested === "2024-11-05"
           ? requested
           : "2025-03-26"
+      const availableSubagents = lease.enableSubagent ? await listAvailableSubagents() : []
+      const subagentInstructions =
+        availableSubagents.length > 0
+          ? ` Pigu Subagent Mode is enabled for this session. Available subagents: ${availableSubagents.map((agent) => `"${agent.id}"`).join(", ")}. Use the \`subagent\` tool to delegate tasks to these configured subagents (which may run on other cloud providers or local CLIs such as codex/claude). Omit \`model\` unless the user explicitly asks for a specific model.`
+          : ""
       const baseInstructions =
-        "Pigu Workbench Built-in MCP: use sandbox_preview to live-render interactive HTML, React (TSX/JSX + Tailwind + Lucide + Recharts), or SVG UI directly in Pigu's right-hand Sandbox panel; use memory_save / memory_list / memory_delete to persist or inspect explicit cross-session memories in Pigu Visual Memory; use browser_* tools to open, inspect, click, fill, and screenshot pages in Pigu's right-hand Chromium browser."
+        `Pigu Workbench Built-in MCP: use sandbox_preview to live-render interactive HTML, React (TSX/JSX + Tailwind + Lucide + Recharts), or SVG UI directly in Pigu's right-hand Sandbox panel; use memory_save / memory_list / memory_delete to persist or inspect explicit cross-session memories in Pigu Visual Memory; use browser_* tools to open, inspect, click, fill, and screenshot pages in Pigu's right-hand Chromium browser.${subagentInstructions}`
       const activeMemories = loadActiveMemoriesPromptSync(deps.dataDir, lease.cwd, deps.homeDir)
       return {
         jsonrpc: "2.0",
@@ -536,7 +579,7 @@ export function createBridgeServer(deps: {
     }
 
     if (method === "tools/list") {
-      const catalog = await listCatalog()
+      const catalog = await listCatalog(lease)
       const tools = [...catalog.values()].map((item) => ({
         name: item.mcpName,
         description: item.description,
@@ -694,6 +737,7 @@ export function createBridgeServer(deps: {
         })
       })
 
+      srv.requestTimeout = 0
       srv.unref()
       srv.once("error", reject)
       srv.listen(0, "127.0.0.1", () => {
@@ -723,6 +767,7 @@ export function createBridgeServer(deps: {
         cwd: input.cwd,
         home: input.home,
         expiresAt,
+        enableSubagent: input.enableSubagent,
         onToolCall: input.onToolCall,
       }
       leases.set(token, lease)
@@ -747,12 +792,18 @@ export function createBridgeServer(deps: {
         updateLeaseFile(input.home, (current) => current.filter((item) => item.token !== token))
       }
 
+      const availableSubagents = input.enableSubagent
+        ? (await listAvailableSubagents()).map((agent) => String(agent.id))
+        : []
+
       return {
         token,
         mcpUrl,
         callUrl,
         stdioCommand: stdio.command,
         stdioArgs: stdio.args,
+        enableSubagent: input.enableSubagent,
+        availableSubagents,
         release,
       }
     },

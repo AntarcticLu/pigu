@@ -14,6 +14,12 @@ import {
   terminalInput,
   useSettings,
 } from "@/settings/model"
+import {
+  backgroundBlurOptions,
+  backgroundOpacityOptions,
+  closestOption,
+  prepareBackgroundImageFile,
+} from "@/settings/appearance/background"
 import { usePlatform } from "@/runtime/platform/platform"
 import { desktopZoomLevels, nextDesktopZoomLevel, type DesktopZoomLevel } from "@/shell/commands/desktop-menu"
 import { playSoundById, SOUND_OPTIONS } from "@/shell/notifications/sound"
@@ -78,11 +84,25 @@ const classicThemes = [
   { id: "everforest", zh: "绿色", en: "Green" },
 ] as const
 
+const backgroundBlurLabels = {
+  0: "settings.appearance.row.background.blur.none",
+  4: "settings.appearance.row.background.blur.subtle",
+  8: "settings.appearance.row.background.blur.medium",
+  16: "settings.appearance.row.background.blur.strong",
+} as const
+
+const backgroundErrorMessages = {
+  "invalid-type": "settings.appearance.row.background.invalidType",
+  "too-large": "settings.appearance.row.background.tooLarge",
+  "read-failed": "settings.appearance.row.background.readFailed",
+} as const
+
 export function createAppearanceSettingsController() {
   const settings = useSettings()
   const platform = usePlatform()
   const language = useLanguage()
   const theme = useTheme()
+
   const themes = createMemo(() =>
     classicThemes.map((item) => ({ id: item.id, name: language.tr(item.zh, item.en) })),
   )
@@ -98,6 +118,43 @@ export function createAppearanceSettingsController() {
       options: themes,
       current: createMemo(() => themes().find((option) => option.id === theme.themeId()) ?? themes()[2]),
       select: (option: { id: string } | null) => option && theme.setTheme(option.id),
+    },
+    background: {
+      opacity: {
+        options: [...backgroundOpacityOptions],
+        current: () => closestOption(settings.appearance.backgroundOpacity(), backgroundOpacityOptions),
+        label: (value: number) => new Intl.NumberFormat(language.intl(), { style: "percent" }).format(value),
+        select: (value: number | null) => value !== null && settings.appearance.setBackgroundOpacity(value),
+      },
+      blur: {
+        options: [...backgroundBlurOptions],
+        current: () => closestOption(settings.appearance.backgroundBlur(), backgroundBlurOptions),
+        label: (value: (typeof backgroundBlurOptions)[number]) => language.t(backgroundBlurLabels[value]),
+        select: (value: (typeof backgroundBlurOptions)[number] | null) =>
+          value !== null && settings.appearance.setBackgroundBlur(value),
+      },
+      image: {
+        current: settings.appearance.backgroundImage,
+        hasImage: () => settings.appearance.backgroundImage().dataUrl.length > 0,
+        async pick(file: File) {
+          const result = await prepareBackgroundImageFile(file)
+
+          if (!result.ok) {
+            showToast({
+              variant: "error",
+              title: language.t("common.requestFailed"),
+              description: language.t(backgroundErrorMessages[result.reason]),
+            })
+
+            return false
+          }
+
+          settings.appearance.setBackgroundImage(result.image)
+
+          return true
+        },
+        clear: () => settings.appearance.clearBackgroundImage(),
+      },
     },
     zoom: {
       available: () => platform.zoomLevel !== undefined,

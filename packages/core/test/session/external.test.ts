@@ -24,6 +24,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
+import { Subagent } from "@opencode/schema/subagent"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "../fixture/global"
@@ -1915,6 +1916,282 @@ describe("SessionExternal rich import, compaction, and lazy backfill", () => {
             expect(ids.has(SessionExternal.makeSessionID("agy", splitConvID))).toBe(false)
             expect(ids.has(SessionExternal.makeSessionID("agy", summaryConvID))).toBe(false)
             expect(ids.has(SessionExternal.makeSessionID("agy", realConvID))).toBe(true)
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "tombstones owned CLI rollouts when deleting a native Pigu session so it never resurrects as single-agent",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped("ext-remove-owned-")
+        const home = path.join(tmp.path, "home")
+        const repoDir = path.join(tmp.path, "repo")
+        const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "13")
+        const ownedCodexID = "01a26b7c-6b18-7381-b5c0-111111111111"
+        const retiredCodexID = "01a26b7c-6b18-7381-b5c0-222222222222"
+        const standaloneCodexID = "01a26b7c-6b18-7381-b5c0-333333333333"
+        const ownedPath = path.join(codexDir, `rollout-2026-12-13T02-20-45-${ownedCodexID}.jsonl`)
+        const retiredPath = path.join(codexDir, `rollout-2026-12-13T02-10-00-${retiredCodexID}.jsonl`)
+        const standalonePath = path.join(codexDir, `rollout-2026-12-13T02-25-00-${standaloneCodexID}.jsonl`)
+
+        const makeRollout = (id: string, prompt: string) =>
+          [
+            JSON.stringify({
+              timestamp: "2026-12-12T18:20:00.000Z",
+              type: "session_meta",
+              payload: { id, cwd: repoDir },
+            }),
+            JSON.stringify({
+              timestamp: "2026-12-12T18:20:01.000Z",
+              type: "response_item",
+              payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
+            }),
+            JSON.stringify({
+              timestamp: "2026-12-12T18:20:02.000Z",
+              type: "response_item",
+              payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+            }),
+          ].join("\n") + "\n"
+
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(repoDir, ".git"), { recursive: true })
+          await fs.mkdir(codexDir, { recursive: true })
+          await fs.writeFile(ownedPath, makeRollout(ownedCodexID, "Owned subagent prompt"), "utf8")
+          await fs.writeFile(retiredPath, makeRollout(retiredCodexID, "Retired subagent prompt"), "utf8")
+          await fs.writeFile(standalonePath, makeRollout(standaloneCodexID, "Standalone Codex prompt"), "utf8")
+        })
+
+        yield* withTestHome(
+          home,
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const dbSvc = yield* Database.Service
+
+            const native = yield* session.create({
+              location: { directory: AbsolutePath.make(repoDir) },
+              title: "Native Subagent Session",
+              metadata: { [Subagent.COLLABORATION_MODE_METADATA_KEY]: "subagent" },
+            })
+            const kvKey = `plugin:0070006900670075002e00700072006f00760069006400650072002e006c006f00630061006c:session:${native.id}`
+            yield* dbSvc.db
+              .insert(KVTable)
+              .values({
+                key: kvKey,
+                value: {
+                  lastEngine: "codex",
+                  codexSessionId: ownedCodexID,
+                  codexFilePath: ownedPath,
+                  engines: { codex: { sessionId: ownedCodexID, filePath: ownedPath } },
+                  retiredChildSessions: [{ source: "codex", sessionId: retiredCodexID, filePath: retiredPath }],
+                },
+                time_created: Date.now(),
+                time_updated: Date.now(),
+              })
+              .run()
+
+            SessionExternal.resetForTesting()
+            const beforeDelete = yield* session.list({ limit: 30 })
+            const ownedExtID = SessionExternal.makeSessionID("codex", ownedCodexID)
+            const retiredExtID = SessionExternal.makeSessionID("codex", retiredCodexID)
+            const standaloneExtID = SessionExternal.makeSessionID("codex", standaloneCodexID)
+
+            expect(beforeDelete.data.some((item) => item.id === ownedExtID)).toBe(false)
+            expect(beforeDelete.data.some((item) => item.id === retiredExtID)).toBe(false)
+            expect(beforeDelete.data.some((item) => item.id === standaloneExtID)).toBe(true)
+
+            yield* session.remove(native.id)
+            SessionExternal.resetForTesting()
+
+            const afterDelete = yield* session.list({ limit: 30 })
+            expect(afterDelete.data.some((item) => item.id === native.id)).toBe(false)
+            expect(afterDelete.data.some((item) => item.id === ownedExtID)).toBe(false)
+            expect(afterDelete.data.some((item) => item.id === retiredExtID)).toBe(false)
+            expect(afterDelete.data.some((item) => item.id === standaloneExtID)).toBe(true)
+
+            const remainingKv = yield* dbSvc.db.select().from(KVTable).where(eq(KVTable.key, kvKey)).all()
+            expect(remainingKv).toHaveLength(0)
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "tags imported external transcripts with piguCollaborationMode=subagent only when Pigu subagent tool was invoked",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped("ext-subagent-tag-")
+        const home = path.join(tmp.path, "home")
+        const repoDir = path.join(tmp.path, "repo")
+        const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "13")
+        const encodedClaudeFolder = repoDir.replaceAll("/", "-")
+        const claudeDir = path.join(home, ".claude", "projects", encodedClaudeFolder)
+
+        const codexSubagentID = "01a26b7c-6b18-7381-b5c0-aaaaaaaaaaaa"
+        const codexNormalID = "01a26b7c-6b18-7381-b5c0-bbbbbbbbbbbb"
+        const claudePiguSubagentID = "claude-pigu-subagent-001"
+        const claudeNativeTaskID = "claude-native-task-002"
+
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(repoDir, ".git"), { recursive: true })
+          await fs.mkdir(codexDir, { recursive: true })
+          await fs.mkdir(claudeDir, { recursive: true })
+
+          await fs.writeFile(
+            path.join(codexDir, `rollout-2026-12-13T02-20-45-${codexSubagentID}.jsonl`),
+            [
+              JSON.stringify({
+                timestamp: "2026-12-12T18:20:00.000Z",
+                type: "session_meta",
+                payload: { id: codexSubagentID, cwd: repoDir },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:20:01.000Z",
+                type: "response_item",
+                payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Delegate to explore" }] },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:20:02.000Z",
+                type: "response_item",
+                payload: {
+                  type: "function_call",
+                  call_id: "call_1",
+                  name: "subagent",
+                  namespace: "mcp__pigu",
+                  arguments: JSON.stringify({ agent: "explore", description: "Read alpha", prompt: "Read alpha.txt" }),
+                },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:20:03.000Z",
+                type: "response_item",
+                payload: { type: "function_call_output", call_id: "call_1", output: "7391" },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:20:04.000Z",
+                type: "response_item",
+                payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "7391" }] },
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          )
+
+          await fs.writeFile(
+            path.join(codexDir, `rollout-2026-12-13T02-21-00-${codexNormalID}.jsonl`),
+            [
+              JSON.stringify({
+                timestamp: "2026-12-12T18:21:00.000Z",
+                type: "session_meta",
+                payload: { id: codexNormalID, cwd: repoDir },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:21:01.000Z",
+                type: "response_item",
+                payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run pwd" }] },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:21:02.000Z",
+                type: "response_item",
+                payload: {
+                  type: "function_call",
+                  call_id: "call_2",
+                  name: "exec_command",
+                  arguments: JSON.stringify({ cmd: "pwd" }),
+                },
+              }),
+              JSON.stringify({
+                timestamp: "2026-12-12T18:21:03.000Z",
+                type: "response_item",
+                payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: repoDir }] },
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          )
+
+          await fs.writeFile(
+            path.join(claudeDir, `${claudePiguSubagentID}.jsonl`),
+            [
+              JSON.stringify({
+                type: "user",
+                cwd: repoDir,
+                sessionId: claudePiguSubagentID,
+                timestamp: "2026-12-12T18:22:00.000Z",
+                message: { role: "user", content: "Use Pigu subagent" },
+              }),
+              JSON.stringify({
+                type: "assistant",
+                cwd: repoDir,
+                sessionId: claudePiguSubagentID,
+                timestamp: "2026-12-12T18:22:02.000Z",
+                message: {
+                  role: "assistant",
+                  model: "claude-sonnet-5-5",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "toolu_1",
+                      name: "mcp__pigu__subagent",
+                      input: { agent: "explore", description: "Inspect", prompt: "Inspect files" },
+                    },
+                  ],
+                },
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          )
+
+          await fs.writeFile(
+            path.join(claudeDir, `${claudeNativeTaskID}.jsonl`),
+            [
+              JSON.stringify({
+                type: "user",
+                cwd: repoDir,
+                sessionId: claudeNativeTaskID,
+                timestamp: "2026-12-12T18:23:00.000Z",
+                message: { role: "user", content: "Use native Claude Task" },
+              }),
+              JSON.stringify({
+                type: "assistant",
+                cwd: repoDir,
+                sessionId: claudeNativeTaskID,
+                timestamp: "2026-12-12T18:23:02.000Z",
+                message: {
+                  role: "assistant",
+                  model: "claude-sonnet-5-5",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "toolu_2",
+                      name: "Task",
+                      input: { subagent_type: "Explore", description: "Check repo", prompt: "Check repo" },
+                    },
+                  ],
+                },
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          )
+        })
+
+        yield* withTestHome(
+          home,
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const list = yield* session.list({ limit: 30 })
+
+            const codexSub = list.data.find((s) => s.id === SessionExternal.makeSessionID("codex", codexSubagentID))
+            const codexNorm = list.data.find((s) => s.id === SessionExternal.makeSessionID("codex", codexNormalID))
+            const claudeSub = list.data.find(
+              (s) => s.id === SessionExternal.makeSessionID("claude", claudePiguSubagentID),
+            )
+            const claudeTask = list.data.find(
+              (s) => s.id === SessionExternal.makeSessionID("claude", claudeNativeTaskID),
+            )
+
+            expect(Subagent.readCollaborationMode(codexSub?.metadata)).toBe("subagent")
+            expect(Subagent.readCollaborationMode(codexNorm?.metadata)).toBeUndefined()
+            expect(Subagent.readCollaborationMode(claudeSub?.metadata)).toBe("subagent")
+            expect(Subagent.readCollaborationMode(claudeTask?.metadata)).toBeUndefined()
           }),
         )
       }),

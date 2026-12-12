@@ -56,10 +56,10 @@ import {
   type MarkdownLocalFileExists,
 } from "../context/markdown"
 import { createMarkdownImages } from "./markdown-image"
-import { createImagePreview } from "./image-preview"
+import { createImagePreview, createMermaidPreview } from "./image-preview"
 import { setupFragmentLinks } from "./markdown-fragment-links"
 import { markSessionLinks, setupSessionLinks } from "./markdown-session-links"
-import { copyMarkdownTable, markdownClipboardHtml } from "./markdown-clipboard"
+import { copyMarkdownMath, copyMarkdownTable, markdownClipboardHtml, markdownClipboardText, writeClipboard } from "./markdown-clipboard"
 
 type RenderedBlock =
   | (MarkdownCacheEntry & { key: string; mode: Exclude<Block["mode"], "code"> })
@@ -383,6 +383,10 @@ function showCodeDecoration(
 
   if (!existing) {
     diagram.setAttribute("data-component", "markdown-mermaid")
+    diagram.setAttribute("role", "button")
+    diagram.setAttribute("aria-haspopup", "dialog")
+    diagram.setAttribute("aria-label", "Mermaid diagram")
+    diagram.setAttribute("tabindex", "0")
     wrapper.appendChild(diagram)
   }
 
@@ -462,8 +466,21 @@ function wrapTables(root: HTMLDivElement) {
   })
 }
 
-function attachTableCopyButtons(root: ParentNode, labels: CopyLabels) {
-  root.querySelectorAll<HTMLElement>('[data-component="markdown-table"]').forEach((wrapper) => {
+function wrapDisplayMath(root: HTMLDivElement) {
+  root.querySelectorAll(".katex-display").forEach((math) => {
+    if (math.closest('table, [data-component="markdown-math"]')) return
+    const wrapper = document.createElement("span")
+    wrapper.dataset.component = "markdown-math"
+    const scroller = document.createElement("span")
+    scroller.dataset.slot = "markdown-math-scroll"
+    math.replaceWith(wrapper)
+    scroller.appendChild(math)
+    wrapper.appendChild(scroller)
+  })
+}
+
+function attachBlockCopyButtons(root: ParentNode, labels: CopyLabels) {
+  root.querySelectorAll<HTMLElement>('[data-component="markdown-table"], [data-component="markdown-math"]').forEach((wrapper) => {
     if (wrapper.querySelector(':scope > [data-slot="markdown-copy-button"]')) return
     wrapper.appendChild(createCopyButton(labels))
   })
@@ -641,15 +658,15 @@ async function writeButtonClipboard(root: Element, button: HTMLElement) {
   const table = button.closest('[data-component="markdown-table"]')?.querySelector("table")
 
   if (table instanceof HTMLTableElement) return copyMarkdownTable(root, table)
+  const math = button.closest('[data-component="markdown-math"]')?.querySelector(".katex-display")
+
+  if (math) return copyMarkdownMath(math)
   const code = button.closest('[data-component="markdown-code"]')?.querySelector("code")
   const content = code?.textContent ?? ""
 
-  if (!content || !navigator?.clipboard) return false
+  if (!content) return false
 
-  return navigator.clipboard.writeText(content).then(
-    () => true,
-    () => false,
-  )
+  return writeClipboard(content)
 }
 
 function setupCodeCopy(root: HTMLDivElement, getLabels: () => CopyLabels) {
@@ -709,7 +726,7 @@ function copySelection(event: ClipboardEvent & { currentTarget: HTMLDivElement }
 
   if (!ranges.every((range) => event.currentTarget.contains(range.commonAncestorContainer))) return
   event.preventDefault()
-  event.clipboardData.setData("text/plain", selection.toString())
+  event.clipboardData.setData("text/plain", markdownClipboardText(event.currentTarget, ranges, selection.toString()))
   event.clipboardData.setData(
     "text/html",
     `<meta charset="utf-8">${ranges.map((range) => markdownClipboardHtml(event.currentTarget, range)).join("")}`,
@@ -777,6 +794,7 @@ export function Markdown(
   const i18n = useI18n()
   const markdown = useMarkdown()
   const previewImages = createImagePreview()
+  const setupMermaidPreview = createMermaidPreview()
   const [root, setRoot] = createSignal<HTMLDivElement>()
   const owner = createUniqueId()
   const lifetime = new AbortController()
@@ -971,6 +989,7 @@ export function Markdown(
   let faviconCleanup: (() => void) | undefined
   let sessionLinkCleanup: (() => void) | undefined
   let fragmentLinkCleanup: (() => void) | undefined
+  let mermaidPreviewCleanup: (() => void) | undefined
   let readImage: ReadMarkdownImage | undefined
   let images: ReturnType<typeof createMarkdownImages> | undefined
 
@@ -1088,6 +1107,8 @@ export function Markdown(
     if (!fragmentLinkCleanup) fragmentLinkCleanup = setupFragmentLinks(container)
 
     if (!faviconCleanup) faviconCleanup = setupExternalLinkFavicons(container)
+
+    if (!mermaidPreviewCleanup) mermaidPreviewCleanup = setupMermaidPreview(container)
     container.toggleAttribute("data-local-links", !!markdown?.openLocalFile)
 
     if (!result?.ready || result.text !== local.text) return
@@ -1119,6 +1140,8 @@ export function Markdown(
     if (fragmentLinkCleanup) fragmentLinkCleanup()
 
     if (faviconCleanup) faviconCleanup()
+
+    if (mermaidPreviewCleanup) mermaidPreviewCleanup()
     const container = root()
 
     if (container) disposeRenderedMarkdown(container)
@@ -1216,7 +1239,7 @@ function updateBlock(
     // A block that finishes streaming keeps its DOM and the user's selection; only its file paths get checked now.
     if (existing.dataset.markdownMode === "live" && block.mode !== "live") {
       existing.dataset.markdownMode = block.mode
-      attachTableCopyButtons(existing, labels)
+      attachBlockCopyButtons(existing, labels)
 
       return markInlineCode(existing, existing, false, signal, localFileExists)
     }
@@ -1239,6 +1262,7 @@ function updateBlock(
   const pending = markInlineCode(source, next, block.mode === "live", signal, localFileExists)
   markCodeLinks(source)
   wrapTables(source)
+  wrapDisplayMath(source)
 
   if (sessionLinks) markSessionLinks(source, sessionLinks)
   markExternalLinkFavicons(source)
@@ -1246,6 +1270,8 @@ function updateBlock(
   if (rendered) {
     rendered.renderer.update(source, block.mode === "live", rendered.raw !== block.raw)
     rendered.raw = block.raw
+
+    if (block.mode !== "live") attachBlockCopyButtons(next, labels)
 
     return pending
   }
@@ -1259,7 +1285,7 @@ function updateBlock(
   }
 
   if (block.mode !== "live") {
-    attachTableCopyButtons(next, labels)
+    attachBlockCopyButtons(next, labels)
     next.querySelectorAll<HTMLElement>("pre > code").forEach((code) => {
       const pre = code.parentElement!
       const wrapper = document.createElement("div")

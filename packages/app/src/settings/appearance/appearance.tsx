@@ -7,6 +7,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { ExternalLink } from "@/runtime/platform/external-link"
 import { SettingsList } from "@/settings/list"
 import { SettingsRow } from "@/settings/row"
+import { BackgroundSetting } from "@/settings/appearance/background-setting"
 import { createAppearanceSettingsController, type AppearanceSettingsController } from "@/settings/general/controllers"
 import "@/settings/settings.css"
 
@@ -132,6 +133,8 @@ export const SettingsAppearance: Component = () => {
                 onSelect={appearance.theme.select}
               />
             </SettingsRow>
+
+            <BackgroundSetting controller={appearance.background} showDescription />
 
             <FontSetting kind="ui" fonts={appearance.fonts} />
             <FontSetting kind="code" fonts={appearance.fonts} />

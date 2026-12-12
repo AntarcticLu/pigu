@@ -141,6 +141,12 @@ export const clientSettings: Entry<SettingsRootTab>[] = [
   { tab: "appearance", label: "settings.general.row.theme.title", target: "settings-theme" },
   {
     tab: "appearance",
+    label: "settings.appearance.row.background.title",
+    target: "settings-background",
+    keywords: "background wallpaper backdrop image custom 背景 壁纸 图片",
+  },
+  {
+    tab: "appearance",
     label: "settings.general.row.uiFont.title",
     target: "settings-ui-font",
     keywords: "interface typeface",

@@ -399,7 +399,7 @@ const layer = Layer.effect(
       view: (input) => sessions.forSession(input.sessionID).view(input),
       remove: Effect.fn("Session.remove")(function* (sessionID) {
         yield* result.get(sessionID)
-        SessionExternal.markDeleted(sessionID)
+        yield* SessionExternal.markSessionDeleted(db, sessionID)
         yield* execution.interrupt(sessionID)
         yield* execution.awaitIdle(sessionID)
         yield* jobs.cancelSession(sessionID)

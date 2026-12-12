@@ -308,6 +308,7 @@
     border: 0.5px solid var(--v2-border-border-base);
     border-radius: 6px;
     background: var(--v2-background-bg-layer-02);
+    cursor: zoom-in;
     direction: ltr;
     unicode-bidi: isolate;
   }
@@ -323,7 +324,6 @@
   [data-component="markdown-code"][data-mermaid-pending="true"] > [data-slot="markdown-copy-button"],
   [data-component="markdown-code"][data-mermaid-pending="true"] > [data-slot="markdown-code-actions"],
   [data-component="markdown-code"][data-mermaid-ready="true"] > pre,
-  [data-component="markdown-code"][data-mermaid-ready="true"] > [data-slot="markdown-copy-button"],
   [data-component="markdown-code"][data-mermaid-ready="true"] > [data-slot="markdown-code-actions"],
   [data-component="markdown-code"][data-code-content] > pre {
     display: none;
@@ -376,7 +376,7 @@
     }
   }
 
-  :is([data-component="markdown-code"], [data-component="markdown-table"]):hover
+  :is([data-component="markdown-code"], [data-component="markdown-table"], [data-component="markdown-math"]):hover
     :is([data-slot="markdown-copy-button"], [data-slot="markdown-code-actions"]),
   :is([data-slot="markdown-copy-button"], [data-slot="markdown-code-actions"]):focus-within {
     opacity: 1;
@@ -446,6 +446,32 @@
 
   [data-slot="markdown-table-scroll"] {
     overflow-x: auto;
+  }
+
+  [data-component="markdown-math"] {
+    position: relative;
+    display: block;
+    margin: 12px 0;
+  }
+
+  [data-slot="markdown-math-scroll"] {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 4px 0;
+  }
+
+  [data-slot="markdown-math-scroll"] > .katex-display {
+    margin: 0;
+    width: fit-content;
+    min-width: 100%;
+  }
+
+  [data-component="markdown-math"] > [data-slot="markdown-copy-button"] {
+    border-radius: 6px;
+    background: color-mix(in oklch, var(--v2-background-bg-base) 88%, transparent);
+    backdrop-filter: blur(4px);
   }
 
   table {

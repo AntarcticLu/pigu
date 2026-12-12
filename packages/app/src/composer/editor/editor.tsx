@@ -78,6 +78,7 @@ export type ComposerEditorProps = {
   borderUnderlay?: boolean
   class?: string
   modelControl?: JSX.Element
+  modeControl?: JSX.Element
   trailingControl?: JSX.Element
   modelControlsVisible?: boolean
   attachKeybind?: string[]
@@ -477,6 +478,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                   )}
                 </Show>
               </Show>
+              {props.modeControl}
             </div>
           </div>
           <Show when={!touch()}>

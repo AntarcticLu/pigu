@@ -90,3 +90,16 @@ test("marks words for animation only when requested", () => {
     animate: true,
   })
 })
+
+test("does not split KaTeX formulas into word spans while streaming", () => {
+  const parsed = parse(
+    '<p>Value <span class="katex"><span class="katex-mathml"><math><annotation encoding="application/x-tex">x^2 + 1</annotation></math></span><span class="katex-html" aria-hidden="true">x2 + 1</span></span> done</p>',
+    true,
+    true,
+  )
+
+  expect(JSON.stringify(parsed)).not.toContain('"type":"word","text":"x2"')
+  expect(JSON.stringify(parsed)).toContain('"type":"word","text":"Value"')
+  expect(JSON.stringify(parsed)).toContain('"type":"word","text":"done"')
+  expect(JSON.stringify(parsed)).toContain('"type":"text","text":"x^2 + 1"')
+})

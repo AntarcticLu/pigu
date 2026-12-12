@@ -14,6 +14,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { useSettings } from "@/settings/model"
 import type { ComposerModel } from "./model"
 import type { ComposerModelLabel } from "./model-label"
+import { ComposerCollaborationControl } from "./collaboration-mode"
 import { ComposerContextCircle } from "./context-circle"
 import { ComposerMemoryControl } from "./memory-control"
 import { ComposerMcpSkillControl } from "./mcp-skill-control"
@@ -61,7 +62,10 @@ export function Composer(props: {
         borderUnderlay={props.borderUnderlay}
         readOnly={props.readOnly}
         class={props.class}
-        modelControlsVisible={!props.model.model.loading || !!props.model.model.preview}
+        modelControlsVisible={
+          (!props.model.model.loading || !!props.model.model.preview) &&
+          props.model.collaboration?.mode() !== "subagent"
+        }
         attachKeybind={command.keybindParts("file.attach")}
         attachShortcut={command.keybind("file.attach")}
         alternateKeybind={[formatKeybind("mod", language.t), "↵"]}
@@ -91,6 +95,7 @@ export function Composer(props: {
             }
           />
         }
+        modeControl={<ComposerCollaborationControl collaboration={props.model.collaboration} />}
       />
     </div>
   )

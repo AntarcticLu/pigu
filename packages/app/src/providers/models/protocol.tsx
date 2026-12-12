@@ -268,6 +268,10 @@ export const PIGU_MODALITIES = ["text", "image", "video", "audio"] as const
 
 export type PiguModality = (typeof PIGU_MODALITIES)[number]
 
+export const NON_TEXT_MODALITIES = ["image", "video", "audio"] as const
+
+export type NonTextModality = (typeof NON_TEXT_MODALITIES)[number]
+
 export const MODALITY_OPTIONS: readonly {
   readonly id: PiguModality
   readonly zh: string
@@ -358,7 +362,7 @@ function readSavedModalityDefaults(): Partial<Record<PiguModality, string>> {
   for (const modality of PIGU_MODALITIES) {
     const val = parsed[modality]
 
-    if (typeof val === "string" && val.includes("/")) out[modality] = val
+    if (Predicate.isString(val) && val.includes("/")) out[modality] = val
   }
 
   return out
@@ -367,6 +371,15 @@ function readSavedModalityDefaults(): Partial<Record<PiguModality, string>> {
 const [savedModalities, setSavedModalities] = createSignal<Record<string, PiguModality>>(readSavedModalities())
 const [savedModalityDefaults, setSavedModalityDefaults] =
   createSignal<Partial<Record<PiguModality, string>>>(readSavedModalityDefaults())
+
+let modalityWriteQueue: Promise<void> = Promise.resolve()
+
+function enqueueModalityWrite(task: () => Promise<void>): Promise<void> {
+  const next = modalityWriteQueue.then(task, task)
+  modalityWriteQueue = next.catch(() => undefined)
+
+  return next
+}
 
 export function effectiveModelModality(providerID: string, modelID: string): PiguModality {
   if (providerID === "local" || providerID === "native-cli") return "text"
@@ -389,6 +402,29 @@ export function rankModalityCandidate(modality: PiguModality, modelID: string): 
   if (/gemini-.*-image/i.test(modelID)) return 3
 
   return 4
+}
+
+export function pickPreferredModalityDefault(input: {
+  modality: NonTextModality
+  visibleKeys: readonly string[]
+  currentDefault: string | undefined
+  preferredKey?: string
+}): string {
+  if (input.visibleKeys.length === 0) return ""
+
+  if (input.currentDefault && input.visibleKeys.includes(input.currentDefault)) return input.currentDefault
+
+  if (input.preferredKey && input.visibleKeys.includes(input.preferredKey)) return input.preferredKey
+
+  return [...input.visibleKeys].toSorted((a, b) => {
+    const aModelID = a.slice(a.indexOf("/") + 1)
+    const bModelID = b.slice(b.indexOf("/") + 1)
+    const diff = rankModalityCandidate(input.modality, aModelID) - rankModalityCandidate(input.modality, bModelID)
+
+    if (diff !== 0) return diff
+
+    return a.localeCompare(b)
+  })[0]
 }
 
 export function currentModalityDefaultKey(modality: PiguModality): string | undefined {
@@ -415,46 +451,49 @@ export function saveModalityDefaultKey(
     globalThis.localStorage.setItem(MODALITY_DEFAULTS_STORAGE_KEY, JSON.stringify(nextMap))
   }
 
-  void serverSdk.api.credential
-    .create({
-      integrationID: "pigu",
-      label: `modality:${modality}`,
-      value: {
-        type: "key",
-        key: value || "auto",
-        metadata: {
-          piguAction: "set-modality-default",
-          modality,
-          providerID,
-          modelID,
+  void enqueueModalityWrite(() =>
+    serverSdk.api.credential
+      .create({
+        integrationID: "pigu",
+        label: `modality:${modality}`,
+        value: {
+          type: "key",
+          key: value || "auto",
+          metadata: {
+            piguAction: "set-modality-default",
+            modality,
+            providerID,
+            modelID,
+          },
         },
-      },
-    })
-    .catch(() => undefined)
+      })
+      .then(() => undefined),
+  ).catch(() => undefined)
 }
 
 export const ModelModalitySelect: Component<{
   providerID: string
   modelID: string
+  onModalityChange?: (prev: PiguModality, next: PiguModality) => void
 }> = (props) => {
   const serverSdk = useServerSDK()
   const data = useData()
   const key = () => `${props.providerID}/${props.modelID}`
   const detected = () => detectModelModality(props.modelID)
-
-  const current = () => {
-    const saved = savedModalities()[key()]
-
-    return isPiguModality(saved) ? saved : "default"
-  }
+  const current = () => effectiveModelModality(props.providerID, props.modelID)
 
   const update = (next: string) => {
+    if (!isPiguModality(next)) return
+    const prev = current()
+
+    if (next === prev) return
     const targetKey = key()
+    const stored = next === detected() ? "default" : next
     const currentMap = { ...savedModalities() }
 
-    if (isPiguModality(next)) currentMap[targetKey] = next
+    if (stored === "default") delete currentMap[targetKey]
 
-    if (!isPiguModality(next)) delete currentMap[targetKey]
+    if (stored !== "default") currentMap[targetKey] = next
 
     setSavedModalities(currentMap)
 
@@ -462,44 +501,57 @@ export const ModelModalitySelect: Component<{
       globalThis.localStorage.setItem(MODALITY_STORAGE_KEY, JSON.stringify(currentMap))
     }
 
-    void serverSdk.api.credential
-      .create({
-        integrationID: "pigu",
-        label: targetKey,
-        value: {
-          type: "key",
-          key: next,
-          metadata: {
-            piguAction: "set-model-modality",
-            providerID: props.providerID,
-            modelID: props.modelID,
-            modality: next,
+    void enqueueModalityWrite(() =>
+      serverSdk.api.credential
+        .create({
+          integrationID: "pigu",
+          label: targetKey,
+          value: {
+            type: "key",
+            key: stored,
+            metadata: {
+              piguAction: "set-model-modality",
+              providerID: props.providerID,
+              modelID: props.modelID,
+              modality: stored,
+            },
           },
-        },
-      })
-      .then(() => {
-        data.location.provider.invalidate()
-        data.location.model.invalidate()
-        return Promise.all([
-          data.location.provider.sync().catch(() => undefined),
-          data.location.model.sync().catch(() => undefined),
-        ])
-      })
-      .catch(() => undefined)
+        })
+        .then(() => {
+          data.location.provider.invalidate()
+          data.location.model.invalidate()
+
+          return Promise.all([
+            data.location.provider.sync().catch(() => undefined),
+            data.location.model.sync().catch(() => undefined),
+          ]).then(() => undefined)
+        }),
+    ).catch(() => undefined)
+
+    props.onModalityChange?.(prev, next)
   }
 
   return (
     <select
       data-component="model-modality-select"
+      data-modality={current()}
       aria-label={tr(`${props.modelID} 模态分类`, `${props.modelID} modality`)}
-      title={tr("设置模型模态分类（供主对话过滤与 Skill/MCP 统一路由）", "Set model modality (used for chat filtering and Skill/MCP routing)")}
+      title={tr(
+        "模型模态分类（自动识别，可手动调整；文本用于主对话，其余用于多模态技能与工具）",
+        "Model modality (auto-detected, click to adjust; text is used for chat, others for multimodal skills & tools)",
+      )}
       value={current()}
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onChange={(event) => update(event.currentTarget.value)}
-      class="h-6 shrink-0 cursor-pointer rounded border border-v2-border-border-base bg-v2-background-bg-layer-02 px-1.5 text-[11px] font-[480] text-v2-text-text-muted hover:border-v2-border-border-hover hover:text-v2-text-text-base focus:outline-none"
+      class="h-6 shrink-0 cursor-pointer rounded border bg-v2-background-bg-layer-02 px-1.5 text-[11px] font-[480] focus:outline-none"
+      classList={{
+        "border-v2-border-border-base text-v2-text-text-muted hover:border-v2-border-border-hover hover:text-v2-text-text-base":
+          current() === "text",
+        "border-v2-border-border-hover text-v2-text-text-accent hover:border-v2-border-border-focus":
+          current() !== "text",
+      }}
     >
-      <option value="default">{`${tr("模态", "Modality")} · ${modalityLabel(detected())}`}</option>
       <For each={MODALITY_OPTIONS}>{(opt) => <option value={opt.id}>{tr(opt.zh, opt.en)}</option>}</For>
     </select>
   )

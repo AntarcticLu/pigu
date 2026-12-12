@@ -5,6 +5,7 @@ import { Select } from "@opencode/ui/select"
 import { useLanguage } from "@/runtime/i18n/language"
 import { SettingsList } from "@/settings/list"
 import { SettingsRow } from "@/settings/row"
+import { BackgroundSetting } from "@/settings/appearance/background-setting"
 import { createShellOptions } from "./behavior"
 import {
   createAppearanceSettingsController,
@@ -126,6 +127,8 @@ export const SettingsGeneral: Component = () => {
             onSelect={appearance.theme.select}
           />
         </SettingsRow>
+
+        <BackgroundSetting controller={appearance.background} />
 
         <Show when={appearance.zoom.available()}>
           <SettingsRow title={language.t("settings.appearance.row.zoom.title")}>

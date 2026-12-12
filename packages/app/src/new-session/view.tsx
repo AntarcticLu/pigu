@@ -73,6 +73,7 @@ export function NewSessionView(props: {
     <div class="@container relative flex flex-col min-h-0 h-full flex-1">
       <div
         data-component="new-session"
+        data-app-background-surface=""
         class="relative isolate flex-1 min-h-0 overflow-hidden bg-v2-background-bg-base shadow-[var(--v2-elevation-raised)]"
         classList={{
           "rounded-[10px]": !props.connectedEnd,

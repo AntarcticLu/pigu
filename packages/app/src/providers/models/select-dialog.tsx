@@ -61,6 +61,17 @@ const MobilePanelDrawer = lazy(async () => {
 
 type ModelState = ModelSelection
 
+export type ModelPickerOverride = {
+  readonly current?: { readonly providerID: string; readonly modelID: string; readonly variant?: string }
+  readonly inheritLabel?: string
+  readonly onSelect: (picked: {
+    readonly providerID: string
+    readonly modelID: string
+    readonly variant?: string | null
+  }) => void
+  readonly onInherit?: () => void
+}
+
 type ModelItem = ReturnType<ModelState["list"]>[number]
 
 const favoriteKeybind = parseKeybind("mod+f")
@@ -480,6 +491,7 @@ function ModelDrawer(props: {
 function createModelSelectorController(input: {
   provider: () => string | undefined
   model?: ModelState
+  override?: ModelPickerOverride
   onSelect: () => void
 }) {
   const model = input.model ?? useLocal().model
@@ -533,17 +545,40 @@ function createModelSelectorController(input: {
       return Array.from(byProvider, ([category, items]) => ({ category, items })).sort(sortModelGroups)
     },
     current: () => {
+      if (input.override) {
+        const picked = input.override.current
+
+        return picked ? `${picked.providerID}:${picked.modelID}` : undefined
+      }
+
       const value = model.current()
 
       return value ? modelKey(value) : undefined
     },
     select: (item: ModelItem, variant?: string | null) => {
+      if (input.override) {
+        input.override.onSelect({ providerID: item.provider.id, modelID: item.id, variant })
+        input.onSelect()
+
+        return
+      }
+
       model.set({ modelID: item.id, providerID: item.provider.id }, { recent: true })
 
       if (variant !== undefined) model.variant.set(variant ?? undefined)
       input.onSelect()
     },
-    variant: (item: ModelItem) => model.variant.current({ providerID: item.provider.id, modelID: item.id }),
+    variant: (item: ModelItem) => {
+      if (input.override) {
+        const picked = input.override.current
+
+        return picked && picked.providerID === item.provider.id && picked.modelID === item.id
+          ? picked.variant
+          : undefined
+      }
+
+      return model.variant.current({ providerID: item.provider.id, modelID: item.id })
+    },
     favorites: () =>
       model.favorite
         .list()
@@ -639,13 +674,22 @@ function ChatgptPlanFooter() {
   )
 }
 
-export function DialogSelectModel(props: { provider?: string; model?: ModelState }) {
+export function showModelSelectDialog(
+  dialog: ReturnType<typeof useDialog>,
+  model: ModelState,
+  override?: ModelPickerOverride,
+) {
+  void dialog.show(() => <DialogSelectModel model={model} override={override} />)
+}
+
+export function DialogSelectModel(props: { provider?: string; model?: ModelState; override?: ModelPickerOverride }) {
   const dialog = useDialog()
   const language = useLanguage()
   const server = useServer()
 
   const controller = createModelSelectorController({
     model: props.model,
+    override: props.override,
     provider: () => props.provider,
     onSelect: () => dialog.close(),
   })
@@ -1184,7 +1228,24 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
             {(row, attrs) => <Row model={row()} attrs={attrs} />}
           </SearchList>
         </div>
-        <Show when={chatgptPlan()}>
+        <Show when={props.override?.inheritLabel && props.override?.onInherit}>
+          <div class="h-px bg-v2-border-border-muted" />
+          <button
+            type="button"
+            data-action="model-dialog-inherit"
+            onClick={() => {
+              props.override?.onInherit?.()
+              dialog.close()
+            }}
+            class="flex min-h-10 w-full items-center justify-between gap-2 px-3 py-2 text-start text-[13px] leading-5 text-v2-text-text-base transition-colors hover:bg-v2-overlay-simple-overlay-hover"
+          >
+            <span class="min-w-0 flex-1 truncate">{props.override?.inheritLabel}</span>
+            <Show when={!props.override?.current}>
+              <Icon name="check" size="small" class="shrink-0 text-v2-icon-icon-base" />
+            </Show>
+          </button>
+        </Show>
+        <Show when={!props.override && chatgptPlan()}>
           <ChatgptPlanFooter />
         </Show>
       </DialogBody>

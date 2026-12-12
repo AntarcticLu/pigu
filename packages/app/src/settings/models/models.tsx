@@ -3,11 +3,12 @@ import { useDialog } from "@opencode/ui/context/dialog"
 import { useFilteredList } from "@opencode/ui/hooks"
 import { Icon } from "@opencode/ui/icon"
 import { Switch } from "@opencode/ui/switch"
-import { type Component, createMemo, createSignal, For, type JSX, Show } from "solid-js"
+import { type Component, createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Schema } from "effect"
 import { useLanguage } from "@/runtime/i18n/language"
 import { Persistence } from "@/runtime/persistence/schema"
+import { useServerSDK } from "@/runtime/server/client"
 import { useGlobal } from "@/runtime/server/runtime"
 import { ServerConnection } from "@/runtime/server/registry"
 import { useModels } from "@/providers/models/models"
@@ -15,9 +16,17 @@ import { popularProviders } from "@/providers/catalog/providers"
 import { DialogServer } from "@/servers/connect/dialog"
 import { AddServerMenu } from "@/servers/registry/add-menu"
 import { SettingsList } from "@/settings/list"
-import { ModelProtocolSelect, effectiveModelModality } from "@/providers/models/protocol"
+import {
+  ModelModalitySelect,
+  ModelProtocolSelect,
+  NON_TEXT_MODALITIES,
+  type NonTextModality,
+  currentModalityDefaultKey,
+  effectiveModelModality,
+  pickPreferredModalityDefault,
+  saveModalityDefaultKey,
+} from "@/providers/models/protocol"
 import { providerGroupKey } from "@/providers/models/select-dialog"
-import { DialogMultimodalModels } from "@/settings/providers/multimodal-dialog"
 import { SettingsProviders } from "@/settings/providers/providers"
 import { SettingsSearchField } from "@/settings/search-field"
 import { SettingsServerDataScope } from "@/settings/server-scope"
@@ -37,40 +46,51 @@ function DeviceProvidersSection(props: {
   server: ServerConnection.Any
   query: string
   deviceMatched: boolean
+  syncDefaultsOnMount: boolean
   onRegisterAdd: (open: () => void) => void
-  onOpenMultimodal: () => void
 }) {
-  const language = useLanguage()
+  const serverSdk = useServerSDK()
   const models = useModels()
-  const textItems = createMemo(() =>
-    models
-      .list()
-      .filter((item) => item.provider.id !== "native-cli")
-      .filter((item) => effectiveModelModality(item.provider.id, item.id) === "text"),
-  )
-  const hiddenMultimodalMatchCount = createMemo(() => {
-    const lower = props.query.trim().toLowerCase()
+  const allItems = createMemo(() => models.list().filter((item) => item.provider.id !== "native-cli"))
+  const cloudItems = createMemo(() => allItems().filter((item) => item.provider.id !== "local"))
 
-    if (!lower) return 0
+  const syncModalityDefault = (modality: NonTextModality, preferredKey?: string) => {
+    const visibleKeys = cloudItems().flatMap((item) => {
+      if (effectiveModelModality(item.provider.id, item.id) !== modality) return []
 
-    return models
-      .list()
-      .filter((item) => item.provider.id !== "native-cli" && item.provider.id !== "local")
-      .filter((item) => effectiveModelModality(item.provider.id, item.id) !== "text")
-      .filter(
-        (item) =>
-          item.name.toLowerCase().includes(lower) ||
-          item.id.toLowerCase().includes(lower) ||
-          item.provider.name.toLowerCase().includes(lower),
-      ).length
+      if (!models.visible({ providerID: item.provider.id, modelID: item.id })) return []
+
+      return [`${item.provider.id}/${item.id}`]
+    })
+
+    const current = currentModalityDefaultKey(modality) ?? ""
+
+    const next = pickPreferredModalityDefault({
+      modality,
+      visibleKeys,
+      currentDefault: current || undefined,
+      preferredKey,
+    })
+
+    if (next === current) return
+    saveModalityDefaultKey(serverSdk, modality, next)
+  }
+
+  createEffect(() => {
+    if (!props.syncDefaultsOnMount || !models.ready() || cloudItems().length === 0) return
+
+    for (const modality of NON_TEXT_MODALITIES) {
+      syncModalityDefault(modality)
+    }
   })
+
   const effectiveFilter = createMemo(() => {
     const q = props.query.trim()
 
     if (!q) return ""
 
     const lower = q.toLowerCase()
-    const anyModelOrProviderMatch = textItems().some(
+    const anyModelOrProviderMatch = allItems().some(
       (item) =>
         item.name.toLowerCase().includes(lower) ||
         item.id.toLowerCase().includes(lower) ||
@@ -87,7 +107,7 @@ function DeviceProvidersSection(props: {
     get filter() {
       return effectiveFilter()
     },
-    items: (_filter) => textItems(),
+    items: (_filter) => allItems(),
     key: (x) => `${x.provider.id}:${x.id}`,
     filterKeys: ["provider.name", "name", "id"],
     sortBy: (a, b) => {
@@ -140,13 +160,32 @@ function DeviceProvidersSection(props: {
               return (
                 <div class="flex min-h-9 items-center justify-between gap-3 py-1.5">
                   <span class="min-w-0 truncate text-[13px] text-v2-text-text-base">{item.name}</span>
-                  <div class="flex shrink-0 items-center gap-2.5">
+                  <div class="flex shrink-0 items-center gap-2">
                     <Show when={item.provider.id !== "local"}>
+                      <ModelModalitySelect
+                        providerID={item.provider.id}
+                        modelID={item.id}
+                        onModalityChange={(prev, next) => {
+                          const fullKey = `${item.provider.id}/${item.id}`
+
+                          if (prev !== "text") syncModalityDefault(prev)
+
+                          if (next !== "text") syncModalityDefault(next, models.visible(key) ? fullKey : undefined)
+                        }}
+                      />
                       <ModelProtocolSelect providerID={item.provider.id} modelID={item.id} />
                     </Show>
                     <Switch
                       checked={models.visible(key)}
-                      onChange={(checked) => models.setVisibility(key, checked)}
+                      onChange={(checked) => {
+                        models.setVisibility(key, checked)
+
+                        if (item.provider.id === "local") return
+                        const modality = effectiveModelModality(item.provider.id, item.id)
+
+                        if (modality === "text") return
+                        syncModalityDefault(modality, checked ? `${item.provider.id}/${item.id}` : undefined)
+                      }}
                       hideLabel
                     >
                       {item.name}
@@ -175,19 +214,6 @@ function DeviceProvidersSection(props: {
         }
         renderModels={(providerID) => <ProviderModelsInline providerID={providerID} />}
       />
-      <Show when={hiddenMultimodalMatchCount() > 0 && list.grouped.latest.length === 0}>
-        <div class="mt-2 flex items-center justify-between gap-2 rounded-lg border border-dashed border-v2-border-border-muted px-3 py-2 text-12-regular text-v2-text-text-muted">
-          <span>
-            {language.tr(
-              `匹配到 ${hiddenMultimodalMatchCount()} 个非文本多模态模型（生图/视频/音频已收纳至「拓展」）。`,
-              `${hiddenMultimodalMatchCount()} non-text multimodal model(s) matched (managed under Extensions).`,
-            )}
-          </span>
-          <Button size="small" variant="ghost" onClick={props.onOpenMultimodal}>
-            {language.tr("前往拓展配置", "Open in Extensions")}
-          </Button>
-        </div>
-      </Show>
     </div>
   )
 }
@@ -218,12 +244,6 @@ export const SettingsModels: Component<{
 
   const isReachable = (entry: SettingsServer) =>
     settingsServerReachable(entry, global.servers.health[entry.key]) && !!entry.connection
-
-  const jumpToMultimodal = (serverKey: string) => {
-    surface.selectServer(serverKey)
-    surface.select("extensions")
-    void dialog.show(() => <DialogMultimodalModels initialServerKey={serverKey} />)
-  }
 
   const deviceMatches = (entry: SettingsServer) => {
     const q = query().trim().toLowerCase()
@@ -330,8 +350,8 @@ export const SettingsModels: Component<{
                               server={conn}
                               query={query()}
                               deviceMatched={deviceMatches(entry)}
+                              syncDefaultsOnMount={!entry.source || inventory().length === 1}
                               onRegisterAdd={(fn) => setAddProviderHandlers(entry.key, () => fn)}
-                              onOpenMultimodal={() => jumpToMultimodal(entry.key)}
                             />
                           </SettingsServerDataScope>
                         )}

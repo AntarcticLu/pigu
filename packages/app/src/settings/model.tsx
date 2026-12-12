@@ -5,9 +5,17 @@ import { Effect, Option, Predicate, Schema, SchemaGetter } from "effect"
 import { createSimpleContext } from "@opencode/ui/context"
 import { setNewIcons } from "@opencode/ui/icon"
 import { timelinePresets, type TimelineCategory, type TimelineDetail } from "@opencode/session-ui/timeline/detail"
-import { persisted } from "@/runtime/persistence/storage"
+import { Persist, persisted } from "@/runtime/persistence/storage"
 import { Persistence } from "@/runtime/persistence/schema"
 import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
+import {
+  clampBackgroundBlur,
+  clampBackgroundOpacity,
+  resolveRootBackgroundState,
+  type AppearanceBackgroundImage,
+} from "@/settings/appearance/background"
+
+export type { AppearanceBackgroundImage }
 
 export type Settings = typeof settingsSchema.Type
 
@@ -149,6 +157,13 @@ const appearanceSchema = Persistence.struct({
   tabLayout: Schema.Literals(["horizontal", "vertical", "inbox"]),
   sidebarOpen: Persistence.optional(Schema.Boolean),
   reduceMotion: Schema.Literals(["system", "on", "off"]),
+  backgroundOpacity: Persistence.optional(Schema.Finite),
+  backgroundBlur: Persistence.optional(Schema.Finite),
+})
+
+const backgroundImageSchema = Persistence.struct({
+  dataUrl: Schema.String,
+  name: Schema.String,
 })
 
 const permissionsSchema = Persistence.struct({
@@ -333,11 +348,27 @@ function withFallback<T>(read: () => T | undefined, fallback: T) {
   return createMemo(() => read() ?? fallback)
 }
 
+function syncRootStyleProperty(style: CSSStyleDeclaration, name: string, value: string | undefined) {
+  if (value === undefined) {
+    style.removeProperty(name)
+
+    return
+  }
+
+  style.setProperty(name, value)
+}
+
 export const { use: useSettings, provider: SettingsProvider } = createSimpleContext({
   name: "Settings",
   gate: false,
   init: () => {
     const [store, setStore, , ready] = persisted({ key: "settings.v3" }, settingsPersistence, defaultSettings)
+
+    const [backgroundImageStore, setBackgroundImageStore] = persisted(
+      Persist.global("appearance-background-image"),
+      backgroundImageSchema,
+      { dataUrl: "", name: "" },
+    )
 
     const showCustomAgents = withFallback(
       () => store.general?.showCustomAgents,
@@ -374,6 +405,33 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
     createEffect(() => {
       if (typeof document === "undefined") return
       document.documentElement.dataset.timelineWidth = timelineWidth()
+    })
+
+    const backgroundOpacity = createMemo(() => clampBackgroundOpacity(store.appearance?.backgroundOpacity))
+    const backgroundBlur = createMemo(() => clampBackgroundBlur(store.appearance?.backgroundBlur))
+
+    const backgroundImage = createMemo<AppearanceBackgroundImage>(() => ({
+      dataUrl: backgroundImageStore.dataUrl ?? "",
+      name: backgroundImageStore.name ?? "",
+    }))
+
+    createEffect(() => {
+      if (typeof document === "undefined") return
+      const root = document.documentElement
+
+      const next = resolveRootBackgroundState({
+        opacity: backgroundOpacity(),
+        blur: backgroundBlur(),
+        imageUrl: backgroundImage().dataUrl,
+      })
+
+      if (next.active) root.dataset.appBackground = "image"
+
+      if (!next.active) delete root.dataset.appBackground
+
+      syncRootStyleProperty(root.style, "--app-bg-opacity", next.opacity)
+      syncRootStyleProperty(root.style, "--app-bg-blur", next.blur)
+      syncRootStyleProperty(root.style, "--app-bg-image", next.image)
     })
 
     const autoApproveDefault = (): boolean => true
@@ -469,6 +527,21 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         reduceMotion,
         setReduceMotion(value: ReduceMotion) {
           setStore("appearance", "reduceMotion", value)
+        },
+        backgroundOpacity,
+        setBackgroundOpacity(value: number) {
+          setStore("appearance", "backgroundOpacity", clampBackgroundOpacity(value))
+        },
+        backgroundBlur,
+        setBackgroundBlur(value: number) {
+          setStore("appearance", "backgroundBlur", clampBackgroundBlur(value))
+        },
+        backgroundImage,
+        setBackgroundImage(value: AppearanceBackgroundImage) {
+          setBackgroundImageStore({ dataUrl: value.dataUrl, name: value.name })
+        },
+        clearBackgroundImage() {
+          setBackgroundImageStore({ dataUrl: "", name: "" })
         },
       },
       keybinds: {

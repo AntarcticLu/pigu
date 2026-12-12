@@ -85,6 +85,7 @@ function parseNode(node: Node, key: string, words: boolean, animate: boolean, in
 
   if (!(node instanceof Element)) return []
   const code = node.tagName === "CODE" && node.parentElement?.tagName !== "PRE"
+  const math = node.classList.contains("katex") || node.classList.contains("katex-display")
 
   const element: Extract<MarkdownNode, { type: "element" }> = {
     key,
@@ -92,7 +93,7 @@ function parseNode(node: Node, key: string, words: boolean, animate: boolean, in
     tag: node.tagName.toLowerCase(),
     attributes: Object.fromEntries(Array.from(node.attributes).map((attribute) => [attribute.name, attribute.value])),
     children: Array.from(node.childNodes).flatMap((child, index) =>
-      parseNode(child, `${key}.${index}`, words, animate, inlineCode || code),
+      parseNode(child, `${key}.${index}`, words && !math, animate, inlineCode || code),
     ),
   }
 

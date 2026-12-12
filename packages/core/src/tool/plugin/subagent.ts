@@ -3,7 +3,8 @@ export * as SubagentTool from "./subagent.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Effect, Predicate, Schema } from "effect"
+import { Subagent } from "@opencode/schema/subagent"
+import { Effect, Option, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Job } from "../../job.js"
@@ -282,8 +283,18 @@ export const Plugin = {
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
         const tool = event.tools[name]
+
         if (!tool) return
+        const session = yield* sessions.get(event.sessionID).pipe(Effect.option)
+
+        if (Option.isSome(session) && Subagent.readCollaborationMode(session.value.metadata) === "single") {
+          delete event.tools[name]
+
+          return
+        }
+
         const selected = yield* agents.resolve(event.agent)
+
         if (!selected) return
         const available = (yield* agents.list())
           .filter(
@@ -293,7 +304,13 @@ export const Plugin = {
               Permission.evaluate(name, agent.id, selected.permissions).effect !== "deny",
           )
           .toSorted((a, b) => a.id.localeCompare(b.id))
-        if (available.length === 0) return
+
+        if (available.length === 0) {
+          delete event.tools[name]
+
+          return
+        }
+
         tool.description = [
           tool.description,
           "",

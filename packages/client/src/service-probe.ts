@@ -45,6 +45,16 @@ export function same(left: Info, right: Info) {
   return left.id === right.id && left.version === right.version && left.url === right.url && left.pid === right.pid
 }
 
+/** Rewrite wildcard listen hosts (`0.0.0.0`, `[::]`) to loopback so local HTTP probes and `NO_PROXY` work reliably. */
+export function connectableUrl(base: string) {
+  const url = new URL(base)
+
+  if (url.hostname === "0.0.0.0") url.hostname = "127.0.0.1"
+  if (url.hostname === "[::]") url.hostname = "[::1]"
+
+  return url.toString().replace(/\/$/, "")
+}
+
 /** Ask a registered owner for its health and classify the answer. */
 export async function probeResult(info: Info, timeout = defaultEnsureTiming.requestTimeout) {
   const endpoint = {
@@ -52,7 +62,7 @@ export async function probeResult(info: Info, timeout = defaultEnsureTiming.requ
     auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
   } satisfies Endpoint
   const signal = AbortSignal.timeout(timeout)
-  const result = await fetch(new URL("/api/info", info.url), { headers: headers(endpoint), signal })
+  const result = await fetch(new URL("/api/info", connectableUrl(info.url)), { headers: headers(endpoint), signal })
     .then(async (response) => ({
       response,
       body: response.status === 404 ? undefined : ((await response.json()) as unknown),

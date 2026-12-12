@@ -157,7 +157,7 @@ describe("settings schema", () => {
       backgroundActivity: "left",
       timelineWidth: "comfortable",
       newQuestionUI: false,
-      sidebarOrganize: "list",
+      sidebarOrganize: "projects",
     })
     expect(settings.appearance).toEqual({
       fontSize: 14,
@@ -200,6 +200,33 @@ describe("settings schema", () => {
     expect(() =>
       Schema.encodeUnknownSync(settingsSchema)({ ...decode({}), appearance: { fontSize: "large" } }),
     ).toThrow()
+  })
+
+  test("decodes optional appearance background settings and drops invalid or retired fields locally", () => {
+    const valid = decode({
+      appearance: {
+        background: "pigu",
+        backgroundOpacity: 0.35,
+        backgroundBlur: 8,
+      },
+    })
+
+    expect(valid.appearance).not.toHaveProperty("background")
+    expect(valid.appearance).toMatchObject({
+      backgroundOpacity: 0.35,
+      backgroundBlur: 8,
+    })
+    expect(decode(encode(valid))).toEqual(valid)
+
+    const invalid = decode({
+      appearance: {
+        backgroundOpacity: "loud",
+        backgroundBlur: Number.NaN,
+      },
+    })
+
+    expect(invalid.appearance.backgroundOpacity).toBeUndefined()
+    expect(invalid.appearance.backgroundBlur).toBeUndefined()
   })
 })
 

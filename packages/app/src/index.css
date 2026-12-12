@@ -411,4 +411,28 @@
     height: 24px;
     padding-block: 0;
   }
+
+  :root[data-app-background] [data-app-background-surface]::before {
+    content: "";
+    position: absolute;
+    inset: -24px;
+    z-index: -1;
+    pointer-events: none;
+    background-image: var(--app-bg-image);
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    opacity: var(--app-bg-opacity, 0.2);
+    filter: blur(var(--app-bg-blur, 0px));
+  }
+
+  :root[data-app-background] [data-app-background-surface] [data-session-title] > div {
+    background-color: color-mix(in srgb, var(--v2-background-bg-base) 82%, transparent);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+
+  :root[data-app-background] [data-app-background-surface] .session-header-fade {
+    opacity: 0;
+  }
 }

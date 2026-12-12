@@ -1,6 +1,7 @@
 import { Predicate } from "effect"
 import { base64Encode } from "@opencode/util/encode"
 import { Session } from "@opencode/schema/session"
+import { Subagent } from "@opencode/schema/subagent"
 import { createMemo, createSignal, onCleanup, startTransition } from "solid-js"
 import type { ComposerSession, NewSessionComposerAdapter } from "@/composer/adapter"
 import { useComposerState } from "@/composer/persistence"
@@ -10,6 +11,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { useLocal } from "@/providers/models/selection"
 import { useData, useServer } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
+import { useCommand } from "@/shell/commands/command"
 import { useTabs } from "@/shell/tabs/tabs"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { createWorktree } from "@/workspaces/create"
@@ -85,20 +87,38 @@ export function createNewSessionComposerAdapter(props: {
   const data = useData()
   const server = useServer()
   const serverSDK = useServerSDK()
+  const command = useCommand()
   const tabs = useTabs()
   const location = useWorkspaceLocation()
   const language = useLanguage()
   const model = createComposerModelSelection({ agent: () => local.agent.current() })
   const controls = createComposerControls({ model })
 
+  const collaborationMode = createMemo<Subagent.CollaborationMode>(() => {
+    const tab = tabs.store.find((item) => item.type === "draft" && item.draftID === props.draftID)
+
+    return tab?.type === "draft" ? (tab.collaborationMode ?? "single") : "single"
+  })
+
   const adapter: NewSessionComposerAdapter = {
     kind: "new-session",
     state,
     ready: prompt.ready,
     controls,
+    collaboration: {
+      mode: collaborationMode,
+      locked: () => false,
+      select: (next) => {
+        if (next !== "single" && next !== "subagent") return
+        tabs.updateDraft(props.draftID, { collaborationMode: next })
+
+        if (next === "subagent") void command.trigger("subagent.open")
+      },
+    },
     working: () => false,
     submitted: props.submitted,
     start(selection, submission, message) {
+      const selectedMode = collaborationMode()
       const currentDirectory = location().directory
 
       const projectDirectory =
@@ -166,6 +186,11 @@ export function createNewSessionComposerAdapter(props: {
                       variant: selection.variant,
                     },
                     location: { directory: effect.directory },
+                    metadata: { [Subagent.COLLABORATION_MODE_METADATA_KEY]: selectedMode },
+                    permissions:
+                      selectedMode === "single"
+                        ? [{ action: "subagent", resource: "*", effect: "deny" as const }]
+                        : undefined,
                   })
                   .request.then(
                     () => ({ type: "session.created", attempt }) as const,

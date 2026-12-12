@@ -100,6 +100,8 @@ const layout: BuiltinLayout = {
   project() {},
   draft() {},
   command() {},
+  collaborationMode: () => "single",
+  pickModel() {},
 }
 
 const about: App = { name: "opencode", version: "", channel: "dev", platform: "desktop", packaged: false }
@@ -391,6 +393,8 @@ function standIn(overrides: Partial<Interface>): Interface {
       side: { opened: () => true, toggle() {}, menu: () => [], width: () => undefined, resize() {} },
       sidebar: { opened: () => false },
       scroll: { get: () => undefined, set() {} },
+      collaborationMode: () => "single",
+      pickModel() {},
     },
     settings() {},
     project() {},

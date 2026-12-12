@@ -228,7 +228,40 @@ export function quoteText(selection: TimelineSelection) {
     }
   }
 
-  const walk = (range: Range) => {
+  const visitMath = (element: Element) => {
+    if (!isSelectable(element) || style(element).visibility !== "visible") return
+    const latex = katexLatex(element)
+
+    if (!latex) return
+    const current = { block: blockOf(element), part: partOf(element) }
+    const starts = previous?.block !== current.block
+
+    if (previous && current.part !== previous.part) separate("\n\n")
+    else if (previous && starts) separate(inlineSeparator(previous.block, current.block) ?? "\n")
+    previous = current
+    append((starts ? marker(element) : "") + latex)
+    const parent = element.parentNode
+
+    if (parent) {
+      const index = [...parent.childNodes].indexOf(element)
+      first ??= { node: parent, offset: index }
+      last = { node: parent, offset: index + 1 }
+    }
+
+    const piece = document.createRange()
+    piece.selectNode(element)
+    ranges.push(piece)
+
+    const rect = element.getBoundingClientRect()
+
+    if (rect.width > 0) {
+      left = Math.min(left, rect.left)
+      right = Math.max(right, rect.right)
+    }
+  }
+
+  const walk = (inputRange: Range) => {
+    const range = expandKatexRange(inputRange)
     const root = range.commonAncestorContainer
 
     if (root instanceof Text) return visit(root, range)
@@ -237,11 +270,25 @@ export function quoteText(selection: TimelineSelection) {
       acceptNode(node) {
         if (!range.intersectsNode(node)) return NodeFilter.FILTER_REJECT
 
+        if (node instanceof Element && isKatexRoot(node)) {
+          if (style(node).display === "none") return NodeFilter.FILTER_REJECT
+
+          return NodeFilter.FILTER_ACCEPT
+        }
+
+        if ((node instanceof Element ? node : node.parentElement)?.closest(".katex, .katex-display"))
+          return NodeFilter.FILTER_REJECT
+
         if (node instanceof Text) return NodeFilter.FILTER_ACCEPT
 
         if (!(node instanceof Element)) return NodeFilter.FILTER_REJECT
 
-        if (node.tagName === "BUTTON" || node.getAttribute("aria-hidden") === "true" || style(node).display === "none")
+        if (
+          node.tagName === "BUTTON" ||
+          node.getAttribute("data-slot") === "markdown-copy-button" ||
+          node.getAttribute("aria-hidden") === "true" ||
+          style(node).display === "none"
+        )
           return NodeFilter.FILTER_REJECT
 
         return node.tagName === "BR" || node.shadowRoot ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
@@ -252,6 +299,7 @@ export function quoteText(selection: TimelineSelection) {
       const node = walker.currentNode
 
       if (node instanceof Text) visit(node, range)
+      else if (node instanceof Element && isKatexRoot(node)) visitMath(node)
       else if (node instanceof Element && node.shadowRoot) walk(innerRange(node.shadowRoot, selection))
       else if (previous) append("\n")
     }
@@ -329,4 +377,44 @@ function marker(element: Element) {
   if (type === "change-addition") return "+"
 
   return ""
+}
+
+function katexRoot(node: Node) {
+  const element = node instanceof Element ? node : node.parentElement
+
+  return element?.closest(".katex-display") ?? element?.closest(".katex") ?? undefined
+}
+
+function isKatexRoot(element: Element) {
+  return (
+    element.classList.contains("katex-display") ||
+    (element.classList.contains("katex") && !element.closest(".katex-display"))
+  )
+}
+
+function expandKatexRange(range: Range) {
+  const start = katexRoot(range.startContainer)
+  const end = katexRoot(range.endContainer)
+
+  if (!start && !end) return range
+  const expanded = range.cloneRange()
+
+  if (start?.parentNode) expanded.setStartBefore(start)
+
+  if (end?.parentNode) expanded.setEndAfter(end)
+
+  return expanded
+}
+
+function katexLatex(element: Element) {
+  const tex = element.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim()
+
+  if (!tex) return
+  const display = element.classList.contains("katex-display") || !!element.closest(".katex-display")
+
+  if (!display) return `$${tex}$`
+
+  if (tex.includes("\n")) return `$$\n${tex}\n$$`
+
+  return `$$${tex}$$`
 }

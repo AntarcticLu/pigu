@@ -1,6 +1,14 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { markdownClipboardHtml, markdownTableHtml, markdownTableText } from "./markdown-clipboard"
+import {
+  copyMarkdownMath,
+  copyMarkdownTable,
+  markdownClipboardHtml,
+  markdownClipboardText,
+  markdownTableHtml,
+  markdownTableText,
+  writeClipboard,
+} from "./markdown-clipboard"
 
 beforeAll(() => GlobalRegistrator.register())
 
@@ -131,10 +139,123 @@ test("formats Markdown tables as TSV text and clean HTML without duplicating KaT
       "<table>",
       "<thead><tr><th>Model</th><th>Complexity</th></tr></thead>",
       "<tbody>",
-      "<tr><td><strong>Node2Vec</strong></td><td><span><span><math><semantics><mrow><mi>O</mi><mo>(</mo><mi>V</mi><mo>)</mo></mrow><annotation>O(V)</annotation></semantics></math></span></span></td></tr>",
+      "<tr><td><strong>Node2Vec</strong></td><td>$O(V)$</td></tr>",
       '<tr><td><code>DeepWalk</code></td><td colspan="1">Linear</td></tr>',
       "</tbody>",
       "</table>",
     ].join(""),
   )
+})
+
+function katexInlineHtml(tex: string, visual = tex) {
+  return `<span class="katex"><span class="katex-mathml"><math><semantics><mrow>${visual}</mrow><annotation encoding="application/x-tex">${tex}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">${visual}</span></span>`
+}
+
+function katexDisplayHtml(tex: string, visual = tex) {
+  return `<span data-component="markdown-math"><span data-slot="markdown-math-scroll"><span class="katex-display">${katexInlineHtml(tex, visual)}</span></span><div data-slot="markdown-copy-button"><button aria-label="Copy"><svg></svg></button></div></span>`
+}
+
+test("copies inline KaTeX formulas as clean LaTeX in text and HTML", () => {
+  const root = markdownRoot(`<p>Energy ${katexInlineHtml("E = mc^2", "E=mc2")} holds.</p>`)
+  const range = rangeOver(root)
+
+  expect(markdownClipboardText(root, [range], "duplicated")).toBe("Energy $E = mc^2$ holds.")
+  expect(markdownClipboardHtml(root, range)).toBe("<p>Energy $E = mc^2$ holds.</p>")
+})
+
+test("expands partial selection inside .katex-html to the whole formula", () => {
+  const root = markdownRoot(`<p>Before ${katexInlineHtml("\\frac{a}{b}", "a b")} after.</p>`)
+  const visual = root.querySelector(".katex-html")!.firstChild!
+  const range = document.createRange()
+  range.setStart(visual, 0)
+  range.setEnd(visual, 2)
+
+  expect(markdownClipboardText(root, [range], "a ")).toBe("$\\frac{a}{b}$")
+  expect(markdownClipboardHtml(root, range)).toBe("<p>$\\frac{a}{b}$</p>")
+})
+
+test("copies single-line and multiline display math blocks with $$ delimiters", () => {
+  const singleRoot = markdownRoot(katexDisplayHtml("x^2 + y^2", "x2 + y2"))
+  const singleVisual = singleRoot.querySelector(".katex-html")!.firstChild!
+  const singleRange = document.createRange()
+  singleRange.setStart(singleVisual, 0)
+  singleRange.setEnd(singleVisual, 2)
+
+  expect(markdownClipboardText(singleRoot, [singleRange], "x2")).toBe("$$x^2 + y^2$$")
+  expect(markdownClipboardHtml(singleRoot, singleRange)).toBe("$$x^2 + y^2$$")
+
+  const multilineTex = "\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}"
+  const multiRoot = markdownRoot(katexDisplayHtml(multilineTex, "a=1 b=2"))
+
+  expect(markdownClipboardText(multiRoot, [rangeOver(multiRoot)], "fallback")).toBe(`$$\n${multilineTex}\n$$`)
+})
+
+test("preserves block boundaries when copying mixed prose, math, lists, and code", () => {
+  const root = markdownRoot(
+    [
+      '<div data-markdown-block="" style="display: contents">',
+      `<p>Intro ${katexInlineHtml("a")}</p>`,
+      "\n",
+      katexDisplayHtml("x = 1"),
+      "\n",
+      "<ul>\n<li>one</li>\n",
+      `<li>two ${katexInlineHtml("b")}</li>\n</ul>`,
+      "\n",
+      '<div data-component="markdown-code"><pre><code>const z = 3</code></pre><div data-slot="markdown-copy-button"><button><svg></svg></button></div></div>',
+      "</div>",
+    ].join(""),
+  )
+
+  expect(markdownClipboardText(root, [rangeOver(root)], "fallback")).toBe(
+    ["Intro $a$", "", "$$x = 1$$", "", "one\ntwo $b$", "", "const z = 3"].join("\n"),
+  )
+})
+
+test("keeps native fallback text when no KaTeX formula is selected", () => {
+  const root = markdownRoot("<p>Plain <strong>text</strong></p>")
+
+  expect(markdownClipboardText(root, [rangeOver(root)], "Plain text")).toBe("Plain text")
+})
+
+test("copyMarkdownMath and writeClipboard fall back to execCommand when navigator.clipboard is unavailable", async () => {
+  const multilineTex = "a = 1 \\\\\nb = 2"
+
+  const root = markdownRoot(
+    [
+      katexDisplayHtml(multilineTex, "a=1 b=2"),
+      "<table><thead><tr><th>K</th></tr></thead><tbody><tr><td>V</td></tr></tbody></table>",
+    ].join(""),
+  )
+
+  const math = root.querySelector(".katex-display")!
+  const table = root.querySelector("table")!
+  const originalClipboard = navigator.clipboard
+  const originalExec = document.execCommand
+  const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  const execDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand")
+  const captured: string[] = []
+
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined })
+  Object.defineProperty(document, "execCommand", {
+    configurable: true,
+    value: (command: string) => {
+      if (command !== "copy") return false
+      const textarea = document.body.querySelector("textarea")
+
+      if (!(textarea instanceof HTMLTextAreaElement)) return false
+      captured.push(textarea.value)
+
+      return true
+    },
+  })
+
+  try {
+    expect(await copyMarkdownMath(math)).toBe(true)
+    expect(await writeClipboard("hello lan")).toBe(true)
+    expect(await copyMarkdownTable(root, table)).toBe(true)
+    expect(captured).toEqual([`$$\n${multilineTex}\n$$`, "hello lan", "K\nV"])
+  } finally {
+    Object.defineProperty(navigator, "clipboard", clipboardDescriptor ?? { configurable: true, value: originalClipboard })
+    Object.defineProperty(document, "execCommand", execDescriptor ?? { configurable: true, value: originalExec })
+  }
 })

@@ -8,6 +8,7 @@ import path from "path"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
+import { Subagent } from "@opencode/schema/subagent"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Hash } from "@opencode/util/hash"
 import { Bus } from "../bus.js"
@@ -1784,6 +1785,47 @@ export function markDeleted(sessionID: string) {
   persistDeletedSessionsMap(home, map)
 }
 
+export const markSessionDeleted = Effect.fn("SessionExternal.markSessionDeleted")(function* (
+  db: Database.Interface["db"],
+  sessionID: string,
+) {
+  const ids = new Set<string>()
+  if (sessionID.startsWith("ses_ext_")) ids.add(sessionID)
+
+  const suffix = `:session:${sessionID}`
+  const kvRows = yield* db
+    .select({ key: KVTable.key, value: KVTable.value })
+    .from(KVTable)
+    .where(like(KVTable.key, `plugin:%${suffix}`))
+    .all()
+    .pipe(Effect.orElseSucceed(() => []))
+
+  const matchedKeys: string[] = []
+  for (const kvRow of kvRows) {
+    if (!kvRow.key.endsWith(suffix)) continue
+    matchedKeys.push(kvRow.key)
+    for (const ref of extractOwnedChildRefs(kvRow.value)) {
+      if (ref.extID) ids.add(ref.extID)
+    }
+  }
+
+  // Tombstone underlying local-CLI rollouts owned by the deleted session so external sync
+  // never resurrects a deleted native (or Subagent-mode) session as a single-agent external session.
+  if (ids.size > 0) {
+    const home = effectiveHomeDir()
+    const map = loadDeletedSessionsMap(home)
+    const now = Date.now()
+    for (const id of ids) {
+      map.set(id, now)
+    }
+    persistDeletedSessionsMap(home, map)
+  }
+
+  for (const key of matchedKeys) {
+    yield* db.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.ignoreCause)
+  }
+})
+
 export function hasCompletedInitialSync() {
   return initialSyncCompleted
 }
@@ -1964,6 +2006,49 @@ function detectSourceFromSessionID(
   const metaSrc = asString(metadata?.source)
   if (metaSrc && knownSources.includes(metaSrc as SourceApp)) return metaSrc as SourceApp
   return knownSources.find((src) => sessionID.startsWith(`ses_ext_${src}_`))
+}
+
+function extractOwnedChildRefs(value: unknown): ReadonlyArray<{
+  readonly extID?: SessionSchema.ID
+  readonly filePath?: string
+}> {
+  if (!isRecord(value)) return []
+  const refs: Array<{ readonly extID?: SessionSchema.ID; readonly filePath?: string }> = []
+  const push = (src: SourceApp, childSessionID: string | undefined, childFilePath: string | undefined) => {
+    const extID = childSessionID ? makeSessionID(src, childSessionID) : undefined
+    const filePath = childFilePath ? path.resolve(childFilePath) : undefined
+    if (extID || filePath) refs.push({ extID, filePath })
+  }
+
+  push("claude", asString(value.claudeSessionId), asString(value.claudeFilePath))
+  push("codex", asString(value.codexSessionId), asString(value.codexFilePath))
+
+  const retired = Array.isArray(value.retiredChildSessions) ? value.retiredChildSessions : []
+  for (const item of retired) {
+    if (!isRecord(item)) continue
+    const src = asString(item.source)
+    if (!src || !knownSources.includes(src as SourceApp)) continue
+    push(src as SourceApp, asString(item.sessionId), asString(item.filePath))
+  }
+
+  const engines = isRecord(value.engines) ? value.engines : undefined
+  if (!engines) return refs
+  for (const [src, engineVal] of Object.entries(engines)) {
+    if (!knownSources.includes(src as SourceApp) || !isRecord(engineVal)) continue
+    push(src as SourceApp, asString(engineVal.sessionId), asString(engineVal.filePath))
+  }
+
+  return refs
+}
+
+function hasPiguSubagentEntries(entries: ReadonlyArray<ExternalEntry>): boolean {
+  return entries.some(
+    (entry) =>
+      entry.kind === "assistant" &&
+      (entry.tools ?? []).some(
+        (tool) => tool.name === "subagent" && isRecord(tool.metadata) && tool.metadata.piguSubagent === true,
+      ),
+  )
 }
 
 function extractPluginEngineSyncedSize(
@@ -2148,6 +2233,7 @@ const appendForwardJsonlEntries = Effect.fnUntraced(function* (input: {
     parserVersion: EXTERNAL_PARSER_VERSION,
     syncedFileSize: forward.endOffset,
     syncedMtimeMs: forward.mtimeMs,
+    ...(hasPiguSubagentEntries(newEntries) ? { [Subagent.COLLABORATION_MODE_METADATA_KEY]: "subagent" as const } : {}),
   }
 
   yield* input.db
@@ -2413,36 +2499,13 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     if (!isActiveOwner) continue
     if (!isRecord(kvRow.value)) continue
     const ownerOwnFile = externalFileByID.get(ownerID) ?? ""
-
-    const registerChild = (src: SourceApp, childSessionID: string | undefined, childFilePath: string | undefined) => {
-      const childExtID = childSessionID ? makeSessionID(src, childSessionID) : ""
-      if (childExtID && childExtID !== ownerID) {
-        ownedChildExternalIDs.add(childExtID)
+    for (const ref of extractOwnedChildRefs(kvRow.value)) {
+      if (ref.extID && ref.extID !== ownerID) {
+        ownedChildExternalIDs.add(ref.extID)
       }
-      if (childFilePath) {
-        const resolvedChild = path.resolve(childFilePath)
-        if ((!childExtID || childExtID !== ownerID) && resolvedChild !== ownerOwnFile) {
-          ownedChildFilePaths.add(resolvedChild)
-        }
+      if (ref.filePath && (!ref.extID || ref.extID !== ownerID) && ref.filePath !== ownerOwnFile) {
+        ownedChildFilePaths.add(ref.filePath)
       }
-    }
-
-    registerChild("claude", asString(kvRow.value.claudeSessionId), asString(kvRow.value.claudeFilePath))
-    registerChild("codex", asString(kvRow.value.codexSessionId), asString(kvRow.value.codexFilePath))
-
-    const retired = Array.isArray(kvRow.value.retiredChildSessions) ? kvRow.value.retiredChildSessions : []
-    for (const item of retired) {
-      if (!isRecord(item)) continue
-      const src = asString(item.source)
-      if (!src || !knownSources.includes(src as SourceApp)) continue
-      registerChild(src as SourceApp, asString(item.sessionId), asString(item.filePath))
-    }
-
-    const engines = isRecord(kvRow.value.engines) ? kvRow.value.engines : undefined
-    if (!engines) continue
-    for (const [src, engineVal] of Object.entries(engines)) {
-      if (!knownSources.includes(src as SourceApp) || !isRecord(engineVal)) continue
-      registerChild(src as SourceApp, asString(engineVal.sessionId), asString(engineVal.filePath))
     }
   }
   const isOwnedChildSession = (id: string, filePath: string) =>
@@ -2662,6 +2725,7 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     if (deletedProjectDirs.has(normalizeDirKey(project.canonical))) continue
 
     const subpath = RelativePath.make(path.relative(project.directory, validDir).replaceAll("\\", "/"))
+    const isPiguSubagent = hasPiguSubagentEntries(session.entries)
     const nextMetadata = {
       source: session.source,
       sourceLabel: session.sourceLabel,
@@ -2672,6 +2736,7 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
       syncedMtimeMs: session.syncedMtimeMs,
       historyBackfillOffset: session.historyBackfillOffset,
       ...(existingDir ? {} : session.cwd ? { originalCwd: session.cwd } : {}),
+      ...(isPiguSubagent ? { [Subagent.COLLABORATION_MODE_METADATA_KEY]: "subagent" as const } : {}),
     }
 
     const isUpgrade = upgradableSessionIDs.has(session.id)

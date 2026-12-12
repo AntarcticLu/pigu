@@ -1,6 +1,7 @@
 export * as TabStorage from "./schema"
 
 import { Schema, SchemaGetter } from "effect"
+import { Subagent } from "@opencode/schema/subagent"
 import { ServerKey } from "@/runtime/server/persistence"
 import { Persistence } from "@/runtime/persistence/schema"
 
@@ -22,6 +23,7 @@ export const Draft = Persistence.struct({
   worktree: Persistence.optional(Schema.String),
   branch: Persistence.optional(Schema.String),
   mcp: Persistence.optional(Persistence.struct({ target: Schema.String, states: Persistence.record(Schema.Boolean) })),
+  collaborationMode: Persistence.optional(Subagent.CollaborationMode),
 })
 
 const SessionCodec = Session.pipe(

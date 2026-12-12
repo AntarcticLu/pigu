@@ -8,9 +8,11 @@ import {
   getOwner,
   on,
   onCleanup,
+  runWithOwner,
   untrack,
   type Accessor,
 } from "solid-js"
+import { useDialog } from "@opencode/ui/context/dialog"
 import type {
   BackgroundTask,
   Comments,
@@ -25,7 +27,8 @@ import { useComments } from "@/composer/comments"
 import { createComposerEditorActions } from "@/composer/editor/actions"
 import { useComposerState } from "@/composer/persistence"
 import type { ComposerStateValue } from "@/composer/state"
-import { useLocal } from "@/providers/models/selection"
+import { useLocal, type ModelSelection } from "@/providers/models/selection"
+import { showModelSelectDialog } from "@/providers/models/select-dialog"
 import { useServer } from "@/runtime/server/current"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { isServerIncompatible } from "@/runtime/server/health-machine"
@@ -52,11 +55,14 @@ export function createMountedSession(session: SessionModel) {
   const server = useServer()
   const servers = useServers()
   const location = useWorkspaceLocation()
+  const dialog = useDialog()
   const attachment = usePluginAttachment()
   // The composer region owns background tasks and is created after the view.
   const [background, setBackground] = createSignal<Accessor<readonly BackgroundTask[]>>()
   // The screen's composer view, created after this object, says whether it takes quotes and focuses its prompt.
   const [prompt, setPrompt] = createSignal<{ quotable: Accessor<boolean>; focus: () => void; focused: () => boolean }>()
+  // Draft screens keep their own model selection separate from `local.model`; bind it here so plugins stay in sync.
+  const [modelSelection, setModelSelection] = createSignal<ModelSelection>()
 
   const serverRef: ServerRef = {
     get id() {
@@ -200,31 +206,36 @@ export function createMountedSession(session: SessionModel) {
     },
     setText: (value) => edit((draft) => draft.setText(value.replace(/\r\n?/g, "\n"))),
     model() {
-      const item = session.data.isChild() ? undefined : local.model.current()
+      const selection = modelSelection() ?? local.model
+      const item = session.data.isChild() ? undefined : selection.current()
 
       if (!item) return
 
-      return { providerID: item.provider.id, modelID: item.id, variant: local.model.variant.current() }
+      return { providerID: item.provider.id, modelID: item.id, variant: selection.variant.current() }
     },
     setModel(model) {
+      const selection = modelSelection() ?? local.model
+
       const item = session.data.isChild()
         ? undefined
-        : local.model.list().find((entry) => entry.provider.id === model.providerID && entry.id === model.modelID)
+        : selection.list().find((entry) => entry.provider.id === model.providerID && entry.id === model.modelID)
 
       if (!item || (model.variant !== undefined && !Object.keys(item.variants ?? {}).includes(model.variant)))
         return false
       // As the model picker selects: the model first, then a variant chosen with it.
-      local.model.set({ providerID: model.providerID, modelID: model.modelID }, { recent: true })
+      selection.set({ providerID: model.providerID, modelID: model.modelID }, { recent: true })
 
-      if (model.variant !== undefined) local.model.variant.set(model.variant)
+      if (model.variant !== undefined) selection.variant.set(model.variant)
 
       return true
     },
     setVariant(variant) {
-      if (session.data.isChild() || !local.model.current()) return false
+      const selection = modelSelection() ?? local.model
 
-      if (variant !== undefined && !local.model.variant.list().includes(variant)) return false
-      local.model.variant.set(variant)
+      if (session.data.isChild() || !selection.current()) return false
+
+      if (variant !== undefined && !selection.variant.list().includes(variant)) return false
+      selection.variant.set(variant)
 
       return true
     },
@@ -347,6 +358,11 @@ export function createMountedSession(session: SessionModel) {
     batch(() => {
       onCleanup(attachment.screen(screen))
       onCleanup(attachment.mount(mounted))
+      onCleanup(
+        attachment.modelPicker((options) => {
+          runWithOwner(owner, () => showModelSelectDialog(dialog, modelSelection() ?? local.model, options))
+        }),
+      )
     }),
   )
 
@@ -354,6 +370,7 @@ export function createMountedSession(session: SessionModel) {
     screen,
     view: mounted,
     bindBackground: (tasks: Accessor<readonly BackgroundTask[]>) => setBackground(() => tasks),
+    bindModel: (selection: ModelSelection) => setModelSelection(() => selection),
     bindPrompt: (value: { quotable: Accessor<boolean>; focus: () => void; focused: () => boolean }) =>
       setPrompt(() => value),
   }

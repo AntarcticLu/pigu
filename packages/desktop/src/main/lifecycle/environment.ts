@@ -74,7 +74,7 @@ const loadSystemCertificates = Effect.try({
 function ensureLoopbackNoProxy() {
   const noProxy = [
     ...new Set(
-      [process.env.NO_PROXY, process.env.no_proxy, "127.0.0.1,localhost,::1"].flatMap((value) =>
+      [process.env.NO_PROXY, process.env.no_proxy, "127.0.0.1,localhost,::1,0.0.0.0"].flatMap((value) =>
         (value ?? "").split(",").flatMap((entry) => entry.trim() || []),
       ),
     ),

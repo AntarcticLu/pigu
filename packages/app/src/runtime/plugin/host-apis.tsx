@@ -12,6 +12,7 @@ import {
 } from "solid-js"
 import { createStore, produce, type Store } from "solid-js/store"
 import type { Schema } from "effect"
+import { Subagent } from "@opencode/schema/subagent"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { useTheme } from "@opencode/ui/theme/context"
 import { toaster } from "@opencode/ui/toast"
@@ -34,7 +35,12 @@ import {
   type StorageScope,
   type Tabs,
 } from "@opencode/plugin/gui"
-import { BuiltinPanel, type BuiltinStoreFrom, type BuiltinStoreOptions } from "@opencode/plugin/gui/builtin"
+import {
+  BuiltinPanel,
+  type BuiltinStoreFrom,
+  type BuiltinStoreOptions,
+  type ModelPickerOptions,
+} from "@opencode/plugin/gui/builtin"
 import { usePlatform } from "@/runtime/platform/platform"
 import { same } from "@/runtime/persistence/equality"
 import { Persist, persisted, removePersisted } from "@/runtime/persistence/storage"
@@ -85,6 +91,8 @@ type Attached = {
     stored(plugin: string, session: SessionRef): readonly string[]
     /** `width` and `resize` take the panel's host key, `${plugin}:${panel id}`. */
     side: Layout["side"]
+    collaborationMode(session: SessionRef): Subagent.CollaborationMode
+    pickModel(options?: ModelPickerOptions): void
   }
   settings: (page?: string) => void
   project: (server: string, title: string) => void
@@ -427,6 +435,8 @@ export function createHostApis() {
       project: (server, title) => write((value) => value.project(server, title)),
       draft: (input) => write((value) => value.draft(input)),
       command: (id) => write((value) => value.command(id)),
+      collaborationMode: (session) => current()?.layout.collaborationMode(session) ?? "single",
+      pickModel: (options) => current()?.layout.pickModel(options),
     }),
     embeds: () => embeds,
     ui: () => ui,
@@ -488,6 +498,7 @@ export function createPluginAttachment(apis: HostApis) {
   // one screen is mounted at a time.
   const [screen, setScreen] = createSignal<SessionScreen>()
   const [routedView, setRoutedView] = createSignal<Accessor<MountedSession>>()
+  const [modelPicker, setModelPicker] = createSignal<(options?: ModelPickerOptions) => void>()
   const refs = new Map<string, SessionRef>()
 
   const connection = (id: string) => global.servers.list().find((item) => ServerConnection.key(item) === id)
@@ -1135,6 +1146,26 @@ export function createPluginAttachment(apis: HostApis) {
         },
         set: setScroll,
       },
+      collaborationMode(session) {
+        if (!session.id) {
+          const tab = shellTab(session)
+
+          return tab?.type === "draft" ? (tab.collaborationMode ?? "single") : "single"
+        }
+
+        const explicit = Subagent.readCollaborationMode(session.server.data.session.get(session.id)?.metadata)
+
+        if (explicit) return explicit
+
+        const pending = tabs.pendingSession(ServerConnection.Key.make(session.server.id), session.id)
+
+        if (pending?.draft.collaborationMode) return pending.draft.collaborationMode
+
+        return session.server.data.session.list().some((item) => item.parentID === session.id) ? "subagent" : "single"
+      },
+      pickModel(options) {
+        modelPicker()?.(options)
+      },
     },
   }
 
@@ -1191,6 +1222,14 @@ export function createPluginAttachment(apis: HostApis) {
 
       return () => {
         if (routedView() === view) setRoutedView(undefined)
+      }
+    },
+    /** Registers the active session screen's model picker opener. */
+    modelPicker(openPicker: (options?: ModelPickerOptions) => void) {
+      setModelPicker(() => openPicker)
+
+      return () => {
+        if (modelPicker() === openPicker) setModelPicker(undefined)
       }
     },
     /** Starts loading every plugin's declared session stores for a session the screen routes. */

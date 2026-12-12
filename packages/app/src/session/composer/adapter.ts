@@ -1,9 +1,11 @@
-import type { Accessor } from "solid-js"
+import { createMemo, type Accessor } from "solid-js"
 import type { ActiveComposerAdapter, ComposerControls, ComposerSession } from "@/composer/adapter"
+import { resolveSessionCollaborationMode } from "@/composer/collaboration-mode"
 import { useComposerState } from "@/composer/persistence"
 import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { createSessionMessageHandoff } from "@/session/handoff"
+import { useCommand } from "@/shell/commands/command"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useTabs } from "@/shell/tabs/tabs"
 import { ServerConnection } from "@/runtime/server/registry"
@@ -24,16 +26,29 @@ export function createActiveComposerAdapter(input: {
   const data = useData()
   const server = useServerSDK()
   const location = useWorkspaceLocation()
+  const command = useCommand()
 
   const tabs = useTabs()
 
   const preview = tabs.preview()
+
+  const collaborationMode = createMemo(() =>
+    resolveSessionCollaborationMode({
+      metadata: data.session.get(id)?.metadata,
+      hasChildren: data.session.list().some((item) => item.parentID === id),
+    }),
+  )
 
   const adapter: ActiveComposerAdapter = {
     kind: "active-session",
     state,
     ready: prompt.ready,
     controls: input.controls,
+    collaboration: {
+      mode: collaborationMode,
+      locked: () => true,
+      openPanel: () => void command.trigger("subagent.open"),
+    },
     working: () => data.session.status(id) === "running",
     beforeSubmit:
       preview?.server === ServerConnection.key(server.server) &&

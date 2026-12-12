@@ -149,7 +149,14 @@ export default function NewSessionPage(props: { draftId: string }) {
     start,
   })
 
+  mounted.bindModel(composer.model)
+
   const model = createComposerModel(composer.adapter)
+  mounted.bindPrompt({
+    quotable: () => false,
+    focus: model.restoreFocus,
+    focused: () => false,
+  })
   useComposerCommands({ model: composer.model })
 
   const project = createPromptProjectController({ controls: composer.project })

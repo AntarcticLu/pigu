@@ -5,6 +5,7 @@ import { Switch } from "@opencode/ui/switch"
 import { TextInput, type TextInputProps } from "@opencode/ui/text-input"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { type Component, createEffect, createMemo, createSignal, For, onCleanup, Show, splitProps } from "solid-js"
+import { writeWebClipboard } from "@/runtime/platform/web"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
@@ -188,7 +189,24 @@ export const SettingsMobile: Component<{ active: boolean }> = (props) => {
 
   const copyMigrationCode = async (robot: MobileRobotView) => {
     if (!robot.migrationCode) return
-    await navigator.clipboard.writeText(robot.migrationCode).catch(() => undefined)
+
+    const copied = platform.writeClipboardText
+      ? await platform.writeClipboardText(robot.migrationCode).then(
+          () => true,
+          () => false,
+        )
+      : await writeWebClipboard(robot.migrationCode)
+
+    if (!copied) {
+      showToast({
+        variant: "error",
+        title: language.tr("复制失败", "Failed to copy"),
+        description: language.tr("当前环境无法写入剪贴板，请手动复制迁移码。", "Clipboard unavailable; please copy manually."),
+      })
+
+      return
+    }
+
     showToast({
       variant: "success",
       title: language.tr("已复制迁移码", "Migration code copied"),

@@ -27,7 +27,7 @@ import { createKnownServerSessions, createServerSessionEntries } from "@/shell/c
 import { formatProtocolVariantLabel } from "@/providers/models/protocol"
 import { rankSessionTitle } from "./session-match"
 import { useTabs } from "@/shell/tabs/tabs"
-import type { ComposerAdapter, ComposerControls, ComposerQueue } from "./adapter"
+import type { ComposerAdapter, ComposerCollaboration, ComposerControls, ComposerQueue } from "./adapter"
 import { isAttachment } from "./prompt-parts"
 import { isCommentItem } from "./state"
 import type { PromptHistoryComment } from "./history/entry"
@@ -41,6 +41,7 @@ import { localizeSkillDescription, useExtensionScopeStore } from "@/shell/titleb
 
 export type ComposerModel = ComposerEditorModel & {
   readonly model: ComposerControls["model"]
+  readonly collaboration?: ComposerCollaboration
 }
 
 const sendFailedTitle = {
@@ -263,15 +264,17 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         end: 0,
       },
     })),
-    ...adapter
-      .controls()
-      .agents.available.filter((agent) => !agent.hidden && agent.mode !== "primary")
-      .map((agent) => ({
-        id: `agent:${agent.name}`,
-        kind: "agent" as const,
-        label: `@${agent.name}`,
-        mention: { type: "agent" as const, name: agent.name, content: `@${agent.name}`, start: 0, end: 0 },
-      })),
+    ...(adapter.collaboration && adapter.collaboration.mode() !== "subagent"
+      ? []
+      : adapter
+          .controls()
+          .agents.available.filter((agent) => !agent.hidden && agent.mode !== "primary")
+          .map((agent) => ({
+            id: `agent:${agent.name}`,
+            kind: "agent" as const,
+            label: `@${agent.name}`,
+            mention: { type: "agent" as const, name: agent.name, content: `@${agent.name}`, start: 0, end: 0 },
+          }))),
     ...recent().map((path) => ({
       id: `file:${path}`,
       kind: "file" as const,
@@ -657,6 +660,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   })
 
   Object.defineProperty(controller, "model", { get: () => adapter.controls().model })
+  Object.defineProperty(controller, "collaboration", { get: () => adapter.collaboration })
 
   command.register("composer-editor", () => [
     {

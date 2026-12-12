@@ -2,9 +2,10 @@
 // out of `dist`, and `script/pack.ts` exports it as `null`. Public SDK modules never import it.
 
 import type { Schema } from "effect"
+import type { Subagent } from "@opencode/schema/subagent"
 import type { Context } from "./context.js"
 import { Registry, type Catalog, type Messages, type Persisted, type StoreDeclaration, type StoreFrom } from "./core.js"
-import type { Desktop, Layout, Locale, StorageScope, StoreOptions } from "./host-apis.js"
+import type { Desktop, Layout, Locale, SessionRef, StorageScope, StoreOptions } from "./host-apis.js"
 import type { MainContext } from "./main.js"
 import type { Command, IconName, Panel, PanelTab, SlotMap } from "./registries.js"
 import { type JSX } from "solid-js"
@@ -268,6 +269,32 @@ export interface BuiltinDesktop extends Desktop {
   forceFocus(enabled: boolean): Promise<void>
 }
 
+/** Options for opening the host's model picker dialog for an external target (such as a Subagent). */
+export type ModelPickerOptions = {
+  /** Currently selected model, if any; omitted when inheriting a default. */
+  readonly current?: {
+    /** Provider id for the currently selected model. */
+    readonly providerID: string
+    /** Model id within the provider. */
+    readonly modelID: string
+    /** Thinking or effort variant id, when set. */
+    readonly variant?: string
+  }
+  /** Optional footer row label to reset back to inheriting the main model. */
+  readonly inheritLabel?: string
+  /** Called when the user picks a model (and optional staged/flyout variant). */
+  readonly onSelect: (picked: {
+    /** Provider id for the picked model. */
+    readonly providerID: string
+    /** Model id within the provider. */
+    readonly modelID: string
+    /** Chosen variant id, `null` to clear, or omitted to preserve default. */
+    readonly variant?: string | null
+  }) => void
+  /** Called when the user chooses the inherit footer option. */
+  readonly onInherit?: () => void
+}
+
 /** `Layout` with the abilities only built-ins use. */
 export interface BuiltinLayout extends Layout {
   /**
@@ -277,6 +304,18 @@ export interface BuiltinLayout extends Layout {
    * @param id - The app command's id.
    */
   command(id: string): void
+  /**
+   * The active collaboration mode (`single`, `subagent`, `swarm`) for a draft or active session. Reactive.
+   *
+   * @param session - The draft or active session to inspect.
+   */
+  collaborationMode(session: SessionRef): Subagent.CollaborationMode
+  /**
+   * Opens the host's model selection dialog; omit `options` to update the active composer model directly.
+   *
+   * @param options - Optional external target callbacks for picking a non-composer model.
+   */
+  pickModel(options?: ModelPickerOptions): void
 }
 
 /** `Locale` with the abilities only built-ins use. */

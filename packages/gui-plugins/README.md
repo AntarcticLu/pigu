@@ -710,6 +710,7 @@ export const builtins = compose({
   sources,
   goal,
   sandbox,
+  subagent,
 })
 ```
 
@@ -736,6 +737,7 @@ export const builtins = compose({
   sources: { ...sources, windowEntry: eager(sourcesRenderer) },
   goal: { ...goal, windowEntry: eager(goalRenderer) },
   sandbox: { ...sandbox, windowEntry: eager(sandboxRenderer) },
+  subagent: { ...subagent, windowEntry: eager(subagentRenderer) },
 })
 ```
 

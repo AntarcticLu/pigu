@@ -104,6 +104,7 @@ import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
 import { MemoryPlugin } from "./memory.js"
 import { SandboxPlugin } from "./sandbox.js"
+import { SubagentConfigPlugin } from "./subagent-config.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -289,6 +290,7 @@ const post = [
   MemoryPlugin.Plugin,
   ConfigReferencePlugin.Plugin,
   ConfigAgentPlugin.Plugin,
+  SubagentConfigPlugin.Plugin,
   BrowserPlugin,
   ConfigCommandPlugin.Plugin,
   ConfigCompactionPlugin.Plugin,

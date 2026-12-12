@@ -19,7 +19,9 @@ import type {
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Global } from "@opencode/util/global"
+import { Subagent } from "@opencode/schema/subagent"
 import { Effect, Option, Schema, Stream } from "effect"
+import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { Credential } from "../../credential.js"
 import { Mcp } from "../../mcp/index.js"
@@ -28,6 +30,7 @@ import { Provider } from "../../provider.js"
 import { Tool } from "../../tool.js"
 import type { PluginInternal } from "../internal.js"
 import { loadActiveMemoriesPromptSync } from "../memory.js"
+import { isReadOnlySubagentPermissions } from "../subagent-config.js"
 import {
   createBridgeServer,
   ensureAgyMcpConfig,
@@ -76,6 +79,10 @@ const HEADER_SESSION_ID = "x-opencode-session-id"
 const HEADER_SESSION_CWD = "x-pigu-session-cwd"
 const HEADER_SESSION_METADATA = "x-pigu-session-metadata"
 const HEADER_MODEL_VARIANT = "x-pigu-model-variant"
+const HEADER_COLLABORATION_MODE = "x-pigu-collaboration-mode"
+const HEADER_SUBAGENT_PARENT_ID = "x-pigu-subagent-parent-id"
+const HEADER_SUBAGENT_READONLY = "x-pigu-subagent-readonly"
+const HEADER_SUBAGENT_SYSTEM = "x-pigu-subagent-system"
 
 const EngineRecordSchema = Schema.Struct({
   sessionId: Schema.optional(Schema.String),
@@ -1509,7 +1516,8 @@ async function runStreamJsonProcess(input: {
             ...effortFlag,
             ...sessionFlag,
             ...extraFlags,
-            ...(useStdin ? [] : [input.prompt]),
+            // Terminate variadic flags (--disallowedTools, --add-dir) before the positional prompt.
+            ...(useStdin ? [] : ["--", input.prompt]),
           ]
 
   const env = buildLocalChildEnv(
@@ -1797,6 +1805,7 @@ async function runCodexProcess(input: {
   prompt: string
   reviewArg?: string
   imageFlags?: ReadonlyArray<string>
+  readOnly?: boolean
   sessionId?: string
   resume: boolean
   subModel?: string
@@ -1809,6 +1818,9 @@ async function runCodexProcess(input: {
   const lastMsgFile = path.join(os.tmpdir(), `pigu-codex-last-${crypto.randomUUID()}.txt`)
   const modelFlag = input.subModel ? ["-c", `model="${input.subModel}"`] : []
   const imageFlags = input.imageFlags ?? []
+  const permissionFlags = input.readOnly
+    ? ["--sandbox", "read-only"]
+    : ["--dangerously-bypass-approvals-and-sandbox"]
   const effortFlag =
     input.variant &&
     (input.variant === "low" ||
@@ -1832,7 +1844,7 @@ async function runCodexProcess(input: {
         "review",
         ...reviewInvocation.flags,
         "--json",
-        "--dangerously-bypass-approvals-and-sandbox",
+        ...permissionFlags,
         "--skip-git-repo-check",
         ...modelFlag,
         ...effortFlag,
@@ -1846,7 +1858,7 @@ async function runCodexProcess(input: {
           input.sessionId,
           "-",
           "--json",
-          "--dangerously-bypass-approvals-and-sandbox",
+          ...permissionFlags,
           "--skip-git-repo-check",
           ...modelFlag,
           ...effortFlag,
@@ -1859,7 +1871,7 @@ async function runCodexProcess(input: {
           "exec",
           "-",
           "--json",
-          "--dangerously-bypass-approvals-and-sandbox",
+          ...permissionFlags,
           "--skip-git-repo-check",
           ...modelFlag,
           ...effortFlag,
@@ -2804,9 +2816,14 @@ async function runDshProcess(input: {
   const dshActiveMemories = !input.noSessionPersistence
     ? loadActiveMemoriesPromptSync(Global.Path.data, input.cwd, Global.Path.home)
     : undefined
+  const dshAvailableSubagents = input.mcpLease?.enableSubagent ? (input.mcpLease.availableSubagents ?? []) : []
+  const dshSubagentHint =
+    dshAvailableSubagents.length > 0
+      ? ` Subagent Mode is enabled: call {"name":"subagent","arguments":{"agent":${dshAvailableSubagents.map((id) => JSON.stringify(id)).join("|")},"description":"...","prompt":"..."}} to delegate subtasks to Pigu-configured subagent models (cloud or local CLIs).`
+      : ""
   const dshBaseHint =
     input.mcpLease && !input.noSessionPersistence
-      ? "You are a coding agent powered by the {{model}} model. Pigu Workbench built-in tools are reachable via HTTP POST $PIGU_MCP_CALL_URL with JSON {\"name\":\"<tool>\",\"arguments\":{...}} (e.g. sandbox_preview with {title, language: \"tsx\"|\"html\"|\"svg\", code} to live-render interactive UI in Pigu's right-hand Sandbox panel; memory_save / memory_list / memory_delete to persist or inspect long-term memories in Pigu Visual Memory; and browser_tabs_open / browser_snapshot / browser_screenshot / browser_click to control Pigu's right-hand Chromium browser)."
+      ? `You are a coding agent powered by the {{model}} model. Pigu Workbench built-in tools are reachable via HTTP POST $PIGU_MCP_CALL_URL with JSON {"name":"<tool>","arguments":{...}} (e.g. sandbox_preview with {title, language: "tsx"|"html"|"svg", code} to live-render interactive UI in Pigu's right-hand Sandbox panel; memory_save / memory_list / memory_delete to persist or inspect long-term memories in Pigu Visual Memory; and browser_tabs_open / browser_snapshot / browser_screenshot / browser_click to control Pigu's right-hand Chromium browser).${dshSubagentHint}`
       : undefined
   const dshPersonaHint =
     dshBaseHint && dshActiveMemories
@@ -3190,6 +3207,7 @@ async function dispatchLocalEngineRun(input: {
   readonly prompt: string
   readonly codexReviewArg?: string
   readonly cliAttachmentFlags: ReadonlyArray<string>
+  readonly readOnly?: boolean
   readonly sessionId?: string
   readonly filePath?: string
   readonly canResume: boolean
@@ -3228,6 +3246,7 @@ async function dispatchLocalEngineRun(input: {
       prompt: input.prompt,
       ...(input.codexReviewArg !== undefined ? { reviewArg: input.codexReviewArg } : {}),
       imageFlags: input.cliAttachmentFlags,
+      readOnly: input.readOnly,
       sessionId: input.sessionId,
       resume: input.canResume,
       subModel: input.subModel,
@@ -3399,6 +3418,21 @@ export class LocalLanguageModel implements LanguageModelV3 {
     const variant = headers[HEADER_MODEL_VARIANT]
     const rawMetadata = headers[HEADER_SESSION_METADATA]
     const parsedMetadata = rawMetadata ? Option.getOrUndefined(decodeSessionMetadata(rawMetadata)) : undefined
+    const collaborationMode = Subagent.isCollaborationMode(headers[HEADER_COLLABORATION_MODE])
+      ? headers[HEADER_COLLABORATION_MODE]
+      : undefined
+    const isSubagentChild = Boolean(headers[HEADER_SUBAGENT_PARENT_ID])
+    const isReadOnlySubagent = headers[HEADER_SUBAGENT_READONLY] === "1"
+    const subagentSystem = (() => {
+      const encoded = headers[HEADER_SUBAGENT_SYSTEM]
+
+      if (!encoded) return ""
+
+      return Option.getOrElse(
+        Option.liftThrowable(() => Buffer.from(encoded, "base64").toString("utf8").trim())(),
+        () => "",
+      )
+    })()
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
@@ -3529,6 +3563,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
 
           const wasNativelyCompactedInPlace = saved.nativelyCompactedEngine === currentEngine
           const canResume =
+            !isSubagentChild &&
             rawCanResume &&
             (wasNativelyCompactedInPlace || !(hasCompactionReset && !sessionID.startsWith("ses_ext_")))
 
@@ -3569,8 +3604,13 @@ export class LocalLanguageModel implements LanguageModelV3 {
           })()
 
           const promptUserTurn = buildPromptWithAttachments(userText, attachments)
+          const subagentPrefix =
+            isSubagentChild && subagentSystem && priorTurns.length === 0
+              ? `<subagent_role_instructions>\n${subagentSystem}\n</subagent_role_instructions>\n\n`
+              : ""
           const finalPrompt = contextFileToRead
             ? [
+                ...(subagentPrefix ? [subagentPrefix.trimEnd(), ""] : []),
                 "<conversation_context>",
                 `以下是此前由其他模型或会话产生的对话上下文（完整记录位于 ${contextFileToRead}）：`,
                 inlineContext,
@@ -3578,16 +3618,29 @@ export class LocalLanguageModel implements LanguageModelV3 {
                 "",
                 promptUserTurn,
               ].join("\n")
-            : promptUserTurn
+            : `${subagentPrefix}${promptUserTurn}`
 
-          const cliAttachmentFlags = buildCliAttachmentFlags(currentEngine, attachments)
+          const subagentExtraFlags = isSubagentChild
+            ? [
+                ...(currentEngine === "codex" ? ["--ephemeral"] : []),
+                ...(currentEngine === "claude" || currentEngine === "deepseek-harness"
+                  ? ["--no-session-persistence"]
+                  : []),
+                ...(currentEngine === "agy" ? ["--disable-slash-commands"] : []),
+                ...(currentEngine === "claude" && isReadOnlySubagent
+                  ? ["--disallowedTools", "Edit,Write,NotebookEdit"]
+                  : []),
+              ]
+            : []
+          const cliAttachmentFlags = [...buildCliAttachmentFlags(currentEngine, attachments), ...subagentExtraFlags]
           const mcpLease =
-            this.mcpBridge && codexReviewMatch === null
+            this.mcpBridge && codexReviewMatch === null && !isSubagentChild
               ? await this.mcpBridge
                   .acquireLease({
                     sessionID,
                     cwd,
                     home,
+                    enableSubagent: collaborationMode === "subagent",
                     onToolCall: (toolName) => {
                       emitter.pushReasoning(`\n[Pigu 内置 MCP: ${toolName}]\n`)
                     },
@@ -3641,7 +3694,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
           }
 
           const claimDetectedSessionEarly = (detectedId: string) => {
-            if (!sessionID || !detectedId || codexReviewMatch !== null) return
+            if (!sessionID || !detectedId || codexReviewMatch !== null || isSubagentChild) return
             const earlyFilePath =
               findEngineSessionFile(home, currentEngine, detectedId) ??
               (detectedId === currentRecord.sessionId ? currentRecord.filePath : undefined)
@@ -3673,6 +3726,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
               prompt: finalPrompt,
               ...(codexReviewMatch !== null ? { codexReviewArg: codexReviewMatch[1]?.trim() ?? "" } : {}),
               cliAttachmentFlags,
+              readOnly: isSubagentChild && isReadOnlySubagent,
               sessionId: canResume ? currentRecord.sessionId : undefined,
               filePath: canResume ? currentRecord.filePath : undefined,
               canResume,
@@ -3762,7 +3816,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
               ? (fs.statSync(nextFilePath, { throwIfNoEntry: false })?.size ?? undefined)
               : undefined
 
-          if (sessionID) {
+          if (sessionID && !isSubagentChild) {
             const nextRetired = buildRetiredList(nextSessionId)
 
             const nextEngines = {
@@ -5099,6 +5153,7 @@ export const NativeCliProviderPlugin = define({
     const bus = yield* Bus.Service
     const globalOpt = yield* Effect.serviceOption(Global.Service)
     const toolServiceOpt = yield* Effect.serviceOption(Tool.Service)
+    const agentServiceOpt = yield* Effect.serviceOption(Agent.Service)
     const mcpServiceOpt = yield* Effect.serviceOption(Mcp.Service)
 
     const mcpBridge =
@@ -5106,6 +5161,7 @@ export const NativeCliProviderPlugin = define({
         ? createBridgeServer({
             runEffect: (eff) => runPromise(eff),
             toolService: Option.getOrUndefined(toolServiceOpt),
+            agentService: Option.getOrUndefined(agentServiceOpt),
             mcpService: Option.getOrUndefined(mcpServiceOpt),
             dataDir: Option.getOrUndefined(globalOpt)?.data,
             homeDir: Option.getOrUndefined(globalOpt)?.home,
@@ -5177,6 +5233,29 @@ export const NativeCliProviderPlugin = define({
           if (Option.isSome(session)) {
             event.headers[HEADER_SESSION_CWD] = session.value.location.directory
             event.headers[HEADER_SESSION_METADATA] = JSON.stringify(session.value.metadata ?? {})
+            const mode = Subagent.readCollaborationMode(session.value.metadata)
+
+            if (mode) {
+              event.headers[HEADER_COLLABORATION_MODE] = mode
+            }
+
+            if (session.value.parentID) {
+              event.headers[HEADER_SUBAGENT_PARENT_ID] = session.value.parentID
+
+              if (Option.isSome(agentServiceOpt)) {
+                const resolvedAgent = yield* agentServiceOpt.value
+                  .resolve(event.agent)
+                  .pipe(Effect.orElseSucceed(() => undefined))
+
+                if (resolvedAgent && isReadOnlySubagentPermissions(resolvedAgent.permissions)) {
+                  event.headers[HEADER_SUBAGENT_READONLY] = "1"
+                }
+
+                if (resolvedAgent?.system) {
+                  event.headers[HEADER_SUBAGENT_SYSTEM] = Buffer.from(resolvedAgent.system, "utf8").toString("base64")
+                }
+              }
+            }
           }
         }),
       { providerID: LOCAL_PROVIDER_ID },

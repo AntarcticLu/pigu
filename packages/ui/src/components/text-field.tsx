@@ -74,9 +74,36 @@ export function TextField(props: TextFieldProps) {
     return "copy"
   }
 
+  async function copyText(text: string) {
+    const written = await navigator.clipboard?.writeText(text).then(
+      () => true,
+      () => false,
+    )
+
+    if (written) return true
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    const host = active && active !== document.body ? (active.parentElement ?? document.body) : document.body
+    const textarea = document.createElement("textarea")
+    textarea.value = text
+    textarea.setAttribute("readonly", "")
+    textarea.setAttribute("aria-hidden", "true")
+    textarea.tabIndex = -1
+    textarea.style.position = "fixed"
+    textarea.style.opacity = "0"
+    textarea.style.pointerEvents = "none"
+    host.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand("copy")
+    textarea.remove()
+    active?.focus({ preventScroll: true })
+
+    return ok
+  }
+
   async function handleCopy() {
     const value = local.value ?? local.defaultValue ?? ""
-    await navigator.clipboard.writeText(value)
+
+    if (!(await copyText(value))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }

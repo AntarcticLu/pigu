@@ -14,6 +14,10 @@ export function createWebPlatform(version: string) {
       window.open(url.href, "_blank", "noopener,noreferrer")
     },
     restart: async () => window.location.reload(),
+    async writeClipboardText(text) {
+      if (await writeWebClipboard(text)) return
+      throw new Error("Clipboard copy failed")
+    },
     async notify(title, description, onClick) {
       if (!("Notification" in window)) return
 
@@ -58,4 +62,30 @@ function getCurrentServerUrl() {
   }
 
   return location.origin
+}
+
+export async function writeWebClipboard(text: string) {
+  const written = await navigator.clipboard?.writeText(text).then(
+    () => true,
+    () => false,
+  )
+
+  if (written) return true
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+  const host = active && active !== document.body ? (active.parentElement ?? document.body) : document.body
+  const textarea = document.createElement("textarea")
+  textarea.value = text
+  textarea.setAttribute("readonly", "")
+  textarea.setAttribute("aria-hidden", "true")
+  textarea.tabIndex = -1
+  textarea.style.position = "fixed"
+  textarea.style.opacity = "0"
+  textarea.style.pointerEvents = "none"
+  host.appendChild(textarea)
+  textarea.select()
+  const copied = document.execCommand("copy")
+  textarea.remove()
+  active?.focus({ preventScroll: true })
+
+  return copied
 }

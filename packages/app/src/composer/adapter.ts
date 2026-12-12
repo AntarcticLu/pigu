@@ -1,5 +1,6 @@
 import type { Data } from "@opencode/client/solid"
 import type { SessionMessageUser } from "@opencode/client/promise"
+import type { Subagent } from "@opencode/schema/subagent"
 import type { Accessor } from "solid-js"
 import type { ModelSelection } from "@/providers/models/selection"
 import type { ServerSDK } from "@/runtime/server/client"
@@ -99,10 +100,18 @@ export type ComposerSession = {
   background?: () => { move: () => Promise<void> } | undefined
 }
 
+export type ComposerCollaboration = {
+  mode: Accessor<Subagent.CollaborationMode>
+  locked: Accessor<boolean>
+  select?: (mode: Subagent.CollaborationMode) => void
+  openPanel?: () => void
+}
+
 type ComposerAdapterBase = {
   state: ComposerStateTarget
   ready: Accessor<boolean>
   controls: Accessor<ComposerControls>
+  collaboration?: ComposerCollaboration
   working: Accessor<boolean>
   beforeSubmit?: () => void
   submitted: () => void
