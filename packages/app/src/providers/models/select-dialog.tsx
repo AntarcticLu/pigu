@@ -16,7 +16,7 @@ import { createStore } from "solid-js/store"
 import { useLocal, type ModelSelection } from "@/providers/models/selection"
 import { isFreeModel } from "@/providers/models/models"
 import { useDialog } from "@opencode/ui/context/dialog"
-import { popularProviders } from "@/providers/catalog/providers"
+import { popularProviders, syncWhileBooting } from "@/providers/catalog/providers"
 import { Button } from "@opencode/ui/button"
 import { Badge } from "@opencode/ui/badge"
 import { Dialog, DialogBody, DialogTitle } from "@opencode/ui/dialog"
@@ -29,10 +29,12 @@ import { Tooltip } from "@opencode/ui/tooltip"
 import { TextInput } from "@opencode/ui/text-input"
 import { ModelTooltip } from "./tooltip"
 import { ModelDetails } from "./details"
-import { useLanguage } from "@/runtime/i18n/language"
+import { useLanguage, tr } from "@/runtime/i18n/language"
 import { ExternalLink } from "@/runtime/platform/external-link"
 import { useData, useServer } from "@/runtime/server/current"
-import { serverName } from "@/runtime/server/registry"
+import { normalizeProviderList } from "@/runtime/server/global-sync/utils"
+import { ServerConnection, serverName } from "@/runtime/server/registry"
+import { useGlobal } from "@/runtime/server/runtime"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { createModelUsage, ModelUsageTag } from "@/usage/model"
 import { createSafeTriangle } from "@/shell/commands/safe-triangle"
@@ -48,7 +50,12 @@ import {
   ProviderModelSections,
 } from "@/providers/models/provider-group"
 import { consoleProviderName } from "@/providers/catalog/console"
-import { BUILTIN_LOCAL_AGENT_PLUGINS, localBaseEngineID } from "@/shell/titlebar/extension-scope-store"
+import {
+  BUILTIN_LOCAL_AGENT_PLUGINS,
+  localBaseEngineID,
+  localEngineCanonicalIcon,
+  localEngineDefaultLabel,
+} from "@/shell/titlebar/extension-scope-store"
 import "@/settings/settings.css"
 import "@/shell/commands/dialog.css"
 import "./select-dialog.css"
@@ -62,6 +69,8 @@ const MobilePanelDrawer = lazy(async () => {
 type ModelState = ModelSelection
 
 export type ModelPickerOverride = {
+  readonly serverID?: string
+  readonly directory?: string
   readonly current?: { readonly providerID: string; readonly modelID: string; readonly variant?: string }
   readonly inheritLabel?: string
   readonly onSelect: (picked: {
@@ -488,6 +497,95 @@ function ModelDrawer(props: {
   )
 }
 
+function createRemoteCatalog(
+  serverID: () => string | undefined,
+  directory: () => string | undefined,
+) {
+  const global = useGlobal()
+  const currentServer = useServer()
+
+  const targetConn = createMemo(() => {
+    const id = serverID()?.trim()
+
+    if (!id || id === currentServer.key) return undefined
+
+    return global.servers.list().find((item) => ServerConnection.key(item) === id)
+  })
+
+  const targetCtx = createMemo(() => {
+    const id = serverID()?.trim()
+
+    if (!id || id === currentServer.key) return undefined
+
+    return global.serverCtx(ServerConnection.Key.make(id))
+  })
+
+  createEffect(() => {
+    const ctx = targetCtx()
+
+    if (!ctx || ctx.sdk.connection.status() !== "connected") return
+    const rawDir = directory()?.trim()
+    const explicitRef = rawDir && !rawDir.startsWith("~") ? { directory: rawDir } : undefined
+    void (async () => {
+      if (!explicitRef) await ctx.data.location.syncInfo().catch(() => undefined)
+      const resolved = explicitRef ?? ctx.data.location.default()
+      await syncWhileBooting(() =>
+        Promise.all([ctx.data.location.provider.sync(resolved), ctx.data.location.model.sync(resolved)]),
+      )
+    })().catch(() => undefined)
+  })
+
+  const items = createMemo((): ModelItem[] => {
+    const ctx = targetCtx()
+
+    if (!ctx) return []
+    const rawDir = directory()?.trim()
+    const explicitRef = rawDir && !rawDir.startsWith("~") ? { directory: rawDir } : undefined
+    const fallbackRef = ctx.data.location.default()
+    const ref = explicitRef ?? fallbackRef
+    const providers = ctx.data.location.provider.list(ref) ?? ctx.data.location.provider.list(fallbackRef)
+    const models = ctx.data.location.model.list(ref) ?? ctx.data.location.model.list(fallbackRef)
+
+    if (!providers || !models) return []
+    const catalog = normalizeProviderList(providers, models)
+    const connected = new Set(catalog.connected)
+    const out: ModelItem[] = []
+
+    for (const provider of catalog.all.values()) {
+      if (!connected.has(provider.id)) continue
+
+      for (const m of Object.values(provider.models)) {
+        if (provider.id === "local") {
+          const providerName = localEngineDefaultLabel(m.id)
+          const canonical = localEngineCanonicalIcon(m.id)
+          const enrichedProvider = canonical
+            ? { ...provider, name: providerName, canonical }
+            : { ...provider, name: providerName }
+          const rawName = m.id.includes("/") || m.name.startsWith("默认") ? m.name : providerName
+          out.push({
+            ...m,
+            name: rawName.replace(/^默认\b/, tr("默认", "Default")),
+            provider: enrichedProvider,
+            latest: false,
+          })
+          continue
+        }
+
+        out.push({
+          ...m,
+          provider,
+          name: m.name.replace("(latest)", "").trim(),
+          latest: m.name.includes("(latest)"),
+        })
+      }
+    }
+
+    return out
+  })
+
+  return { targetCtx, targetConn, items }
+}
+
 function createModelSelectorController(input: {
   provider: () => string | undefined
   model?: ModelState
@@ -495,23 +593,45 @@ function createModelSelectorController(input: {
   onSelect: () => void
 }) {
   const model = input.model ?? useLocal().model
+  const remote = createRemoteCatalog(
+    () => input.override?.serverID,
+    () => input.override?.directory,
+  )
+  const isRemoteCatalog = () => remote.targetCtx() !== undefined
 
   const isTextModel = (item: ModelItem) => effectiveModelModality(item.provider.id, item.id) === "text"
 
-  const allModels = createMemo(() =>
-    model
+  const allModels = createMemo(() => {
+    if (isRemoteCatalog()) {
+      return remote
+        .items()
+        .filter(isTextModel)
+        .filter((item) => (input.provider() ? item.provider.id === input.provider() : true))
+    }
+
+    return model
       .list()
       .filter(isTextModel)
       .filter((item) => model.visible({ modelID: item.id, providerID: item.provider.id }))
-      .filter((item) => (input.provider() ? item.provider.id === input.provider() : true)),
-  )
+      .filter((item) => (input.provider() ? item.provider.id === input.provider() : true))
+  })
 
   return {
-    all: () =>
-      model
+    remoteServerCtx: remote.targetCtx,
+    remoteServerConn: remote.targetConn,
+    all: () => {
+      if (isRemoteCatalog()) {
+        return remote
+          .items()
+          .filter(isTextModel)
+          .filter((item) => (input.provider() ? item.provider.id === input.provider() : true))
+      }
+
+      return model
         .list()
         .filter(isTextModel)
-        .filter((item) => (input.provider() ? item.provider.id === input.provider() : true)),
+        .filter((item) => (input.provider() ? item.provider.id === input.provider() : true))
+    },
     models: (search: string) => {
       const query = search.trim()
 
@@ -579,18 +699,27 @@ function createModelSelectorController(input: {
 
       return model.variant.current({ providerID: item.provider.id, modelID: item.id })
     },
-    favorites: () =>
-      model.favorite
+    favorites: () => {
+      if (isRemoteCatalog()) return []
+
+      return model.favorite
         .list()
         .filter(isTextModel)
-        .filter((item) => !input.provider() || item.provider.id === input.provider()),
-    recent: () =>
-      model
+        .filter((item) => !input.provider() || item.provider.id === input.provider())
+    },
+    recent: () => {
+      if (isRemoteCatalog()) return []
+
+      return model
         .recent()
         .flatMap((item) =>
           item && isTextModel(item) && (!input.provider() || item.provider.id === input.provider()) ? [item] : [],
-        ),
-    toggleFavorite: (item: ModelItem) => model.favorite.toggle({ providerID: item.provider.id, modelID: item.id }),
+        )
+    },
+    toggleFavorite: (item: ModelItem) => {
+      if (isRemoteCatalog()) return
+      model.favorite.toggle({ providerID: item.provider.id, modelID: item.id })
+    },
   }
 }
 
@@ -1105,7 +1234,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
                     aria-label={language.t("dialog.model.search.placeholder")}
                     leadingIcon={<Icon name="magnifying-glass" />}
                     trailing={
-                      <>
+                      <Show when={!controller.remoteServerCtx()}>
                         <Tooltip
                           placement="top"
                           gutter={4}
@@ -1132,7 +1261,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
                             onClick={manage}
                           />
                         </Tooltip>
-                      </>
+                      </Show>
                     }
                   />
                 </div>
@@ -1155,23 +1284,28 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
                         classList={{ "-rotate-90": store.deviceCollapsed }}
                       />
                       <Icon
-                        name={server.isLocal ? "monitor" : "server"}
+                        name={(controller.remoteServerCtx() ? false : server.isLocal) ? "monitor" : "server"}
                         size="small"
                         class="size-3.5 shrink-0 text-v2-icon-icon-muted"
                       />
                       <span class="min-w-0 flex-1 truncate">
-                        {server.isLocal
-                          ? language.tr("本机", "This Computer")
-                          : serverName(server.conn) || language.tr("远程设备", "Remote")}
+                        {controller.remoteServerCtx()
+                          ? (controller.remoteServerConn() ? serverName(controller.remoteServerConn()!) : undefined) ||
+                            language.tr("远程设备", "Remote")
+                          : server.isLocal
+                            ? language.tr("本机", "This Computer")
+                            : serverName(server.conn) || language.tr("远程设备", "Remote")}
                       </span>
                       <span
                         class={`shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-none font-medium ${
-                          server.isLocal
+                          (controller.remoteServerCtx() ? false : server.isLocal)
                             ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                             : "bg-blue-500/10 text-blue-600 dark:text-blue-400"
                         }`}
                       >
-                        {server.isLocal ? language.tr("本地", "Local") : "SSH"}
+                        {(controller.remoteServerCtx() ? false : server.isLocal)
+                          ? language.tr("本地", "Local")
+                          : "SSH"}
                       </span>
                     </button>
                     <Show when={!store.deviceCollapsed}>

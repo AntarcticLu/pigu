@@ -19,6 +19,7 @@ import { Model } from "../model.js"
 import { Permission } from "../permission.js"
 import { Project } from "../project.js"
 import { Provider } from "../provider.js"
+import { RemoteServer } from "../remote-server.js"
 import { describeMediaWithMultimodal, transcribeAudioWithMultimodal } from "../plugin/provider/multimodal.js"
 import { AbsolutePath } from "../schema.js"
 import { Session } from "../session.js"
@@ -81,12 +82,7 @@ export {
   type WeixinQrPollResult,
 }
 
-export interface RemoteServerTarget {
-  readonly key: string
-  readonly name: string
-  readonly url: string
-  readonly password?: string
-}
+export type RemoteServerTarget = RemoteServer.Target
 
 export interface MobileRobotView extends MobileRobotConfig {
   readonly status: MobilePlatformStatus
@@ -500,55 +496,13 @@ function chunkCardButtons(buttons: readonly CardButton[], perRow = 3): readonly 
   return rows
 }
 
-function remoteHeaders(remote: RemoteServerTarget, hasBody: boolean): Record<string, string> {
-  const headers: Record<string, string> = hasBody ? { "Content-Type": "application/json" } : {}
-  if (remote.password) {
-    const basic = Buffer.from(`opencode:${remote.password}`, "utf8").toString("base64")
-    headers.Authorization = `Basic ${basic}`
-  }
-  return headers
-}
-
-function ensureLoopbackNoProxy(): void {
-  const hasProxy = Boolean(
-    process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.https_proxy,
-  )
-  if (!hasProxy) return
-  const raw = process.env.NO_PROXY || process.env.no_proxy || ""
-  const parts = raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-  for (const host of ["127.0.0.1", "localhost", "::1"]) {
-    if (!parts.includes(host)) parts.push(host)
-  }
-  const joined = parts.join(",")
-  process.env.NO_PROXY = joined
-  process.env.no_proxy = joined
-}
-
-async function remoteFetchJson<T>(
+function remoteFetchJson<T>(
   remote: RemoteServerTarget,
   urlPath: string,
   init?: RequestInit,
   timeoutMs = 30_000,
 ): Promise<T> {
-  ensureLoopbackNoProxy()
-  const base = remote.url.replace(/\/+$/, "")
-  const resp = await fetch(`${base}${urlPath}`, {
-    ...init,
-    headers: {
-      ...remoteHeaders(remote, init?.body !== undefined),
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-  if (!resp.ok) {
-    const errText = await resp.text()
-    throw new Error(`Remote server (${remote.name}) HTTP ${resp.status}: ${errText.slice(0, 200)}`)
-  }
-  if (resp.status === 204) return undefined as T
-  return (await resp.json()) as T
+  return RemoteServer.fetchJson<T>(remote, urlPath, init, timeoutMs)
 }
 
 function expandHomePath(rawPath: string): string {
@@ -849,7 +803,7 @@ const layer = Layer.effect(
       const base = remote.url.replace(/\/+$/, "")
       const resp = await fetch(`${base}/api/experimental/mobile/robots`, {
         method: "GET",
-        headers: remoteHeaders(remote, false),
+        headers: RemoteServer.headers(remote, false),
         signal: AbortSignal.timeout(4_500),
       }).catch(() => undefined)
       if (!resp) return false
@@ -992,6 +946,7 @@ const layer = Layer.effect(
                 .catch(() => false)
               if (alive && !remoteServers.has(r.key)) {
                 remoteServers.set(r.key, r)
+                RemoteServer.register(r)
               }
             }),
           )
@@ -3565,7 +3520,7 @@ const layer = Layer.effect(
         const readUrl = `${remote.url.replace(/\/+$/, "")}/api/fs/read/${encodedSegments}?location%5Bdirectory%5D=${encodeURIComponent(readBaseDir)}`
         const resp = await fetch(readUrl, {
           method: "GET",
-          headers: remoteHeaders(remote, false),
+          headers: RemoteServer.headers(remote, false),
           signal: AbortSignal.timeout(45_000),
         }).catch(() => undefined)
         if (!resp || !resp.ok) {
@@ -5816,7 +5771,7 @@ const layer = Layer.effect(
               const ok = await fetch(writeUrl, {
                 method: "POST",
                 headers: {
-                  ...remoteHeaders(remote, false),
+                  ...RemoteServer.headers(remote, false),
                   "Content-Type": "application/octet-stream",
                 },
                 body: att.data,
@@ -6861,6 +6816,7 @@ const layer = Layer.effect(
               nextKeys.add(r.key)
             }
           }
+          RemoteServer.replaceAll(remotes)
           for (const cachedKey of Array.from(remoteSupportsPiguButler.keys())) {
             if (!nextKeys.has(cachedKey)) remoteSupportsPiguButler.delete(cachedKey)
           }

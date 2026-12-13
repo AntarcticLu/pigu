@@ -123,9 +123,19 @@ const setup: Plugin.Setup<typeof SubagentPluginDefinition> = (ctx) => {
 
       const applySnapshot = (incoming: Subagent.Snapshot) => {
         const previousRuns = store.byKey[key]?.runs
+        const matchesSession =
+          !!session.id &&
+          incoming.runs.length > 0 &&
+          incoming.runs.every((item) => item.parentSessionID === session.id)
 
-        if (incoming.runs.length === 0 && previousRuns && previousRuns.length > 0) {
+        if (!matchesSession && previousRuns && previousRuns.length > 0) {
           setStore("byKey", key, reconcile({ ...incoming, runs: previousRuns }))
+
+          return
+        }
+
+        if (!session.id && incoming.runs.length > 0) {
+          setStore("byKey", key, reconcile({ ...incoming, runs: [] }))
 
           return
         }
@@ -199,6 +209,38 @@ const setup: Plugin.Setup<typeof SubagentPluginDefinition> = (ctx) => {
         directory: session.directory,
         agentID: input.agentID,
         enabled: input.enabled,
+      },
+      { location: ref },
+    )
+
+    const previousRuns = store.byKey[key]?.runs
+
+    setStore(
+      "byKey",
+      key,
+      reconcile(
+        updated.runs.length === 0 && previousRuns && previousRuns.length > 0
+          ? { ...updated, runs: previousRuns }
+          : updated,
+      ),
+    )
+  }
+
+  const setProjectTarget = async (
+    session: MountedSession,
+    input: { agentID: string; serverKey?: string; serverName?: string; targetDirectory?: string },
+  ) => {
+    const key = snapshotKey(session)
+    const ref = session.directory ? { directory: session.directory } : undefined
+    const rpc = session.server.client.rpc(Subagent.Definition)
+
+    const updated = await rpc.setTarget(
+      {
+        directory: session.directory,
+        agentID: input.agentID,
+        ...(input.serverKey ? { serverKey: input.serverKey } : {}),
+        ...(input.serverName ? { serverName: input.serverName } : {}),
+        ...(input.targetDirectory ? { targetDirectory: input.targetDirectory } : {}),
       },
       { location: ref },
     )
@@ -290,7 +332,10 @@ const setup: Plugin.Setup<typeof SubagentPluginDefinition> = (ctx) => {
             snapshot={snap}
             onSetModel={(input) => setProjectModel(props.session, input)}
             onSetEnabled={(input) => setProjectEnabled(props.session, input)}
-            onOpenRun={(sessionID) => ctx.tabs.open({ server: props.session.server.id, id: sessionID }, { focus: true })}
+            onSetTarget={(input) => setProjectTarget(props.session, input)}
+            onOpenRun={(sessionID, serverKey) =>
+              ctx.tabs.open({ server: serverKey ?? props.session.server.id, id: sessionID }, { focus: true })
+            }
           />
         </Suspense>
       )

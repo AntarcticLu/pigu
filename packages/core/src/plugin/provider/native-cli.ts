@@ -5163,6 +5163,7 @@ export const NativeCliProviderPlugin = define({
             toolService: Option.getOrUndefined(toolServiceOpt),
             agentService: Option.getOrUndefined(agentServiceOpt),
             mcpService: Option.getOrUndefined(mcpServiceOpt),
+            configDir: Option.getOrUndefined(globalOpt)?.config,
             dataDir: Option.getOrUndefined(globalOpt)?.data,
             homeDir: Option.getOrUndefined(globalOpt)?.home,
           })
@@ -5239,21 +5240,30 @@ export const NativeCliProviderPlugin = define({
               event.headers[HEADER_COLLABORATION_MODE] = mode
             }
 
-            if (session.value.parentID) {
-              event.headers[HEADER_SUBAGENT_PARENT_ID] = session.value.parentID
+            const isRemoteSubagent = session.value.metadata?.piguRemoteSubagent === true
+            const remoteParentID =
+              typeof session.value.metadata?.piguRemoteParentSessionID === "string"
+                ? session.value.metadata.piguRemoteParentSessionID
+                : undefined
 
-              if (Option.isSome(agentServiceOpt)) {
-                const resolvedAgent = yield* agentServiceOpt.value
-                  .resolve(event.agent)
-                  .pipe(Effect.orElseSucceed(() => undefined))
+            if (session.value.parentID || isRemoteSubagent) {
+              event.headers[HEADER_SUBAGENT_PARENT_ID] = session.value.parentID ?? remoteParentID ?? "remote"
 
-                if (resolvedAgent && isReadOnlySubagentPermissions(resolvedAgent.permissions)) {
-                  event.headers[HEADER_SUBAGENT_READONLY] = "1"
-                }
+              const resolvedAgent = Option.isSome(agentServiceOpt)
+                ? yield* agentServiceOpt.value.resolve(event.agent).pipe(Effect.orElseSucceed(() => undefined))
+                : undefined
 
-                if (resolvedAgent?.system) {
-                  event.headers[HEADER_SUBAGENT_SYSTEM] = Buffer.from(resolvedAgent.system, "utf8").toString("base64")
-                }
+              const effectivePermissions = [
+                ...(resolvedAgent?.permissions ?? []),
+                ...(session.value.permissions ?? []),
+              ]
+
+              if (effectivePermissions.length > 0 && isReadOnlySubagentPermissions(effectivePermissions)) {
+                event.headers[HEADER_SUBAGENT_READONLY] = "1"
+              }
+
+              if (session.value.parentID && resolvedAgent?.system) {
+                event.headers[HEADER_SUBAGENT_SYSTEM] = Buffer.from(resolvedAgent.system, "utf8").toString("base64")
               }
             }
           }

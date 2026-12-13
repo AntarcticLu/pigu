@@ -12,6 +12,7 @@ import { SessionSchema } from "../../session/schema.js"
 import { Tool } from "../../tool.js"
 import { definition, effectiveName, execute } from "../../tool/runtime.js"
 import { loadActiveMemoriesPromptSync } from "../memory.js"
+import { readSubagentModelStoreSync, resolveEffectiveSubagentTarget } from "../subagent-config.js"
 
 const LEASE_TTL_MS = 6 * 60 * 60 * 1000
 const MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -357,6 +358,7 @@ export function createBridgeServer(deps: {
   readonly toolService?: Tool.Interface
   readonly agentService?: Agent.Interface
   readonly mcpService?: Mcp.Interface
+  readonly configDir?: string
   readonly dataDir?: string
   readonly homeDir?: string
 }): BridgeServer {
@@ -372,16 +374,21 @@ export function createBridgeServer(deps: {
       .toSorted((a, b) => a.id.localeCompare(b.id))
   }
 
-  const formatSubagentList = (available: readonly Agent.Info[]): string => {
+  const formatSubagentList = (available: readonly Agent.Info[], cwd?: string): string => {
     if (available.length === 0) return ""
+    const store = deps.configDir ? readSubagentModelStoreSync(deps.configDir) : undefined
 
     return [
       "",
       "Available subagents:",
       ...available.map((agent) => {
+        const target = store ? resolveEffectiveSubagentTarget(store, cwd, agent.id) : undefined
+        const remoteNote = target
+          ? ` [remote SSH: ${target.serverName ?? target.serverKey}${target.directory ? `, dir: ${target.directory}` : ""}]`
+          : ""
         const configured = agent.model ? ` [configured model: ${agent.model.providerID}/${agent.model.id}]` : ""
 
-        return `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}${configured}`
+        return `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}${remoteNote}${configured}`
       }),
     ].join("\n")
   }
@@ -410,7 +417,7 @@ export function createBridgeServer(deps: {
       const coreTools = await deps.runEffect(deps.toolService.list())
       const availableSubagents = lease?.enableSubagent ? await listAvailableSubagents() : []
       const exposeSubagent = Boolean(lease?.enableSubagent && availableSubagents.length > 0)
-      const subagentAppendix = exposeSubagent ? formatSubagentList(availableSubagents) : ""
+      const subagentAppendix = exposeSubagent ? formatSubagentList(availableSubagents, lease?.cwd) : ""
 
       coreTools.forEach((tool) => {
         if (!shouldExposeCoreToolToMcp(tool, { enableSubagent: exposeSubagent })) return
@@ -557,7 +564,7 @@ export function createBridgeServer(deps: {
       const availableSubagents = lease.enableSubagent ? await listAvailableSubagents() : []
       const subagentInstructions =
         availableSubagents.length > 0
-          ? ` Pigu Subagent Mode is enabled for this session. Available subagents: ${availableSubagents.map((agent) => `"${agent.id}"`).join(", ")}. Use the \`subagent\` tool to delegate tasks to these configured subagents (which may run on other cloud providers or local CLIs such as codex/claude). Omit \`model\` unless the user explicitly asks for a specific model.`
+          ? ` Pigu Subagent Mode is enabled for this session. Available subagents: ${availableSubagents.map((agent) => `"${agent.id}"`).join(", ")}. Use the \`subagent\` tool to delegate tasks to these configured subagents (which may run on other cloud providers, local CLIs such as codex/claude, or remote SSH machines). Omit \`model\` unless the user explicitly asks for a specific model.`
           : ""
       const baseInstructions =
         `Pigu Workbench Built-in MCP: use sandbox_preview to live-render interactive HTML, React (TSX/JSX + Tailwind + Lucide + Recharts), or SVG UI directly in Pigu's right-hand Sandbox panel; use memory_save / memory_list / memory_delete to persist or inspect explicit cross-session memories in Pigu Visual Memory; use browser_* tools to open, inspect, click, fill, and screenshot pages in Pigu's right-hand Chromium browser.${subagentInstructions}`

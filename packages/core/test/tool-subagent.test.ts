@@ -37,6 +37,13 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { Tool } from "@opencode/core/tool"
+import { RemoteServer } from "@opencode/core/remote-server"
+import {
+  updateSubagentModelStore,
+  updateSubagentTargetStore,
+  writeSubagentModelStoreSync,
+} from "@opencode/core/plugin/subagent-config"
+import { SubagentRemote } from "@opencode/core/plugin/subagent-remote"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
@@ -122,6 +129,8 @@ const subagentPluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    Global.node,
+    Location.node,
     Agent.node,
     Config.node,
     Model.node,
@@ -135,6 +144,7 @@ const subagentPluginSupervisor = makeLocationNode({
 })
 
 const nodes = LayerNode.group([
+  Global.node,
   Database.node,
   Bus.node,
   Job.node,
@@ -873,6 +883,306 @@ describe("SubagentTool", () => {
           expect(synthetic).toHaveLength(1)
           expect(synthetic[0]?.text).toContain(`<subagent sessionID="${childID}" state="completed"`)
           expect(synthetic[0]?.text).toContain(childText)
+        }),
+      ),
+    ),
+  )
+
+  it.live("fails clearly when cross-device SSH subagent target is offline", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location })
+          yield* withSubagent(parent.location)
+
+          const store = updateSubagentTargetStore(
+            {
+              version: 1,
+              global: {},
+              projects: {},
+              projectEnabledBuiltins: {},
+              projectDisabledCustom: {},
+              projectTargets: {},
+            },
+            {
+              directory: dir.path,
+              agentID: "reviewer",
+              serverKey: "ssh:offline-box",
+              serverName: "Offline-Box",
+              targetDirectory: "~/repo",
+            },
+          )
+          writeSubagentModelStoreSync(global.config, store)
+
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const settled = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-remote-offline",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "remote offline", prompt: "check gpu" },
+            },
+          }).pipe(Effect.ensuring(Effect.sync(() => RemoteServer.clear())))
+
+          expect(settled).toEqual({
+            status: "error",
+            error: {
+              type: "tool.execution",
+              message: expect.stringContaining('Remote SSH server "Offline-Box"'),
+            },
+          })
+        }),
+      ),
+    ),
+  )
+
+  it.live("dispatches foreground, follow-up, and background subagents across SSH HTTP tunnel", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location })
+          yield* withSubagent(parent.location)
+
+          const seenAuth: string[] = []
+          const createdPayloads: Array<Record<string, unknown>> = []
+          const promptPayloads: Array<{ sessionID: string; text: string }> = []
+          const switchedModels: Array<{ sessionID: string; model: unknown }> = []
+          let turnCounter = 0
+
+          const remoteServer = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            async fetch(req) {
+              const url = new URL(req.url)
+              seenAuth.push(req.headers.get("authorization") ?? "")
+
+              if (req.method === "GET" && url.pathname === "/api/location") {
+                return Response.json({ directory: "/home/gpuuser/default-work" })
+              }
+
+              if (req.method === "GET" && url.pathname === "/api/project") {
+                return Response.json([{ canonical: "/home/gpuuser/ml-repo" }])
+              }
+
+              if (req.method === "POST" && url.pathname === "/api/session") {
+                const body = (await req.json()) as Record<string, unknown>
+                createdPayloads.push(body)
+                const remoteID = `ses_remote${String(createdPayloads.length).padStart(4, "0")}abcdef1234`
+                const loc = body.location as { directory?: string } | undefined
+
+                return Response.json({
+                  data: {
+                    id: remoteID,
+                    location: { directory: loc?.directory ?? "/home/gpuuser/default-work" },
+                  },
+                })
+              }
+
+              const modelMatch = /^\/api\/session\/([^/]+)\/model$/.exec(url.pathname)
+
+              if (req.method === "POST" && modelMatch) {
+                const body = (await req.json()) as { model: unknown }
+                switchedModels.push({ sessionID: decodeURIComponent(modelMatch[1]!), model: body.model })
+
+                return Response.json({ ok: true })
+              }
+
+              const promptMatch = /^\/api\/session\/([^/]+)\/prompt$/.exec(url.pathname)
+
+              if (req.method === "POST" && promptMatch) {
+                const body = (await req.json()) as { text: string }
+                turnCounter += 1
+                promptPayloads.push({ sessionID: decodeURIComponent(promptMatch[1]!), text: body.text })
+
+                return Response.json({ data: { id: `msg_${turnCounter}` } })
+              }
+
+              const waitMatch = /^\/api\/experimental\/session\/([^/]+)\/wait$/.exec(url.pathname)
+
+              if (req.method === "POST" && waitMatch) {
+                return Response.json({ ok: true })
+              }
+
+              const msgMatch = /^\/api\/session\/([^/]+)\/message$/.exec(url.pathname)
+
+              if (req.method === "GET" && msgMatch) {
+                return Response.json({
+                  data: [
+                    {
+                      type: "assistant",
+                      time: { completed: Date.now() },
+                      content: [{ type: "text", text: `remote-reply-turn-${turnCounter}` }],
+                    },
+                  ],
+                })
+              }
+
+              return new Response("Not Found", { status: 404 })
+            },
+          })
+
+          const cleanup = Effect.sync(() => {
+            remoteServer.stop(true)
+            RemoteServer.clear()
+            SubagentRemote.clearRuns()
+          })
+
+          return yield* Effect.gen(function* () {
+            RemoteServer.replaceAll([
+              {
+                key: "ssh:gpu-node",
+                name: "GPU-Node",
+                url: `http://127.0.0.1:${remoteServer.port}`,
+                password: "secret-pass",
+              },
+            ])
+
+            const withTarget = updateSubagentTargetStore(
+              {
+                version: 1,
+                global: {},
+                projects: {},
+                projectEnabledBuiltins: {},
+                projectDisabledCustom: {},
+                projectTargets: {},
+              },
+              {
+                directory: dir.path,
+                agentID: "reviewer",
+                serverKey: "ssh:gpu-node",
+                serverName: "GPU-Node",
+                targetDirectory: "~/ml-repo",
+              },
+            )
+            const withRemoteModel = updateSubagentModelStore(withTarget, {
+              scope: "project",
+              directory: dir.path,
+              agentID: "reviewer",
+              model: "local/ollama/qwen3-coder#high",
+            })
+            writeSubagentModelStoreSync(global.config, withRemoteModel)
+
+            const locations = yield* LocationServiceMap.Service
+            const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+
+            // 1. Foreground remote subagent execution
+            const first = yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-remote-1",
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "check remote gpu", prompt: "inspect cuda" },
+              },
+            })
+            const remoteSessionID = outputSessionID(first.metadata)
+            expect(first.error).toBeUndefined()
+            expect(first.metadata).toEqual({ sessionID: remoteSessionID, status: "completed" })
+            expect(first.content).toEqual([
+              {
+                type: "text",
+                text: `<subagent sessionID="${remoteSessionID}" state="completed">\nremote-reply-turn-1\n</subagent>`,
+              },
+            ])
+            expect(createdPayloads).toHaveLength(1)
+            expect(createdPayloads[0]).toMatchObject({
+              title: "check remote gpu",
+              location: { directory: "/home/gpuuser/ml-repo" },
+              model: { providerID: "local", id: "ollama/qwen3-coder", variant: "high" },
+              metadata: {
+                piguRemoteSubagent: true,
+                piguRemoteParentSessionID: parent.id,
+                piguRemoteSubagentAgent: "reviewer",
+              },
+            })
+            expect(promptPayloads[0]?.text).toContain("You are a subagent spawned by another session.")
+            expect(promptPayloads[0]?.text).toContain("inspect cuda")
+            expect(seenAuth[0]).toBe(`Basic ${Buffer.from("opencode:secret-pass", "utf8").toString("base64")}`)
+
+            const trackedRuns = SubagentRemote.listRunsForParent(parent.id)
+            expect(trackedRuns).toHaveLength(1)
+            expect(trackedRuns[0]).toMatchObject({
+              sessionID: remoteSessionID,
+              serverKey: "ssh:gpu-node",
+              serverName: "GPU-Node",
+              directory: "/home/gpuuser/ml-repo",
+              status: "completed",
+            })
+
+            // 2. Multi-turn follow-up reuses the same remote session and switches remote model
+            const followUp = yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-remote-2",
+                name: SubagentTool.name,
+                input: {
+                  agent: "reviewer",
+                  description: "follow-up gpu check",
+                  prompt: "also check disk",
+                  sessionID: remoteSessionID,
+                  model: "anthropic/claude-sonnet-4#low",
+                },
+              },
+            })
+            expect(followUp.error).toBeUndefined()
+            expect(createdPayloads).toHaveLength(1)
+            expect(switchedModels).toEqual([
+              {
+                sessionID: remoteSessionID,
+                model: { providerID: "anthropic", id: "claude-sonnet-4", variant: "low" },
+              },
+            ])
+            expect(promptPayloads[1]?.text).toBe("also check disk")
+            expect(followUp.content).toEqual([
+              {
+                type: "text",
+                text: `<subagent sessionID="${remoteSessionID}" state="completed">\nremote-reply-turn-2\n</subagent>`,
+              },
+            ])
+
+            // 3. Background remote subagent notifies local parent session on completion
+            const bus = yield* Bus.Service
+            const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+              Stream.filter((event) => event.data.sessionID === parent.id && event.data.item.type === "synthetic"),
+              Stream.take(1),
+              Stream.runCollect,
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            const bg = yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-remote-bg",
+                name: SubagentTool.name,
+                input: {
+                  agent: "reviewer",
+                  description: "background remote run",
+                  prompt: "run benchmark",
+                  background: true,
+                },
+              },
+            })
+            const bgID = outputSessionID(bg.metadata)
+            expect(bg.metadata).toEqual({ sessionID: bgID, status: "running" })
+            const admission = Array.from(yield* Fiber.join(admitted))[0]
+            expect(admission?.data.item.type).toBe("synthetic")
+            if (admission?.data.item.type !== "synthetic") return yield* Effect.die("Expected synthetic inbox item")
+            expect(admission.data.item.payload.text).toContain(`<subagent sessionID="${bgID}" state="completed"`)
+            expect(admission.data.item.payload.text).toContain("remote-reply-turn-3")
+          }).pipe(Effect.ensuring(cleanup))
         }),
       ),
     ),

@@ -291,9 +291,26 @@ async function compileExecutable(item: (typeof allTargets)[number]) {
     await rm(archive)
     throw new Error(`Checksum mismatch for ${name}.zip in Bun release ${release}`)
   }
-  await $`unzip -oq ${archive} -d ${cache}`
+  await extractZip(archive, cache)
   await rm(archive)
   return executable
+}
+
+async function extractZip(archive: string, destination: string) {
+  if (process.platform === "win32") {
+    const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
+    const proc = Bun.spawn([tar, "-xf", archive, "-C", destination], {
+      stdout: "inherit",
+      stderr: "inherit",
+    })
+    const code = await proc.exited
+
+    if (code !== 0) throw new Error(`Failed to extract ${archive} with ${tar} (exit ${code})`)
+
+    return
+  }
+
+  await $`unzip -oq ${archive} -d ${destination}`
 }
 
 function compileReleaseAssets(release: string) {

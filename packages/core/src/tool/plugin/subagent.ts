@@ -4,12 +4,24 @@ import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Subagent } from "@opencode/schema/subagent"
+import type { Tool } from "@opencode/schema/tool"
+import { Global } from "@opencode/util/global"
 import { Effect, Option, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Job } from "../../job.js"
+import { Location } from "../../location.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
+import {
+  formatModelRef,
+  parseModelRefString,
+  readSubagentModelStoreSync,
+  resolveEffectiveSubagentModel,
+  resolveEffectiveSubagentTarget,
+} from "../../plugin/subagent-config.js"
+import { SubagentRemote, type RemoteMessageInfo } from "../../plugin/subagent-remote.js"
+import { RemoteServer } from "../../remote-server.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
@@ -65,6 +77,8 @@ export const description = [
 export const Plugin = {
   id: "opencode.tool.subagent",
   effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: Context) {
+    const global = yield* Global.Service
+    const location = yield* Location.Service
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
     const agents = yield* Agent.Service
@@ -72,6 +86,289 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+
+    const parseRemoteModelRef = Effect.fn("SubagentTool.parseRemoteModelRef")(function* (input: string) {
+      return yield* Effect.try({
+        try: () => Model.Ref.parse(input),
+        catch: () =>
+          new ToolFailure({
+            message: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
+          }),
+      })
+    })
+
+    const resolveRemoteDirectory = (remote: RemoteServer.Target, rawDir: string | undefined) =>
+      Effect.promise(async () => {
+        const trimmed = rawDir?.trim()
+
+        if (!trimmed) return undefined
+
+        if (trimmed !== "~" && !trimmed.startsWith("~/")) return trimmed
+
+        const [locResp, projResp] = await Promise.all([
+          RemoteServer.fetchJson<{ directory?: string }>(remote, "/api/location", undefined, 5_000).catch(
+            () => undefined,
+          ),
+          RemoteServer.fetchJson<
+            Array<{ canonical?: string; worktree?: string }> | { data?: Array<{ canonical?: string; worktree?: string }> }
+          >(remote, "/api/project", undefined, 5_000).catch(() => undefined),
+        ])
+        const projects = Array.isArray(projResp) ? projResp : (projResp?.data ?? [])
+
+        return SubagentRemote.expandRemoteDirectory(trimmed, [
+          locResp?.directory,
+          ...projects.map((item) => item.canonical ?? item.worktree),
+        ])
+      })
+
+    const executeRemote = Effect.fn("SubagentTool.executeRemote")(function* (params: {
+      readonly input: typeof Input.Type
+      readonly context: Tool.Context
+      readonly agent: Agent.Info
+      readonly existingRemote: SubagentRemote.RemoteRunRecord | undefined
+      readonly target: Subagent.Target | undefined
+      readonly configuredRemoteModel: string | undefined
+    }) {
+      const { input, context, agent, existingRemote, target, configuredRemoteModel } = params
+      const serverKey = existingRemote?.serverKey ?? target?.serverKey ?? ""
+      const serverLabel = existingRemote?.serverName ?? target?.serverName ?? serverKey
+      const remote = RemoteServer.get(serverKey)
+
+      if (!remote) {
+        return yield* new ToolFailure({
+          message: `Remote SSH server "${serverLabel}" (${serverKey}) is not connected. Connect it in Pigu before running subagent "${agent.id}".`,
+        })
+      }
+
+      const overrideModel = input.model === undefined ? undefined : yield* parseRemoteModelRef(input.model)
+      const remoteModel = overrideModel ?? (existingRemote ? undefined : parseModelRefString(configuredRemoteModel))
+
+      const targetSession = existingRemote
+        ? yield* Effect.gen(function* () {
+            const sessionID = SessionSchema.ID.make(existingRemote.sessionID)
+
+            if (overrideModel) {
+              yield* Effect.tryPromise({
+                try: () =>
+                  RemoteServer.fetchJson(
+                    remote,
+                    `/api/session/${encodeURIComponent(sessionID)}/model`,
+                    {
+                      method: "POST",
+                      body: JSON.stringify({ model: overrideModel }),
+                    },
+                    15_000,
+                  ),
+                catch: (error) =>
+                  new ToolFailure({
+                    message: `Failed to switch remote subagent model on "${remote.name}": ${error instanceof Error ? error.message : String(error)}`,
+                    error,
+                  }),
+              })
+            }
+
+            return { sessionID, directory: existingRemote.directory }
+          })
+        : yield* Effect.gen(function* () {
+            const targetDir = yield* resolveRemoteDirectory(remote, target?.directory)
+            const created = yield* Effect.tryPromise({
+              try: () =>
+                RemoteServer.fetchJson<{ data: { id: string; location?: { directory?: string } } }>(
+                  remote,
+                  "/api/session",
+                  {
+                    method: "POST",
+                    body: JSON.stringify({
+                      title: input.description,
+                      ...(targetDir ? { location: { directory: targetDir } } : {}),
+                      ...(remoteModel ? { model: remoteModel } : {}),
+                      permissions: SubagentRemote.buildRemotePermissions(agent.permissions),
+                      metadata: {
+                        piguRemoteSubagent: true,
+                        piguRemoteParentSessionID: context.sessionID,
+                        piguRemoteSubagentAgent: agent.id,
+                      },
+                    }),
+                  },
+                  30_000,
+                ),
+              catch: (error) =>
+                new ToolFailure({
+                  message: `Failed to create remote subagent session on "${remote.name}": ${error instanceof Error ? error.message : String(error)}`,
+                  error,
+                }),
+            })
+
+            return {
+              sessionID: SessionSchema.ID.make(created.data.id),
+              directory: created.data.location?.directory ?? targetDir,
+            }
+          })
+
+      const remoteSessionID = targetSession.sessionID
+      const resolvedDir = targetSession.directory
+      const now = Date.now()
+      const displayModel = formatModelRef(remoteModel) ?? existingRemote?.model
+      SubagentRemote.upsertRun({
+        sessionID: remoteSessionID,
+        parentSessionID: context.sessionID,
+        parentDirectory: location.directory,
+        serverKey: remote.key,
+        serverName: remote.name,
+        ...(resolvedDir ? { directory: resolvedDir } : {}),
+        agent: agent.id,
+        ...(displayModel ? { model: displayModel } : {}),
+        title: existingRemote?.title ?? input.description,
+        status: "running",
+        createdAt: existingRemote?.createdAt ?? now,
+        updatedAt: now,
+      })
+
+      const background = input.background === true
+      yield* context.progress({ sessionID: remoteSessionID, status: "running" })
+
+      yield* Effect.tryPromise({
+        try: () =>
+          RemoteServer.fetchJson(
+            remote,
+            `/api/session/${encodeURIComponent(remoteSessionID)}/prompt`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                text: SubagentRemote.formatRemotePrompt({
+                  system: agent.system,
+                  prompt: input.prompt,
+                  isFirstTurn: existingRemote === undefined,
+                }),
+              }),
+            },
+            30_000,
+          ),
+        catch: (error) => {
+          const message = error instanceof Error ? error.message : String(error)
+          SubagentRemote.updateRun(remoteSessionID, { status: "error", error: message })
+
+          return new ToolFailure({
+            message: `Failed to prompt remote subagent on "${remote.name}" (sessionID: ${remoteSessionID}): ${message}`,
+            error,
+          })
+        },
+      })
+
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: context.sessionID,
+        childSessionID: remoteSessionID,
+        agent: agent.name,
+        description: input.description,
+      }
+
+      const runRemote = Effect.gen(function* () {
+        yield* Effect.tryPromise({
+          try: (signal) =>
+            RemoteServer.fetchJson(
+              remote,
+              `/api/experimental/session/${encodeURIComponent(remoteSessionID)}/wait`,
+              { method: "POST", signal },
+              600_000,
+            ),
+          catch: (error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            SubagentRemote.updateRun(remoteSessionID, { status: "error", error: message })
+
+            return new Error(`Remote SSH wait failed on "${remote.name}": ${message}`)
+          },
+        }).pipe(
+          Effect.onInterrupt(() =>
+            Effect.promise(async () => {
+              SubagentRemote.updateRun(remoteSessionID, { status: "error", error: "Cancelled" })
+              await RemoteServer.fetchJson(
+                remote,
+                `/api/session/${encodeURIComponent(remoteSessionID)}/interrupt`,
+                { method: "POST" },
+                5_000,
+              ).catch(() => undefined)
+            }),
+          ),
+        )
+
+        const messagesResp = yield* Effect.tryPromise({
+          try: () =>
+            RemoteServer.fetchJson<{ data?: RemoteMessageInfo[] }>(
+              remote,
+              `/api/session/${encodeURIComponent(remoteSessionID)}/message?order=desc&limit=20`,
+              undefined,
+              30_000,
+            ),
+          catch: (error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            SubagentRemote.updateRun(remoteSessionID, { status: "error", error: message })
+
+            return new Error(`Failed to read remote subagent output from "${remote.name}": ${message}`)
+          },
+        })
+
+        const extracted = SubagentRemote.extractRemoteAssistantResult(messagesResp.data ?? [])
+
+        if (extracted.error) {
+          SubagentRemote.updateRun(remoteSessionID, { status: "error", error: extracted.error })
+
+          return yield* Effect.fail(new Error(extracted.error))
+        }
+
+        SubagentRemote.updateRun(remoteSessionID, { status: "completed", error: undefined })
+
+        return extracted.text ?? SubagentCompletion.NO_TEXT
+      })
+
+      yield* jobs.start({
+        id: remoteSessionID,
+        type: "subagent",
+        title: input.description,
+        metadata: {
+          remote: true,
+          serverKey: remote.key,
+          serverName: remote.name,
+          ...(resolvedDir ? { directory: resolvedDir } : {}),
+        },
+        recovery,
+        run: runRemote,
+      })
+
+      if (background) {
+        yield* subagents.background(recovery)
+
+        return backgroundResult(remoteSessionID)
+      }
+
+      const result = yield* jobs
+        .block({ id: remoteSessionID, sessionID: context.sessionID })
+        .pipe(Effect.onInterrupt(() => jobs.cancel(remoteSessionID).pipe(Effect.asVoid)))
+
+      if (result?.type === "backgrounded") {
+        yield* subagents.notify(recovery, result.info.started_at)
+
+        return backgroundResult(remoteSessionID)
+      }
+
+      if (result?.info.status === "error") {
+        return yield* new ToolFailure({
+          message: `Remote subagent on "${remote.name}" failed (sessionID: ${remoteSessionID}): ${result.info.error ?? "unknown error"}`,
+        })
+      }
+
+      if (result?.info.status === "cancelled") {
+        return yield* new ToolFailure({
+          message: `Remote subagent on "${remote.name}" cancelled (sessionID: ${remoteSessionID})`,
+        })
+      }
+
+      return {
+        sessionID: remoteSessionID,
+        status: "completed" as const,
+        output: result?.info.output ?? SubagentCompletion.NO_TEXT,
+      }
+    })
 
     const resolveModel = Effect.fn("SubagentTool.resolveModel")(function* (input: string) {
       const ref = yield* Effect.try({
@@ -150,6 +447,30 @@ export const Plugin = {
                   ...Permission.invocation(context),
                 })
                 .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
+
+              const existingRemote =
+                input.sessionID === undefined ? undefined : SubagentRemote.getRun(input.sessionID)
+              if (existingRemote !== undefined && existingRemote.parentSessionID !== context.sessionID)
+                return yield* new ToolFailure({
+                  message: `Session ${existingRemote.sessionID} is not a child of the current session`,
+                })
+
+              const modelStore = readSubagentModelStoreSync(global.config)
+              const remoteTarget =
+                existingRemote === undefined
+                  ? resolveEffectiveSubagentTarget(modelStore, location.directory, agent.id)
+                  : undefined
+
+              if (existingRemote !== undefined || remoteTarget !== undefined) {
+                return yield* executeRemote({
+                  input,
+                  context,
+                  agent,
+                  existingRemote,
+                  target: remoteTarget,
+                  configuredRemoteModel: resolveEffectiveSubagentModel(modelStore, location.directory, agent.id),
+                })
+              }
 
               const existing =
                 input.sessionID === undefined
@@ -311,14 +632,19 @@ export const Plugin = {
           return
         }
 
+        const store = readSubagentModelStoreSync(global.config)
         tool.description = [
           tool.description,
           "",
           "Available subagents:",
-          ...available.map(
-            (agent) =>
-              `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`,
-          ),
+          ...available.map((agent) => {
+            const target = resolveEffectiveSubagentTarget(store, location.directory, agent.id)
+            const remoteNote = target
+              ? ` [remote SSH: ${target.serverName ?? target.serverKey}${target.directory ? `, dir: ${target.directory}` : ""}]`
+              : ""
+
+            return `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}${remoteNote}`
+          }),
         ].join("\n")
       })
     yield* ctx.session.hook("context", hook)

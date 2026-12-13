@@ -2,14 +2,15 @@ import type { Permission } from "@opencode/schema/permission"
 import { Subagent } from "@opencode/schema/subagent"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
+import { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
 import { Icon } from "@opencode/ui/icon"
 import { Menu } from "@opencode/ui/menu"
 import { Slash } from "@opencode/ui/slash"
 import { Spinner } from "@opencode/ui/spinner"
+import { TextInput } from "@opencode/ui/text-input"
 import { showToast } from "@opencode/ui/toast"
 import { createMemo, createSignal, For, Match, Show, Switch, type Accessor } from "solid-js"
-import { usePlugin, type MountedSession, type SessionScreen } from "@opencode/plugin/gui"
+import { createKeyed, usePlugin, type MountedSession, type ServerRef, type SessionScreen } from "@opencode/plugin/gui"
 import { builtinContext } from "@opencode/plugin/gui/builtin"
 import type SubagentPluginDefinition from "./index"
 
@@ -18,6 +19,21 @@ const SUPERVISOR_NODE_ID = "__supervisor__"
 const ADD_NODE_ID = "__add__"
 
 const DEFAULT_VARIANT_VALUE = "__default__"
+
+const LOCAL_HOST_VALUE = "__local__"
+
+const DEFAULT_DIRECTORY_VALUE = "__default_dir__"
+
+function compactDirectoryLabel(raw: string | undefined): string {
+  const clean = (raw ?? "").trim().replace(/[\\/]+$/, "")
+
+  if (!clean) return ""
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"))
+
+  if (slash < 0 || slash === clean.length - 1) return clean
+
+  return clean.slice(slash + 1)
+}
 
 function splitModelRef(raw: string | undefined) {
   const trimmed = raw?.trim() ?? ""
@@ -222,7 +238,13 @@ export default function SubagentPanelView(props: {
   snapshot: Accessor<Subagent.Snapshot | undefined>
   onSetModel: (input: { agentID: string; model: string }) => Promise<void>
   onSetEnabled: (input: { agentID: string; enabled: boolean }) => Promise<void>
-  onOpenRun: (sessionID: string) => void
+  onSetTarget: (input: {
+    agentID: string
+    serverKey?: string
+    serverName?: string
+    targetDirectory?: string
+  }) => Promise<void>
+  onOpenRun: (sessionID: string, serverKey?: string) => void
 }) {
   const ctx = usePlugin<typeof SubagentPluginDefinition>()
   const builtin = builtinContext(ctx)
@@ -236,37 +258,90 @@ export default function SubagentPanelView(props: {
   const supervisorRunning = () =>
     !!props.session.id && props.session.server.data.session.status(props.session.id) === "running"
 
+  const remoteServers = createMemo((): readonly ServerRef[] =>
+    ctx.servers
+      .list()
+      .map((id) => ctx.servers.get(id))
+      .filter((srv): srv is ServerRef => srv !== undefined && !srv.local && srv.id !== props.session.server.id),
+  )
+
+  const remoteServerByKey = (key: string | undefined): ServerRef | undefined => {
+    if (!key) return undefined
+
+    return remoteServers().find((srv) => srv.id === key) ?? ctx.servers.get(key)
+  }
+
+  const targetHostLabel = (target: Subagent.Target | undefined): string => {
+    if (!target) return ctx.t("target.local")
+    const live = remoteServerByKey(target.serverKey)
+
+    return live?.name || target.serverName || target.serverKey
+  }
+
+  const isTargetOnline = (target: Subagent.Target | undefined): boolean => {
+    if (!target) return true
+
+    return Boolean(remoteServerByKey(target.serverKey)?.connected)
+  }
+
   const liveChildren = createMemo(() => {
     if (!props.session.id) return []
+    const snapRuns = props.snapshot()?.runs ?? []
+    const snapByID = new Map(snapRuns.map((item) => [item.sessionID, item]))
+
+    const merged = new Map<
+      string,
+      {
+        readonly sessionID: string
+        readonly title: string
+        readonly agent: string
+        readonly model?: string
+        readonly serverKey?: string
+        readonly serverName?: string
+        readonly directory?: string
+        readonly status: Subagent.RunStatus
+        readonly updatedAt: number
+      }
+    >()
 
     const serverChildren = props.session.server.data.session
       .list()
       .filter((item) => item.parentID === props.session.id)
-      .toSorted((a, b) => b.time.updated - a.time.updated)
 
-    if (serverChildren.length > 0) {
-      return serverChildren.map((child) => {
-        const rawStatus = props.session.server.data.session.status(child.id)
-        const snapRun = props.snapshot()?.runs.find((item) => item.sessionID === child.id)
-        const status: Subagent.RunStatus = rawStatus === "running" ? "running" : (snapRun?.status ?? "completed")
-
-        return {
-          sessionID: child.id,
-          title: child.title || child.id,
-          agent: child.agent ?? snapRun?.agent ?? "general",
-          model: formatRunModel(child.model) ?? snapRun?.model,
-          status,
-        }
+    for (const child of serverChildren) {
+      const rawStatus = props.session.server.data.session.status(child.id)
+      const snapRun = snapByID.get(child.id)
+      const status: Subagent.RunStatus = rawStatus === "running" ? "running" : (snapRun?.status ?? "completed")
+      merged.set(child.id, {
+        sessionID: child.id,
+        title: child.title || child.id,
+        agent: child.agent ?? snapRun?.agent ?? "general",
+        model: formatRunModel(child.model) ?? snapRun?.model,
+        status,
+        updatedAt: child.time.updated,
       })
     }
 
-    return (props.snapshot()?.runs ?? []).map((item) => ({
-      sessionID: item.sessionID,
-      title: item.title,
-      agent: item.agent,
-      model: item.model,
-      status: item.status,
-    }))
+    for (const item of snapRuns) {
+      if (merged.has(item.sessionID)) continue
+      const remoteLive = item.serverKey ? remoteServerByKey(item.serverKey) : undefined
+      const remoteStatus =
+        remoteLive && item.serverKey ? remoteLive.data.session.status(item.sessionID) : undefined
+      const status: Subagent.RunStatus = remoteStatus === "running" ? "running" : item.status
+      merged.set(item.sessionID, {
+        sessionID: item.sessionID,
+        title: item.title,
+        agent: item.agent,
+        model: item.model,
+        serverKey: item.serverKey,
+        serverName: remoteLive?.name || item.serverName,
+        directory: item.directory,
+        status,
+        updatedAt: item.updatedAt,
+      })
+    }
+
+    return Array.from(merged.values()).toSorted((a, b) => b.updatedAt - a.updatedAt)
   })
 
   const runStatsByAgent = createMemo(() => {
@@ -295,30 +370,60 @@ export default function SubagentPanelView(props: {
     return props.session.server.data.location.provider.list(ref) ?? []
   })
 
-  const providerLabelFor = (providerID: string) => {
-    if (providerID === "local") return ctx.t("roles.groupLocal")
+  const remoteLocationRef = (srv: ServerRef, directory: string | undefined) => {
+    const trimmed = directory?.trim()
 
-    return catalogProviders().find((item) => item.id === providerID)?.name ?? providerID
+    if (trimmed && !trimmed.startsWith("~")) return { directory: trimmed }
+
+    return srv.data.location.default()
   }
 
-  const variantsForModelRef = (baseRef: string) => {
+  const modelsForTarget = (target: Subagent.Target | undefined) => {
+    if (!target) return catalogModels()
+    const srv = remoteServerByKey(target.serverKey)
+
+    if (!srv) return []
+    const ref = remoteLocationRef(srv, target.directory)
+    const fallback = srv.data.location.default()
+
+    return srv.data.location.model.list(ref) ?? srv.data.location.model.list(fallback) ?? []
+  }
+
+  const providersForTarget = (target: Subagent.Target | undefined) => {
+    if (!target) return catalogProviders()
+    const srv = remoteServerByKey(target.serverKey)
+
+    if (!srv) return []
+    const ref = remoteLocationRef(srv, target.directory)
+    const fallback = srv.data.location.default()
+
+    return srv.data.location.provider.list(ref) ?? srv.data.location.provider.list(fallback) ?? []
+  }
+
+  const providerLabelFor = (providerID: string, target?: Subagent.Target) => {
+    if (providerID === "local") return target ? ctx.t("roles.groupRemoteCli") : ctx.t("roles.groupLocal")
+
+    return providersForTarget(target).find((item) => item.id === providerID)?.name ?? providerID
+  }
+
+  const variantsForModelRef = (baseRef: string, target?: Subagent.Target) => {
     const ref = splitProviderModel(baseRef)
 
     if (!ref) return []
-    const found = catalogModels().find((item) => item.providerID === ref.providerID && item.id === ref.modelID)
+    const found = modelsForTarget(target).find((item) => item.providerID === ref.providerID && item.id === ref.modelID)
 
     return found?.variants.map((item) => item.id) ?? []
   }
 
-  const modelMetaForRef = (baseRef: string) => {
+  const modelMetaForRef = (baseRef: string, target?: Subagent.Target) => {
     const ref = splitProviderModel(baseRef)
 
     if (!ref) return { label: "", providerLabel: undefined }
-    const found = catalogModels().find((item) => item.providerID === ref.providerID && item.id === ref.modelID)
+    const found = modelsForTarget(target).find((item) => item.providerID === ref.providerID && item.id === ref.modelID)
 
     return {
       label: found?.name || ref.modelID,
-      providerLabel: providerLabelFor(ref.providerID),
+      providerLabel: providerLabelFor(ref.providerID, target),
     }
   }
 
@@ -344,6 +449,45 @@ export default function SubagentPanelView(props: {
   const roles = createMemo(() => props.snapshot()?.roles ?? [])
   const activeRoles = createMemo(() => roles().filter((role) => role.enabled))
   const inactiveRoles = createMemo(() => roles().filter((role) => !role.enabled))
+
+  createKeyed(
+    () =>
+      activeRoles()
+        .map((role) => {
+          const target = role.target
+
+          if (!target) return ""
+          const srv = remoteServerByKey(target.serverKey)
+
+          return srv?.connected ? `${srv.id}\u0000${target.directory ?? ""}` : ""
+        })
+        .filter(Boolean)
+        .toSorted()
+        .join("|") || undefined,
+    () => {
+      const targets = activeRoles()
+        .map((role) => role.target)
+        .filter((target): target is Subagent.Target => target !== undefined)
+
+      for (const target of targets) {
+        const srv = remoteServerByKey(target.serverKey)
+
+        if (!srv || !srv.connected) continue
+        const trimmed = target.directory?.trim()
+        const explicitRef = trimmed && !trimmed.startsWith("~") ? { directory: trimmed } : undefined
+        void (async () => {
+          await srv.data.project.sync().catch(() => undefined)
+
+          if (!explicitRef) await srv.data.location.syncInfo().catch(() => undefined)
+          const resolved = explicitRef ?? srv.data.location.default()
+          await Promise.all([
+            srv.data.location.provider.sync(resolved).catch(() => undefined),
+            srv.data.location.model.sync(resolved).catch(() => undefined),
+          ])
+        })()
+      }
+    },
+  )
 
   const selectedID = createMemo(() => {
     const raw = selectedRawID()
@@ -373,15 +517,23 @@ export default function SubagentPanelView(props: {
   const roleCardModelLabel = (role: Subagent.Role) => {
     const parsed = splitModelRef(role.projectModel)
 
-    if (!parsed.base) return ctx.t("roles.inheritShort")
+    if (!parsed.base) {
+      return role.target ? ctx.t("roles.remoteDefaultShort") : ctx.t("roles.inheritShort")
+    }
 
-    return modelMetaForRef(parsed.base).label || parsed.base
+    return modelMetaForRef(parsed.base, role.target).label || parsed.base
   }
 
   const roleCardVariantLabel = (role: Subagent.Role) => {
     const parsed = splitModelRef(role.projectModel)
 
     if (parsed.variant) return parsed.variant
+
+    if (role.target) {
+      if (!parsed.base) return ctx.t("variant.none")
+
+      return variantsForModelRef(parsed.base, role.target).length > 0 ? ctx.t("variant.default") : ctx.t("variant.none")
+    }
 
     const effectiveBase = parsed.base || mainModelValue()
 
@@ -404,6 +556,77 @@ export default function SubagentPanelView(props: {
         })
       })
     setSavingAgent(undefined)
+  }
+
+  const updateRoleTarget = async (input: {
+    agentID: string
+    serverKey?: string
+    serverName?: string
+    targetDirectory?: string
+  }) => {
+    setSavingAgent(input.agentID)
+    await props
+      .onSetTarget(input)
+      .then(() => {
+        showToast({ variant: "success", title: ctx.t("roles.saved") })
+      })
+      .catch((cause: unknown) => {
+        showToast({
+          variant: "error",
+          title: cause instanceof Error ? cause.message : String(cause),
+        })
+      })
+    setSavingAgent(undefined)
+  }
+
+  const openCustomDirectoryDialog = (role: Subagent.Role) => {
+    const target = role.target
+
+    if (!target) return
+    const [draft, setDraft] = createSignal(target.directory ?? "")
+
+    const submit = () => {
+      const nextDir = draft().trim()
+      dialog.close()
+      void updateRoleTarget({
+        agentID: role.id,
+        serverKey: target.serverKey,
+        serverName: targetHostLabel(target),
+        ...(nextDir ? { targetDirectory: nextDir } : {}),
+      })
+    }
+
+    void dialog.show(() => (
+      <Dialog fit containerClass="!w-[340px] !min-w-0 !rounded-xl">
+        <DialogHeader>
+          <DialogTitle>{ctx.t("target.directoryDialogTitle")}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault()
+              submit()
+            }}
+          >
+            <TextInput
+              autofocus
+              value={draft()}
+              onInput={(event) => setDraft(event.currentTarget.value)}
+              placeholder={ctx.t("target.directoryPlaceholder")}
+              aria-label={ctx.t("field.directory")}
+            />
+          </form>
+        </DialogBody>
+        <DialogFooter>
+          <Button type="button" variant="ghost-muted" size="small" onClick={() => dialog.close()}>
+            {ctx.t("remove.cancel")}
+          </Button>
+          <Button type="button" variant="submit" size="small" onClick={submit}>
+            {ctx.t("target.directorySave")}
+          </Button>
+        </DialogFooter>
+      </Dialog>
+    ))
   }
 
   const updateRoleEnabled = async (agentID: string, enabled: boolean) => {
@@ -587,8 +810,24 @@ export default function SubagentPanelView(props: {
                     <Icon name="xmark-small" size="small" />
                   </button>
 
-                  <div class="flex items-center gap-1.5 pr-5">
-                    <span class="truncate text-[12px] font-medium leading-4 text-v2-text-text-base">{role.name}</span>
+                  <div class="flex items-center gap-1 pr-5">
+                    <span class="min-w-0 truncate text-[12px] font-medium leading-4 text-v2-text-text-base">
+                      {role.name}
+                    </span>
+                    <Show when={role.target}>
+                      {(target) => (
+                        <span
+                          data-component={`subagent-card-host-${role.id}`}
+                          class="inline-flex max-w-[54px] shrink-0 items-center gap-1 rounded bg-v2-background-bg-layer-02 px-1 py-0.5 text-[9px] leading-none text-v2-text-text-faint"
+                          title={targetHostLabel(target())}
+                        >
+                          <Show when={!isTargetOnline(target())}>
+                            <span class="size-1 shrink-0 rounded-full bg-[var(--v2-state-fg-danger)]" />
+                          </Show>
+                          <span class="truncate">{targetHostLabel(target())}</span>
+                        </span>
+                      )}
+                    </Show>
                     <Show when={isRun()}>
                       <span class="size-1.5 shrink-0 animate-pulse rounded-full bg-v2-text-text-accent" />
                     </Show>
@@ -721,16 +960,40 @@ export default function SubagentPanelView(props: {
           <Match when={selectedRole()}>
             {(roleAccessor) => {
               const role = () => roleAccessor()
+              const target = () => role().target
+              const targetServer = createMemo(() => remoteServerByKey(target()?.serverKey))
+              const targetOnline = () => isTargetOnline(target())
+              const showTargetControls = () => props.session.server.local || target() !== undefined
+              const remoteProjects = createMemo(() => {
+                const srv = targetServer()
+
+                if (!srv) return []
+                const seen = new Set<string>()
+
+                return srv.data.project.list().filter((item) => {
+                  const dir = item.canonical?.trim()
+
+                  if (!dir || seen.has(dir)) return false
+                  seen.add(dir)
+
+                  return true
+                })
+              })
+
               const parsed = createMemo(() => splitModelRef(role().projectModel))
-              const effectiveBaseForVariants = createMemo(() => parsed().base || mainModelValue())
-              const roleVariants = createMemo(() => variantsForModelRef(effectiveBaseForVariants()))
-              const selectedMeta = createMemo(() => modelMetaForRef(parsed().base))
+              const effectiveBaseForVariants = createMemo(() =>
+                target() ? parsed().base : parsed().base || mainModelValue(),
+              )
+              const roleVariants = createMemo(() => variantsForModelRef(effectiveBaseForVariants(), target()))
+              const selectedMeta = createMemo(() => modelMetaForRef(parsed().base, target()))
 
               const permSummary = createMemo(() =>
                 summarizePermissions(role().permissions, role().readOnly, (key) => ctx.t(key)),
               )
 
               const inheritLabel = () => {
+                if (target()) return ctx.t("roles.remoteDefault")
+
                 if (role().configuredModel && !role().projectModel) {
                   return `${ctx.t("roles.projectDefault")} (${role().configuredModel})`
                 }
@@ -742,8 +1005,15 @@ export default function SubagentPanelView(props: {
 
               const openRoleModelDialog = () => {
                 const currentRef = splitProviderModel(parsed().base)
+                const roleTarget = target()
 
                 builtin.layout.pickModel({
+                  ...(roleTarget
+                    ? {
+                        serverID: roleTarget.serverKey,
+                        ...(roleTarget.directory ? { directory: roleTarget.directory } : {}),
+                      }
+                    : {}),
                   current: currentRef
                     ? {
                         providerID: currentRef.providerID,
@@ -771,7 +1041,7 @@ export default function SubagentPanelView(props: {
                     }
 
                     const currentVariant = parsed().variant
-                    const nextVariants = variantsForModelRef(nextBase)
+                    const nextVariants = variantsForModelRef(nextBase, roleTarget)
                     const keepVariant = currentVariant && nextVariants.includes(currentVariant)
                     void updateRoleModel(role().id, keepVariant ? `${nextBase}#${currentVariant}` : nextBase)
                   },
@@ -787,10 +1057,57 @@ export default function SubagentPanelView(props: {
                   return
                 }
 
-                const targetBase = currentBase || mainModelValue()
+                const targetBase = target() ? currentBase : currentBase || mainModelValue()
 
                 if (!targetBase) return
                 void updateRoleModel(role().id, `${targetBase}#${nextVariant}`)
+              }
+
+              const handleHostChange = (nextKey: string) => {
+                if (nextKey === LOCAL_HOST_VALUE) {
+                  void updateRoleTarget({ agentID: role().id })
+
+                  return
+                }
+
+                const chosen = remoteServerByKey(nextKey)
+                const sameServer = target()?.serverKey === nextKey
+                void updateRoleTarget({
+                  agentID: role().id,
+                  serverKey: nextKey,
+                  serverName: chosen?.name || target()?.serverName || nextKey,
+                  ...(sameServer && target()?.directory ? { targetDirectory: target()!.directory } : {}),
+                })
+              }
+
+              const handleDirectoryChange = (nextValue: string) => {
+                const currentTarget = target()
+
+                if (!currentTarget) return
+
+                const nextDir = nextValue === DEFAULT_DIRECTORY_VALUE ? "" : nextValue
+                void updateRoleTarget({
+                  agentID: role().id,
+                  serverKey: currentTarget.serverKey,
+                  serverName: targetHostLabel(currentTarget),
+                  ...(nextDir ? { targetDirectory: nextDir } : {}),
+                })
+              }
+
+              const directoryDisplayLabel = () => {
+                const dir = target()?.directory?.trim()
+
+                if (!dir) return ctx.t("target.directoryDefault")
+
+                return compactDirectoryLabel(dir) || dir
+              }
+
+              const directoryRadioValue = () => {
+                const dir = target()?.directory?.trim()
+
+                if (!dir) return DEFAULT_DIRECTORY_VALUE
+
+                return remoteProjects().some((item) => item.canonical === dir) ? dir : ""
               }
 
               return (
@@ -814,23 +1131,169 @@ export default function SubagentPanelView(props: {
                     </button>
                   </div>
 
-                  {/* Row 2: Composer-style Model + Thinking effort on the SAME row */}
+                  {/* Row 2: Execution Device + Remote Directory (for cross-device SSH subagents) */}
+                  <Show when={showTargetControls()}>
+                    <div
+                      data-component={`subagent-target-controls-${role().id}`}
+                      class="flex flex-wrap items-center gap-0.5"
+                    >
+                      <Menu gutter={6} modal={false} placement="bottom-start">
+                        <Menu.Trigger
+                          as={Button}
+                          type="button"
+                          data-action={`subagent-host-menu-${role().id}`}
+                          variant="ghost-muted"
+                          size="normal"
+                          disabled={savingAgent() === role().id}
+                          style={{ height: "28px" }}
+                          class="-ms-2.5 max-w-[200px] justify-start ![font-weight:440]"
+                          aria-label={ctx.t("field.host")}
+                        >
+                          <Icon
+                            name={target() ? "server" : "monitor"}
+                            size="small"
+                            class="shrink-0 text-v2-icon-icon-muted"
+                          />
+                          <span class="truncate leading-5">{targetHostLabel(target())}</span>
+                          <Show when={target() && !targetOnline()}>
+                            <span class="shrink-0 text-[10px] text-[var(--v2-state-fg-danger)]">
+                              ({ctx.t("target.offline")})
+                            </span>
+                          </Show>
+                          <span class="-ms-0.5 -me-1 flex shrink-0">
+                            <Icon name="chevron-down" />
+                          </span>
+                        </Menu.Trigger>
+                        <Menu.Portal>
+                          <Menu.Content>
+                            <Menu.RadioGroup
+                              value={target()?.serverKey ?? LOCAL_HOST_VALUE}
+                              onChange={handleHostChange}
+                            >
+                              <Menu.RadioItem value={LOCAL_HOST_VALUE} closeOnSelect>
+                                {ctx.t("target.local")}
+                              </Menu.RadioItem>
+                              <Show when={remoteServers().length > 0 || target() !== undefined}>
+                                <Menu.Separator />
+                              </Show>
+                              <For each={remoteServers()}>
+                                {(srv) => (
+                                  <Menu.RadioItem value={srv.id} closeOnSelect>
+                                    <span class="flex min-w-0 items-center gap-1.5">
+                                      <span class="truncate">{srv.name || srv.id}</span>
+                                      <Show when={!srv.connected}>
+                                        <span class="shrink-0 text-[10px] text-v2-text-text-faint">
+                                          ({ctx.t("target.offline")})
+                                        </span>
+                                      </Show>
+                                    </span>
+                                  </Menu.RadioItem>
+                                )}
+                              </For>
+                              <Show
+                                when={
+                                  target() !== undefined &&
+                                  !remoteServers().some((srv) => srv.id === target()!.serverKey)
+                                }
+                              >
+                                <Menu.RadioItem value={target()!.serverKey} closeOnSelect>
+                                  <span class="flex min-w-0 items-center gap-1.5">
+                                    <span class="truncate">{targetHostLabel(target())}</span>
+                                    <span class="shrink-0 text-[10px] text-[var(--v2-state-fg-danger)]">
+                                      ({ctx.t("target.offline")})
+                                    </span>
+                                  </span>
+                                </Menu.RadioItem>
+                              </Show>
+                              <Show when={remoteServers().length === 0 && target() === undefined}>
+                                <Menu.Item disabled>{ctx.t("target.noSsh")}</Menu.Item>
+                              </Show>
+                            </Menu.RadioGroup>
+                          </Menu.Content>
+                        </Menu.Portal>
+                      </Menu>
+
+                      <Show when={target()}>
+                        <Menu gutter={6} modal={false} placement="bottom-start">
+                          <Menu.Trigger
+                            as={Button}
+                            type="button"
+                            data-action={`subagent-directory-menu-${role().id}`}
+                            variant="ghost-muted"
+                            size="normal"
+                            disabled={savingAgent() === role().id}
+                            style={{ height: "28px" }}
+                            class="max-w-[200px] justify-start ![font-weight:440]"
+                            aria-label={ctx.t("field.directory")}
+                            title={target()?.directory || ctx.t("target.directoryDefault")}
+                          >
+                            <Icon name="folder" size="small" class="shrink-0 text-v2-icon-icon-muted" />
+                            <span
+                              class="truncate leading-5"
+                              classList={{ "text-v2-text-text-muted": !target()?.directory }}
+                            >
+                              {directoryDisplayLabel()}
+                            </span>
+                            <span class="-ms-0.5 -me-1 flex shrink-0">
+                              <Icon name="chevron-down" />
+                            </span>
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Content>
+                              <Menu.RadioGroup value={directoryRadioValue()} onChange={handleDirectoryChange}>
+                                <Menu.RadioItem value={DEFAULT_DIRECTORY_VALUE} closeOnSelect>
+                                  {ctx.t("target.directoryDefault")}
+                                </Menu.RadioItem>
+                                <Show when={remoteProjects().length > 0}>
+                                  <Menu.Separator />
+                                  <div class="max-h-56 overflow-y-auto">
+                                    <For each={remoteProjects()}>
+                                      {(proj) => (
+                                        <Menu.RadioItem value={proj.canonical} closeOnSelect>
+                                          <span class="flex min-w-0 flex-col">
+                                            <span class="truncate text-[12px]">
+                                              {proj.name || compactDirectoryLabel(proj.canonical)}
+                                            </span>
+                                            <span class="truncate font-mono text-[10px] text-v2-text-text-faint">
+                                              {proj.canonical}
+                                            </span>
+                                          </span>
+                                        </Menu.RadioItem>
+                                      )}
+                                    </For>
+                                  </div>
+                                </Show>
+                              </Menu.RadioGroup>
+                              <Menu.Separator />
+                              <Menu.Item onSelect={() => openCustomDirectoryDialog(role())}>
+                                {ctx.t("target.directoryCustom")}
+                              </Menu.Item>
+                            </Menu.Content>
+                          </Menu.Portal>
+                        </Menu>
+                      </Show>
+                    </div>
+                  </Show>
+
+                  {/* Row 3: Composer-style Model + Thinking effort on the SAME row */}
                   <div data-component={`subagent-role-controls-${role().id}`} class="flex flex-wrap items-center gap-0.5">
                     <ComposerStyleModelButton
                       testId={`subagent-model-picker-${role().id}`}
                       providerLabel={parsed().base ? selectedMeta().providerLabel : undefined}
                       modelLabel={parsed().base ? selectedMeta().label || parsed().base : inheritLabel()}
                       muted={!parsed().base}
-                      disabled={savingAgent() === role().id}
+                      disabled={savingAgent() === role().id || (target() !== undefined && !targetOnline())}
                       ariaLabel={ctx.t("field.model")}
                       onClick={openRoleModelDialog}
                     />
                     <ComposerStyleVariantMenu
                       testId={`subagent-variant-menu-${role().id}`}
                       value={parsed().variant}
-                      defaultLabel={parsed().base ? ctx.t("variant.default") : ctx.t("variant.followMain")}
+                      defaultLabel={
+                        parsed().base || target() ? ctx.t("variant.default") : ctx.t("variant.followMain")
+                      }
                       variants={roleVariants()}
-                      disabled={savingAgent() === role().id}
+                      disabled={savingAgent() === role().id || (target() !== undefined && !targetOnline())}
                       ariaLabel={ctx.t("field.variant")}
                       onChange={handleVariantChange}
                     />
@@ -861,6 +1324,14 @@ export default function SubagentPanelView(props: {
                           <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 text-[10px] text-v2-text-text-muted">
                             {ctx.t("roles.custom")}
                           </span>
+                        </Show>
+                        <Show when={target()}>
+                          {(bound) => (
+                            <span class="rounded bg-v2-background-bg-layer-01 px-1.5 py-0.5 font-mono text-[10px] text-v2-text-text-muted">
+                              SSH: {targetHostLabel(bound())}
+                              {bound().directory ? ` · ${bound().directory}` : ""}
+                            </span>
+                          )}
                         </Show>
                       </div>
 
@@ -969,7 +1440,7 @@ export default function SubagentPanelView(props: {
                   type="button"
                   data-component="subagent-run-row"
                   data-session-id={run.sessionID}
-                  onClick={() => props.onOpenRun(run.sessionID)}
+                  onClick={() => props.onOpenRun(run.sessionID, run.serverKey)}
                   class="flex w-full items-center justify-between gap-2.5 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 px-2.5 py-2 text-start transition-colors hover:border-v2-border-border-hover hover:bg-v2-background-bg-layer-02"
                 >
                   <div class="flex min-w-0 flex-1 items-start gap-2">
@@ -991,6 +1462,10 @@ export default function SubagentPanelView(props: {
                       <span class="truncate text-[12px] font-medium text-v2-text-text-base">{run.title}</span>
                       <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-v2-text-text-faint">
                         <span class="capitalize">{run.agent}</span>
+                        <Show when={run.serverName}>
+                          <span aria-hidden="true">·</span>
+                          <span class="truncate">{run.serverName}</span>
+                        </Show>
                         <Show when={run.model}>
                           <span aria-hidden="true">·</span>
                           <span class="truncate font-mono">{run.model}</span>

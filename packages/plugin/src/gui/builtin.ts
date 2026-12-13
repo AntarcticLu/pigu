@@ -271,6 +271,10 @@ export interface BuiltinDesktop extends Desktop {
 
 /** Options for opening the host's model picker dialog for an external target (such as a Subagent). */
 export type ModelPickerOptions = {
+  /** Target server id whose model catalog to display; defaults to the active session's server. */
+  readonly serverID?: string
+  /** Target directory on `serverID` used to resolve location-scoped models. */
+  readonly directory?: string
   /** Currently selected model, if any; omitted when inheriting a default. */
   readonly current?: {
     /** Provider id for the currently selected model. */

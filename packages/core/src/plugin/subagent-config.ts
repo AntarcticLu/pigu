@@ -15,6 +15,7 @@ import { Location } from "../location.js"
 import { Permission } from "../permission.js"
 import { Session } from "../session.js"
 import { SessionSchema } from "../session/schema.js"
+import { SubagentRemote } from "./subagent-remote.js"
 
 const STORE_FILENAME = "pigu-subagent-models.json"
 const BUILTIN_ORDER = new Map<string, number>([
@@ -28,6 +29,7 @@ const StoreSchema = Schema.Struct({
   projects: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.String)),
   projectEnabledBuiltins: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   projectDisabledCustom: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+  projectTargets: Schema.optionalKey(Schema.Record(Schema.String, Schema.Record(Schema.String, Subagent.Target))),
 })
 
 const decodeStoreFile = Schema.decodeUnknownOption(Schema.fromJsonString(StoreSchema))
@@ -38,6 +40,7 @@ export type SubagentModelStore = {
   readonly projects: Record<string, Record<string, string>>
   readonly projectEnabledBuiltins: Record<string, string[]>
   readonly projectDisabledCustom: Record<string, string[]>
+  readonly projectTargets: Record<string, Record<string, Subagent.Target>>
 }
 
 type CatalogEntry = {
@@ -59,6 +62,7 @@ function emptyStore(): SubagentModelStore {
     projects: {},
     projectEnabledBuiltins: {},
     projectDisabledCustom: {},
+    projectTargets: {},
   }
 }
 
@@ -128,6 +132,12 @@ export function readSubagentModelStoreSync(configDir: string): SubagentModelStor
     ),
     projectDisabledCustom: Object.fromEntries(
       Object.entries(decoded.value.projectDisabledCustom ?? {}).map(([dir, items]) => [dir, [...items]]),
+    ),
+    projectTargets: Object.fromEntries(
+      Object.entries(decoded.value.projectTargets ?? {}).map(([dir, entries]) => [
+        dir,
+        Object.fromEntries(Object.entries(entries).map(([agentID, target]) => [agentID, { ...target }])),
+      ]),
     ),
   }
 }
@@ -252,6 +262,71 @@ export function resolveEffectiveSubagentModel(
   return dir ? store.projects[dir]?.[agentID] || undefined : undefined
 }
 
+export function resolveEffectiveSubagentTarget(
+  store: SubagentModelStore,
+  directory: string | undefined,
+  agentID: string,
+): Subagent.Target | undefined {
+  const dir = normalizeProjectDirectory(directory)
+  const target = dir ? store.projectTargets[dir]?.[agentID] : undefined
+
+  return target?.serverKey ? target : undefined
+}
+
+export function updateSubagentTargetStore(
+  store: SubagentModelStore,
+  input: Subagent.SetTargetInput,
+): SubagentModelStore {
+  const agentID = input.agentID.trim()
+  const dir = normalizeProjectDirectory(input.directory)
+
+  if (!agentID || !dir) return store
+  const nextTargets = { ...store.projectTargets }
+  const currentProjectTargets = { ...(nextTargets[dir] ?? {}) }
+  const previousServerKey = currentProjectTargets[agentID]?.serverKey ?? ""
+  const nextServerKey = input.serverKey?.trim() ?? ""
+  const nextServerName = input.serverName?.trim() ?? ""
+  const nextTargetDir = input.targetDirectory?.trim() ?? ""
+
+  if (!nextServerKey) {
+    delete currentProjectTargets[agentID]
+  }
+
+  if (nextServerKey) {
+    currentProjectTargets[agentID] = {
+      serverKey: nextServerKey,
+      ...(nextServerName ? { serverName: nextServerName } : {}),
+      ...(nextTargetDir ? { directory: nextTargetDir } : {}),
+    }
+  }
+
+  if (Object.keys(currentProjectTargets).length > 0) nextTargets[dir] = currentProjectTargets
+
+  if (Object.keys(currentProjectTargets).length === 0) delete nextTargets[dir]
+
+  // Switching execution host invalidates the previously selected model because each host has its own model/CLI catalog.
+  if (previousServerKey === nextServerKey) {
+    return {
+      ...store,
+      projectTargets: nextTargets,
+    }
+  }
+
+  const nextProjects = { ...store.projects }
+  const currentProjectModels = { ...(nextProjects[dir] ?? {}) }
+  delete currentProjectModels[agentID]
+
+  if (Object.keys(currentProjectModels).length > 0) nextProjects[dir] = currentProjectModels
+
+  if (Object.keys(currentProjectModels).length === 0) delete nextProjects[dir]
+
+  return {
+    ...store,
+    projects: nextProjects,
+    projectTargets: nextTargets,
+  }
+}
+
 export function isReadOnlySubagentPermissions(permissions: Permission.Ruleset): boolean {
   const edit = Permission.evaluate("edit", "*", permissions).effect
   const write = Permission.evaluate("write", "*", permissions).effect
@@ -343,8 +418,11 @@ export const Plugin = define({
         .map((entry) => {
           const enabled = isSubagentEnabledForProject(store, targetDir, entry.id)
           const projectModel = targetDir ? store.projects[targetDir]?.[entry.id] || undefined : undefined
+          const target = resolveEffectiveSubagentTarget(store, targetDir, entry.id)
           const activeAgent = activeByID.get(Agent.ID.make(entry.id))
-          const effectiveModel = projectModel ?? formatModelRef(activeAgent?.model) ?? entry.configuredModel
+          const effectiveModel = target
+            ? projectModel
+            : (projectModel ?? formatModelRef(activeAgent?.model) ?? entry.configuredModel)
 
           return {
             id: entry.id,
@@ -359,6 +437,7 @@ export const Plugin = define({
             ...(projectModel ? { projectModel } : {}),
             ...(entry.configuredModel ? { configuredModel: entry.configuredModel } : {}),
             ...(effectiveModel ? { effectiveModel } : {}),
+            ...(target ? { target } : {}),
           }
         })
 
@@ -385,6 +464,24 @@ export const Plugin = define({
             updatedAt: DateTime.toEpochMillis(child.time.updated),
           })
         }
+
+        for (const remoteRun of SubagentRemote.listRunsForParent(parentID)) {
+          runs.push({
+            sessionID: remoteRun.sessionID,
+            parentSessionID: remoteRun.parentSessionID,
+            title: remoteRun.title,
+            agent: remoteRun.agent,
+            ...(remoteRun.model ? { model: remoteRun.model } : {}),
+            serverKey: remoteRun.serverKey,
+            serverName: remoteRun.serverName,
+            ...(remoteRun.directory ? { directory: remoteRun.directory } : {}),
+            status: remoteRun.status,
+            createdAt: remoteRun.createdAt,
+            updatedAt: remoteRun.updatedAt,
+          })
+        }
+
+        runs.sort((a, b) => b.updatedAt - a.updatedAt)
       }
 
       return {
@@ -445,6 +542,21 @@ export const Plugin = define({
 
             return snapshot
           }),
+        setTarget: (input) =>
+          Effect.gen(function* () {
+            const targetDir = input.directory ?? location.directory
+            const current = readSubagentModelStoreSync(global.config)
+            const next = updateSubagentTargetStore(current, {
+              ...input,
+              directory: targetDir,
+            })
+            writeSubagentModelStoreSync(global.config, next)
+            yield* ctx.agent.reload()
+            const snapshot = yield* buildSnapshot({ directory: targetDir })
+            yield* publishSnapshot(snapshot)
+
+            return snapshot
+          }),
       })
       .pipe(Effect.orDie)
 
@@ -452,6 +564,17 @@ export const Plugin = define({
       rpc.events
         .emit("changed", event)
         .pipe(Effect.catchCause((cause) => Effect.logWarning("failed to publish subagent change", { cause })))
+
+    const runtimeContext = yield* Effect.context<never>()
+    const unsubscribeRemoteRuns = SubagentRemote.subscribe((record) => {
+      if (normalizeProjectDirectory(record.parentDirectory) !== normalizeProjectDirectory(location.directory)) return
+      void Effect.runPromiseWith(runtimeContext)(
+        buildSnapshot({ directory: location.directory, sessionID: record.parentSessionID }).pipe(
+          Effect.flatMap((snapshot) => publishSnapshot(snapshot)),
+        ),
+      ).catch(() => undefined)
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => unsubscribeRemoteRuns()))
 
     yield* ctx.event
       .subscribe({ types: ["agent.updated"] })

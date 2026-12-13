@@ -17,6 +17,13 @@ export type Scope = typeof Scope.Type
 export const RunStatus = Schema.Literals(["running", "completed", "error", "idle"])
 export type RunStatus = typeof RunStatus.Type
 
+export interface Target extends Schema.Schema.Type<typeof Target> {}
+export const Target = Schema.Struct({
+  serverKey: Schema.String,
+  serverName: optional(Schema.String),
+  directory: optional(Schema.String),
+}).annotate({ identifier: "Subagent.Target" })
+
 export interface Role extends Schema.Schema.Type<typeof Role> {}
 export const Role = Schema.Struct({
   id: Schema.String,
@@ -32,6 +39,7 @@ export const Role = Schema.Struct({
   projectModel: optional(Schema.String),
   effectiveModel: optional(Schema.String),
   configuredModel: optional(Schema.String),
+  target: optional(Target),
 }).annotate({ identifier: "Subagent.Role" })
 
 export interface Run extends Schema.Schema.Type<typeof Run> {}
@@ -41,6 +49,9 @@ export const Run = Schema.Struct({
   title: Schema.String,
   agent: Schema.String,
   model: optional(Schema.String),
+  serverKey: optional(Schema.String),
+  serverName: optional(Schema.String),
+  directory: optional(Schema.String),
   status: RunStatus,
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
@@ -67,6 +78,15 @@ export const SetEnabledInput = Schema.Struct({
   agentID: Schema.String,
   enabled: Schema.Boolean,
 }).annotate({ identifier: "Subagent.SetEnabledInput" })
+
+export interface SetTargetInput extends Schema.Schema.Type<typeof SetTargetInput> {}
+export const SetTargetInput = Schema.Struct({
+  directory: optional(Schema.String),
+  agentID: Schema.String,
+  serverKey: optional(Schema.String),
+  serverName: optional(Schema.String),
+  targetDirectory: optional(Schema.String),
+}).annotate({ identifier: "Subagent.SetTargetInput" })
 
 export interface ChangedEvent extends Schema.Schema.Type<typeof ChangedEvent> {}
 export const ChangedEvent = Schema.Struct({
@@ -109,6 +129,10 @@ export const Definition = Rpc.define({
     },
     setEnabled: {
       input: Schema.toStandardSchemaV1(SetEnabledInput),
+      output: Schema.toStandardSchemaV1(Snapshot),
+    },
+    setTarget: {
+      input: Schema.toStandardSchemaV1(SetTargetInput),
       output: Schema.toStandardSchemaV1(Snapshot),
     },
   },

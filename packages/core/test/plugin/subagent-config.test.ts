@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -6,7 +6,9 @@ import { ConfigAgent } from "@opencode/schema/config/agent"
 import { Effect, Option, Schema } from "effect"
 import { Agent } from "../../src/agent.js"
 import { ConfigMarkdown } from "../../src/config/markdown.js"
+import { Permission } from "../../src/permission.js"
 import { createBridgeServer, shouldExposeCoreToolToMcp } from "../../src/plugin/provider/mcp-bridge.js"
+import { RemoteServer } from "../../src/remote-server.js"
 import { Tool } from "../../src/tool.js"
 import { SubagentTool } from "../../src/tool/plugin/subagent.js"
 import {
@@ -16,10 +18,13 @@ import {
   parseModelRefString,
   readSubagentModelStoreSync,
   resolveEffectiveSubagentModel,
+  resolveEffectiveSubagentTarget,
   updateSubagentEnabledStore,
   updateSubagentModelStore,
+  updateSubagentTargetStore,
   writeSubagentModelStoreSync,
 } from "../../src/plugin/subagent-config.js"
+import { SubagentRemote } from "../../src/plugin/subagent-remote.js"
 
 const emptyStore = () => ({
   version: 1,
@@ -27,6 +32,7 @@ const emptyStore = () => ({
   projects: {},
   projectEnabledBuiltins: {},
   projectDisabledCustom: {},
+  projectTargets: {},
 })
 
 describe("subagent-config", () => {
@@ -289,5 +295,208 @@ describe("subagent-config", () => {
       await bridge.close()
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
+  })
+
+  test("persists SSH target bindings per project and clears stale model on host switch", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pigu-subagent-target-"))
+
+    try {
+      const initial = updateSubagentModelStore(emptyStore(), {
+        scope: "project",
+        directory: "/workspace/local-app",
+        agentID: "gpu-worker",
+        model: "local/codex#low",
+      })
+      const boundToSsh = updateSubagentTargetStore(initial, {
+        directory: "/workspace/local-app/",
+        agentID: "gpu-worker",
+        serverKey: "ssh:autodl-1",
+        serverName: "AutoDL-GPU",
+        targetDirectory: "~/ml-repo",
+      })
+      // Host changed from local -> ssh:autodl-1, so previous local model must be cleared.
+      expect(resolveEffectiveSubagentModel(boundToSsh, "/workspace/local-app", "gpu-worker")).toBeUndefined()
+      expect(resolveEffectiveSubagentTarget(boundToSsh, "/workspace/local-app", "gpu-worker")).toEqual({
+        serverKey: "ssh:autodl-1",
+        serverName: "AutoDL-GPU",
+        directory: "~/ml-repo",
+      })
+
+      const withRemoteModel = updateSubagentModelStore(boundToSsh, {
+        scope: "project",
+        directory: "/workspace/local-app",
+        agentID: "gpu-worker",
+        model: "local/claude/claude-sonnet-5-5#high",
+      })
+      // Updating directory on the SAME host preserves the chosen remote model.
+      const updatedDir = updateSubagentTargetStore(withRemoteModel, {
+        directory: "/workspace/local-app",
+        agentID: "gpu-worker",
+        serverKey: "ssh:autodl-1",
+        serverName: "AutoDL-GPU",
+        targetDirectory: "/root/other-repo",
+      })
+      expect(resolveEffectiveSubagentModel(updatedDir, "/workspace/local-app", "gpu-worker")).toBe(
+        "local/claude/claude-sonnet-5-5#high",
+      )
+      expect(resolveEffectiveSubagentTarget(updatedDir, "/workspace/local-app", "gpu-worker")?.directory).toBe(
+        "/root/other-repo",
+      )
+
+      writeSubagentModelStoreSync(dir, updatedDir)
+      const reloaded = readSubagentModelStoreSync(dir)
+      expect(resolveEffectiveSubagentTarget(reloaded, "/workspace/local-app", "gpu-worker")).toEqual({
+        serverKey: "ssh:autodl-1",
+        serverName: "AutoDL-GPU",
+        directory: "/root/other-repo",
+      })
+
+      // Resetting back to local clears both target and remote model.
+      const backToLocal = updateSubagentTargetStore(reloaded, {
+        directory: "/workspace/local-app",
+        agentID: "gpu-worker",
+      })
+      expect(resolveEffectiveSubagentTarget(backToLocal, "/workspace/local-app", "gpu-worker")).toBeUndefined()
+      expect(resolveEffectiveSubagentModel(backToLocal, "/workspace/local-app", "gpu-worker")).toBeUndefined()
+      expect(backToLocal.projectTargets["/workspace/local-app"]).toBeUndefined()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("builds unattended remote permissions while honoring read-only and custom deny rules", () => {
+    const readOnlyRemote = SubagentRemote.buildRemotePermissions([
+      { action: "*", resource: "*", effect: "deny" },
+      { action: "read", resource: "*", effect: "allow" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "grep", resource: "*", effect: "allow" },
+      { action: "subagent", resource: "*", effect: "deny" },
+    ])
+    expect(Permission.evaluate("edit", "src/app.ts", readOnlyRemote).effect).toBe("deny")
+    expect(Permission.evaluate("write", "src/app.ts", readOnlyRemote).effect).toBe("deny")
+    expect(Permission.evaluate("read", "src/app.ts", readOnlyRemote).effect).toBe("allow")
+    expect(Permission.evaluate("read", ".env", readOnlyRemote).effect).toBe("deny")
+    expect(Permission.evaluate("subagent", "explore", readOnlyRemote).effect).toBe("deny")
+
+    const readWriteRemote = SubagentRemote.buildRemotePermissions([
+      { action: "question", resource: "*", effect: "deny" },
+      { action: "subagent", resource: "*", effect: "deny" },
+    ])
+    expect(Permission.evaluate("edit", "train.py", readWriteRemote).effect).toBe("allow")
+    expect(Permission.evaluate("shell", "nvidia-smi", readWriteRemote).effect).toBe("allow")
+    expect(Permission.evaluate("question", "*", readWriteRemote).effect).toBe("deny")
+    expect(Permission.evaluate("subagent", "*", readWriteRemote).effect).toBe("deny")
+  })
+
+  test("expands remote home paths, formats first-turn prompts, and extracts remote results", () => {
+    expect(SubagentRemote.expandRemoteDirectory("~/repo/api", ["/home/alice/work"])).toBe("/home/alice/repo/api")
+    expect(SubagentRemote.expandRemoteDirectory("~", ["/Users/bob/projects/app"])).toBe("/Users/bob")
+    expect(SubagentRemote.expandRemoteDirectory("~/ml", ["/root/data"])).toBe("/root/ml")
+    expect(SubagentRemote.expandRemoteDirectory("/opt/service", ["/home/alice"])).toBe("/opt/service")
+    expect(SubagentRemote.expandRemoteDirectory("", ["/home/alice"])).toBeUndefined()
+
+    const first = SubagentRemote.formatRemotePrompt({
+      system: "Always verify GPU VRAM.",
+      prompt: "Run nvidia-smi",
+      isFirstTurn: true,
+    })
+    expect(first).toContain("<subagent_role_instructions>\nAlways verify GPU VRAM.\n</subagent_role_instructions>")
+    expect(first).toContain("Run nvidia-smi")
+
+    const followUp = SubagentRemote.formatRemotePrompt({
+      system: "Always verify GPU VRAM.",
+      prompt: "Now check disk usage",
+      isFirstTurn: false,
+    })
+    expect(followUp).toBe("Now check disk usage")
+
+    expect(
+      SubagentRemote.extractRemoteAssistantResult([
+        { type: "user", content: [{ type: "text", text: "hi" }] },
+        {
+          type: "assistant",
+          time: { completed: 100 },
+          content: [
+            { type: "text", text: "GPU 0: A100" },
+            { type: "text", text: "VRAM: 80GB" },
+          ],
+        },
+      ]),
+    ).toEqual({ text: "GPU 0: A100\n\nVRAM: 80GB" })
+
+    expect(
+      SubagentRemote.extractRemoteAssistantResult([
+        {
+          type: "assistant",
+          time: { completed: 200 },
+          error: { message: "CUDA out of memory" },
+          content: [],
+        },
+      ]),
+    ).toEqual({ error: "CUDA out of memory" })
+  })
+
+  test("mcpBridge annotates remote SSH host and directory in subagent tool description", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pigu-mcp-remote-subagent-"))
+    const store = updateSubagentTargetStore(emptyStore(), {
+      directory: tmpDir,
+      agentID: "gpu-worker",
+      serverKey: "ssh:gpu-box",
+      serverName: "GPU-Box",
+      targetDirectory: "~/training",
+    })
+    writeSubagentModelStoreSync(tmpDir, store)
+
+    const fakeTool = {
+      name: SubagentTool.name,
+      description: SubagentTool.description,
+      input: SubagentTool.Input,
+      output: SubagentTool.Output,
+      options: { codemode: false },
+      execute: () => Effect.succeed({ output: { sessionID: "ses_1", status: "completed", output: "ok" }, content: [] }),
+    } as unknown as Effect.Success<ReturnType<Tool.Interface["list"]>>[number]
+
+    const bridge = createBridgeServer({
+      runEffect: (eff) => Effect.runPromise(eff),
+      toolService: { list: () => Effect.succeed([fakeTool]) } as unknown as Tool.Interface,
+      agentService: {
+        list: () =>
+          Effect.succeed([
+            {
+              ...Agent.Info.default(Agent.ID.make("gpu-worker")),
+              mode: "subagent",
+              description: "Runs GPU benchmarks",
+            },
+          ]),
+      } as unknown as Agent.Interface,
+      configDir: tmpDir,
+      homeDir: tmpDir,
+      dataDir: tmpDir,
+    })
+
+    try {
+      const lease = await bridge.acquireLease({
+        sessionID: "ses_test_remote_desc",
+        cwd: tmpDir,
+        home: tmpDir,
+        enableSubagent: true,
+      })
+      const list = await fetch(lease.mcpUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }).then((r) => r.json() as Promise<{ result: { tools: Array<{ name: string; description: string }> } }>)
+      const subTool = list.result.tools.find((t) => t.name === "subagent")
+      expect(subTool?.description).toContain("- gpu-worker: Runs GPU benchmarks [remote SSH: GPU-Box, dir: ~/training]")
+      lease.release()
+    } finally {
+      await bridge.close()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  afterEach(() => {
+    RemoteServer.clear()
+    SubagentRemote.clearRuns()
   })
 })
