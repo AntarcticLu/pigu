@@ -654,13 +654,17 @@ function initGuideDeck() {
     "#2": 1,
     "#workbench-lab": 1,
     "#3": 2,
-    "#ssh-lab": 2,
+    "#multi-agent-lab": 2,
     "#4": 3,
-    "#ext-lab": 3,
+    "#vscode-lab": 3,
     "#5": 4,
-    "#mobile-lab": 4,
+    "#ssh-lab": 4,
     "#6": 5,
-    "#general-lab": 5,
+    "#ext-lab": 5,
+    "#7": 6,
+    "#mobile-lab": 6,
+    "#8": 7,
+    "#general-lab": 7,
   }
 
   let current = hashMap[window.location.hash] ?? 0
@@ -756,6 +760,8 @@ function initGuideLab() {
     const effortPop = document.getElementById("wb-effort-pop")
     const modelBtn = document.getElementById("wb-model-btn")
     const effortBtn = document.getElementById("wb-effort-btn")
+    const wbModeBtn = document.getElementById("wb-mode-btn")
+    const wbModePop = document.getElementById("wb-mode-pop")
     const archSesBtn = document.getElementById("wb-hs-2")
     const archSesList = document.getElementById("wb-archived-ses-list")
     const archProjBtn = document.getElementById("wb-archived-proj-btn")
@@ -971,6 +977,7 @@ function initGuideLab() {
         if (showEffort) positionEffortPop()
       }
       if (pop5) pop5.hidden = step !== 5
+      if (wbModePop) wbModePop.hidden = true
       if (memModal) memModal.hidden = step !== 6
       const bellTip = document.getElementById("wb-bell-tip")
       if (bellTip) bellTip.hidden = step !== 7
@@ -1064,8 +1071,30 @@ function initGuideLab() {
       })
     })
 
+    if (wbModeBtn && wbModePop) {
+      wbModeBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        if (effortPop) effortPop.hidden = true
+        if (pop5) pop5.hidden = true
+        wbModePop.hidden = !wbModePop.hidden
+      })
+      document.querySelectorAll("[data-wb-pick-mode]").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation()
+          const picked = row.getAttribute("data-wb-pick-mode")
+          wbModePop.hidden = true
+          if (picked === "subagent" || picked === "swarm") {
+            const targetBtn = document.querySelector(`[data-ma-switch="${picked === "swarm" ? "team" : "subagent"}"]`)
+            if (targetBtn) targetBtn.click()
+            if (jumpToGuideStep) jumpToGuideStep(2)
+          }
+        })
+      })
+    }
+
     document.addEventListener("click", () => {
       closeCtxMenu()
+      if (wbModePop) wbModePop.hidden = true
     })
 
     document.querySelectorAll("[data-pick-model]").forEach((opt) => {
@@ -1220,7 +1249,521 @@ function initGuideLab() {
     syncSandboxBars()
   }
 
-  // Step 3: 1:1 Settings -> Models (Add SSH Server + Add API Provider + Hot Upgrade)
+  // Step 3: 1:1 Multi-Agent (SubAgent & Team)
+  const maStage = document.querySelector('[data-stage="multi-agent"]')
+  if (maStage) {
+    let maMode = "subagent"
+    let selectedSubNode = "gpu-test"
+    let subDetailExpanded = false
+    let selectedTeamMember = "backend"
+    let teamMerged = false
+
+    const maModeBtn = document.getElementById("ma-hs-mode")
+    const maModePop = document.getElementById("ma-mode-pop")
+    const maTeamHeader = document.getElementById("ma-team-header")
+    const maChatSub = document.getElementById("ma-chat-subagent")
+    const maChatTeam = document.getElementById("ma-chat-team")
+    const maPanelSub = document.getElementById("ma-panel-subagent")
+    const maPanelTeam = document.getElementById("ma-panel-team")
+    const maIcoSub = document.getElementById("ma-mode-ico-sub")
+    const maIcoTeam = document.getElementById("ma-mode-ico-team")
+    const maTabTitle = document.getElementById("ma-side-tab-title")
+    const maInputText = document.getElementById("ma-input-text")
+    const maMentionChips = document.getElementById("ma-mention-chips")
+
+    const SUB_NODES = {
+      supervisor: {
+        name: "Supervisor",
+        model: "codex / gpt-5.4 ▾",
+        effort: "High ▾",
+        hostZh: "",
+        hostEn: "",
+        descZh: "主代理（Main Agent）：负责拆解任务、调度子代理并汇总最终交付。",
+        descEn: "Main Agent: plans work, dispatches SubAgents, and synthesizes final output.",
+      },
+      explore: {
+        name: "explore",
+        model: "claude / claude-sonnet-4-6 ▾",
+        effort: "Medium ▾",
+        hostZh: "本机 · 只读",
+        hostEn: "Local · Read-only",
+        descZh: "只读代码检索专家：快速定位调用链、配置与竞态风险，不修改文件。",
+        descEn: "Read-only codebase explorer: traces call flows and race conditions without modifying files.",
+      },
+      "gpu-test": {
+        name: "gpu-test",
+        model: "codex / codex-mini ▾",
+        effort: "High ▾",
+        hostZh: "gpu-server · ~/ml-pipeline",
+        hostEn: "gpu-server · ~/ml-pipeline",
+        descZh: "在远程 gpu-server 运行集成与吞吐回归测试，仅汇报结论与失败堆栈。",
+        descEn: "Runs integration & throughput regression tests on remote gpu-server and reports pass/fail traces.",
+      },
+    }
+
+    const TEAM_MEMBERS = {
+      leader: {
+        name: "leader",
+        model: "codex / gpt-5.4 ▾",
+        hostZh: "本机 · 共享工作区",
+        hostEn: "Local · Shared",
+        hostClass: "v2-proj-pill local",
+        statusZh: "统筹中",
+        statusEn: "Leading",
+        worktree: false,
+      },
+      backend: {
+        name: "backend",
+        model: "claude / claude-opus-4-6 ▾",
+        hostZh: "本机 · 独立 Worktree",
+        hostEn: "Local · Worktree",
+        hostClass: "v2-proj-pill local",
+        statusZh: "已就绪",
+        statusEn: "Idle",
+        worktree: true,
+      },
+      "gpu-test": {
+        name: "gpu-test",
+        model: "antigravity / gemini-3.1-pro ▾",
+        hostZh: "gpu-server · ~/ml-pipeline",
+        hostEn: "gpu-server · ~/ml-pipeline",
+        hostClass: "v2-proj-pill ssh",
+        statusZh: "已就绪",
+        statusEn: "Idle",
+        worktree: false,
+      },
+    }
+
+    const renderSubInspector = () => {
+      const data = SUB_NODES[selectedSubNode] || SUB_NODES["gpu-test"]
+      const isZh = currentLang() === "zh"
+      const nameEl = document.getElementById("sub-insp-name")
+      const modelEl = document.getElementById("sub-insp-model")
+      const effortEl = document.getElementById("sub-insp-effort")
+      const targetRow = document.getElementById("sub-insp-target-row")
+      const hostEl = document.getElementById("sub-insp-host")
+      const descEl = document.getElementById("sub-insp-desc")
+      const toggleBtn = document.getElementById("sub-detail-toggle")
+      const extraEl = document.getElementById("sub-insp-extra")
+
+      if (nameEl) nameEl.textContent = data.name
+      if (modelEl) modelEl.textContent = data.model
+      if (effortEl) effortEl.textContent = data.effort
+      if (targetRow) targetRow.hidden = !data.hostEn
+      if (hostEl && data.hostEn) {
+        hostEl.textContent = isZh ? data.hostZh : data.hostEn
+        hostEl.className = selectedSubNode === "gpu-test" ? "v2-proj-pill ssh" : "v2-proj-pill local"
+      }
+      if (descEl) descEl.textContent = isZh ? data.descZh : data.descEn
+      if (toggleBtn) {
+        toggleBtn.hidden = selectedSubNode === "supervisor"
+        toggleBtn.textContent = isZh
+          ? subDetailExpanded
+            ? "详情 ▴"
+            : "详情 ▾"
+          : subDetailExpanded
+            ? "Details ▴"
+            : "Details ▾"
+      }
+      if (extraEl) extraEl.hidden = selectedSubNode === "supervisor" || !subDetailExpanded
+
+      maStage.querySelectorAll("[data-sub-node]").forEach((card) => {
+        card.classList.toggle("selected", card.getAttribute("data-sub-node") === selectedSubNode)
+      })
+    }
+
+    const renderTeamInspector = () => {
+      const data = TEAM_MEMBERS[selectedTeamMember] || TEAM_MEMBERS.backend
+      const isZh = currentLang() === "zh"
+      const nameEl = document.getElementById("team-insp-name")
+      const statusEl = document.getElementById("team-insp-status")
+      const modelEl = document.getElementById("team-insp-model")
+      const hostEl = document.getElementById("team-insp-host")
+      const wtEl = document.getElementById("team-wt-actions")
+      const mergeBtn = document.getElementById("team-merge-btn")
+
+      if (nameEl) nameEl.textContent = data.name
+      if (statusEl) statusEl.textContent = isZh ? data.statusZh : data.statusEn
+      if (modelEl) modelEl.textContent = data.model
+      if (hostEl) {
+        hostEl.textContent = isZh ? data.hostZh : data.hostEn
+        hostEl.className = data.hostClass
+      }
+      if (wtEl) wtEl.hidden = !data.worktree
+      if (mergeBtn) {
+        mergeBtn.textContent = teamMerged
+          ? isZh
+            ? "已合并 ✓"
+            : "Merged ✓"
+          : isZh
+            ? "合并回主工作区"
+            : "Merge Worktree"
+      }
+
+      maStage.querySelectorAll("[data-team-member]").forEach((card) => {
+        card.classList.toggle("selected", card.getAttribute("data-team-member") === selectedTeamMember)
+      })
+    }
+
+    const syncMaCopy = () => {
+      const isZh = currentLang() === "zh"
+      if (maInputText) {
+        const mentioned = maInputText.dataset.mentioned
+        if (mentioned) {
+          maInputText.textContent = isZh
+            ? `${mentioned} 帮我补充边界用例并重新验证`
+            : `${mentioned} add edge-case tests and re-verify`
+        } else {
+          maInputText.textContent =
+            maMode === "team"
+              ? isZh
+                ? "输入消息，或直接 @"
+                : "Message team, or @"
+              : isZh
+                ? "直接对话，或让主代理创建新的 SubAgent…"
+                : "Ask Main Agent, or create a new SubAgent via chat…"
+        }
+      }
+      renderSubInspector()
+      renderTeamInspector()
+    }
+
+    const setMaMode = (next) => {
+      maMode = next === "team" ? "team" : "subagent"
+      const isTeam = maMode === "team"
+
+      document.querySelectorAll("[data-ma-switch]").forEach((btn) => {
+        const match = btn.getAttribute("data-ma-switch") === maMode
+        if (btn.classList.contains("v2-mode-pill-btn")) btn.classList.toggle("active", match)
+        if (btn.classList.contains("v2-ses-row")) btn.classList.toggle("selected", match)
+      })
+
+      if (maTeamHeader) maTeamHeader.hidden = !isTeam
+      if (maChatSub) maChatSub.hidden = isTeam
+      if (maChatTeam) maChatTeam.hidden = !isTeam
+      if (maPanelSub) maPanelSub.hidden = isTeam
+      if (maPanelTeam) maPanelTeam.hidden = !isTeam
+      if (maIcoSub) maIcoSub.toggleAttribute("hidden", isTeam)
+      if (maIcoTeam) maIcoTeam.toggleAttribute("hidden", !isTeam)
+      if (maTabTitle) maTabTitle.textContent = isTeam ? "Team" : "SubAgent"
+      if (maMentionChips) maMentionChips.hidden = !isTeam
+      if (maInputText) delete maInputText.dataset.mentioned
+
+      maStage.querySelectorAll("[data-ma-pick]").forEach((row) => {
+        const picked = row.getAttribute("data-ma-pick")
+        const match = picked === maMode
+        row.classList.toggle("selected", match)
+        const chk = row.querySelector(".ma-pick-chk")
+        if (chk) chk.textContent = match ? "✓" : ""
+      })
+
+      const note2 = maStage.querySelector('.callout-note[data-ma-focus="2"]')
+      const note3 = maStage.querySelector('.callout-note[data-ma-focus="3"]')
+      const note4 = maStage.querySelector('.callout-note[data-ma-focus="4"]')
+      if (note2) note2.setAttribute("data-arrow-to", isTeam ? "ma-hs-chat-team" : "ma-hs-chat")
+      if (note3) note3.setAttribute("data-arrow-to", isTeam ? "ma-hs-cards-team" : "ma-hs-cards")
+      if (note4) note4.setAttribute("data-arrow-to", isTeam ? "ma-hs-inspector-team" : "ma-hs-inspector")
+
+      syncMaCopy()
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    const setMaFocus = (idx) => {
+      maStage.querySelectorAll("[data-ma-focus]").forEach((el) => {
+        el.classList.toggle("active", Number(el.getAttribute("data-ma-focus")) === idx)
+      })
+      if (maModePop) maModePop.hidden = true
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    document.querySelectorAll("[data-ma-switch]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setMaMode(btn.getAttribute("data-ma-switch") || "subagent")
+      })
+    })
+
+    if (maModeBtn && maModePop) {
+      maModeBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        setMaFocus(1)
+        maModePop.hidden = !maModePop.hidden
+      })
+      maStage.querySelectorAll("[data-ma-pick]").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          e.stopPropagation()
+          const picked = row.getAttribute("data-ma-pick")
+          maModePop.hidden = true
+          if (picked === "single") {
+            if (jumpToGuideStep) jumpToGuideStep(1)
+            return
+          }
+          setMaMode(picked || "subagent")
+        })
+      })
+      document.addEventListener("click", () => {
+        maModePop.hidden = true
+      })
+    }
+
+    maStage.querySelectorAll("[data-ma-focus]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (el.id === "ma-hs-mode") return
+        setMaFocus(Number(el.getAttribute("data-ma-focus")))
+      })
+    })
+
+    maStage.querySelectorAll("[data-sub-node]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        e.stopPropagation()
+        selectedSubNode = card.getAttribute("data-sub-node") || "gpu-test"
+        subDetailExpanded = false
+        renderSubInspector()
+        setMaFocus(3)
+      })
+    })
+
+    const subDetailToggle = document.getElementById("sub-detail-toggle")
+    if (subDetailToggle) {
+      subDetailToggle.addEventListener("click", (e) => {
+        e.stopPropagation()
+        subDetailExpanded = !subDetailExpanded
+        renderSubInspector()
+        setMaFocus(4)
+      })
+    }
+
+    maStage.querySelectorAll("[data-team-member]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        e.stopPropagation()
+        selectedTeamMember = card.getAttribute("data-team-member") || "backend"
+        renderTeamInspector()
+        setMaFocus(3)
+      })
+    })
+
+    maStage.querySelectorAll("[data-team-tab]").forEach((tab) => {
+      tab.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const target = tab.getAttribute("data-team-tab") || "member"
+        maStage.querySelectorAll("[data-team-tab]").forEach((t) => t.classList.toggle("active", t === tab))
+        ;["member", "tasks", "details"].forEach((name) => {
+          const pane = document.getElementById(`team-pane-${name}`)
+          if (pane) pane.hidden = name !== target
+        })
+        setMaFocus(4)
+      })
+    })
+
+    const teamMergeBtn = document.getElementById("team-merge-btn")
+    if (teamMergeBtn) {
+      teamMergeBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        teamMerged = !teamMerged
+        renderTeamInspector()
+      })
+    }
+
+    maStage.querySelectorAll("[data-ma-mention]").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const tag = chip.getAttribute("data-ma-mention") || "@backend"
+        if (maInputText) {
+          maInputText.dataset.mentioned = tag
+          syncMaCopy()
+        }
+        setMaFocus(2)
+      })
+    })
+
+    onLangChange(syncMaCopy)
+    setMaMode("subagent")
+  }
+
+  // Step 4: 1:1 Embedded Multi-Device VS Code & Files Browser
+  const vscStage = document.querySelector('[data-stage="vscode"]')
+  if (vscStage) {
+    let activeVscFile = "hello.py"
+
+    const VSC_FILES = {
+      "hello.py": {
+        lang: "Ln 8, Col 38 · Python",
+        syncZh: "AI 感知：hello.py · L8 · zsh ✓",
+        syncEn: "AI context: hello.py · L8 · zsh ✓",
+        html: [
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span><span style="color:var(--blue)">def</span> <span style="color:var(--amber)">greet</span>(name: str) -&gt; str:</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">2</span><span>    <span style="color:var(--pill-pigu-fg)">return</span> <span style="color:var(--emerald)">f"Hello from Pigu, {name}!"</span></span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">3</span><span></span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">4</span><span><span style="color:var(--pill-pigu-fg)">if</span> __name__ == <span style="color:var(--emerald)">"__main__"</span>:</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">5</span><span>    print(greet(<span style="color:var(--emerald)">"World"</span>))</span></div>',
+          '<div class="v2-vsc-line hl"><span class="v2-vsc-ln">8</span><span style="color:var(--emerald)"># Saved via Cmd+S in Pigu VS Code!</span></div>',
+        ].join(""),
+      },
+      "server.ts": {
+        lang: "Ln 18, Col 24 · TypeScript",
+        syncZh: "AI 感知：server.ts · L18 · 已同步跳转",
+        syncEn: "AI context: server.ts · L18 · synced jump",
+        html: [
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">14</span><span><span style="color:var(--pill-pigu-fg)">export function</span> <span style="color:var(--amber)">startServer</span>(port: number) {</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">15</span><span>  <span style="color:var(--pill-pigu-fg)">return</span> Bun.serve({</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">16</span><span>    hostname: <span style="color:var(--emerald)">"127.0.0.1"</span>,</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">17</span><span>    port,</span></div>',
+          '<div class="v2-vsc-line hl"><span class="v2-vsc-ln">18</span><span>    fetch: (req) =&gt; handleTodos(req), <span style="color:var(--emerald)">// AI</span></span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">19</span><span>  })</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">20</span><span>}</span></div>',
+        ].join(""),
+      },
+      "demo.ipynb": {
+        lang: "Cell 1/2 · Jupyter Notebook",
+        syncZh: "AI 感知：demo.ipynb · Cell 1 · Python 3.12",
+        syncEn: "AI context: demo.ipynb · Cell 1 · Python 3.12",
+        html: [
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">[1]</span><span style="color:var(--blue)">import</span> pandas <span style="color:var(--pill-pigu-fg)">as</span> pd</div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln"></span><span>df = pd.read_csv(<span style="color:var(--emerald)">"metrics.csv"</span>)</span></div>',
+          '<div class="v2-vsc-line hl"><span class="v2-vsc-ln"></span><span>df.describe().round(<span style="color:var(--amber)">2</span>)</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">Out</span><span style="color:var(--emerald)">✓ 42 rows · latency p95 = 11.4 ms</span></div>',
+        ].join(""),
+      },
+      "index.html": {
+        lang: "Ln 18 · HTML",
+        syncZh: "AI 感知：index.html",
+        syncEn: "AI context: index.html",
+        html: [
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span>&lt;!<span style="color:var(--blue)">DOCTYPE</span> html&gt;</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">17</span><span><span style="color:var(--blue)">const</span> todos = [</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">18</span><span>  { id: 1, title: <span style="color:var(--emerald)">"Multi-Agent"</span>, done: true },</span></div>',
+          '<div class="v2-vsc-line"><span class="v2-vsc-ln">19</span><span>]</span></div>',
+        ].join(""),
+      },
+    }
+
+    const vscDocked = document.getElementById("vsc-local-docked")
+    const vscPopped = document.getElementById("vsc-local-popped")
+    const vscPopModal = document.getElementById("vsc-popout-modal")
+    const vscCodeEl = document.getElementById("vsc-local-code")
+    const vscLangEl = document.getElementById("vsc-local-lang")
+    const vscSyncEl = document.getElementById("vsc-sync-status")
+
+    const syncVscFileView = () => {
+      const spec = VSC_FILES[activeVscFile] || VSC_FILES["hello.py"]
+      if (vscCodeEl) vscCodeEl.innerHTML = spec.html
+      if (vscLangEl) vscLangEl.textContent = spec.lang
+      if (vscSyncEl) vscSyncEl.textContent = currentLang() === "zh" ? spec.syncZh : spec.syncEn
+      vscStage.querySelectorAll("[data-vsc-ed-file]").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-vsc-ed-file") === activeVscFile)
+      })
+    }
+
+    const switchVscTab = (tabName) => {
+      vscStage.querySelectorAll(".v2-pane-tab-btn[data-vsc-tab]").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-vsc-tab") === tabName)
+      })
+      ;["local", "ssh", "files", "newtab"].forEach((name) => {
+        const pane = document.getElementById(`vsc-pane-${name}`)
+        if (pane) pane.hidden = name !== tabName
+      })
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    const setVscPopout = (open, showModal = false) => {
+      if (vscDocked) vscDocked.hidden = open
+      if (vscPopped) vscPopped.hidden = !open
+      if (vscPopModal) vscPopModal.hidden = !(open && showModal)
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    const setVscFocus = (idx) => {
+      vscStage.querySelectorAll("[data-vsc-focus]").forEach((el) => {
+        el.classList.toggle("active", Number(el.getAttribute("data-vsc-focus")) === idx)
+      })
+      requestAnimationFrame(drawAllStageArrows)
+    }
+
+    vscStage.querySelectorAll("[data-vsc-tab]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        if (e.target.closest("#vsc-hs-popout")) return
+        const tab = btn.getAttribute("data-vsc-tab") || "local"
+        switchVscTab(tab)
+        setVscFocus(tab === "files" ? 4 : 3)
+      })
+    })
+
+    vscStage.querySelectorAll("[data-vsc-ed-file], [data-vsc-open-file]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        activeVscFile = btn.getAttribute("data-vsc-ed-file") || btn.getAttribute("data-vsc-open-file") || "hello.py"
+        switchVscTab("local")
+        setVscPopout(false, false)
+        syncVscFileView()
+        setVscFocus(1)
+      })
+    })
+
+    vscStage.querySelectorAll("[data-fb-file]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        const fname = btn.getAttribute("data-fb-file") || "server.ts"
+        vscStage.querySelectorAll("[data-fb-file]").forEach((b) => b.classList.toggle("active", b === btn))
+        const preview = document.getElementById("vsc-files-preview")
+        if (preview && VSC_FILES[fname]) preview.innerHTML = VSC_FILES[fname].html
+      })
+    })
+
+    const popoutBtn = document.getElementById("vsc-hs-popout")
+    if (popoutBtn) {
+      popoutBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        switchVscTab("local")
+        setVscPopout(true, true)
+        setVscFocus(2)
+      })
+    }
+
+    const showPopBtn = document.getElementById("vsc-show-popout-btn")
+    if (showPopBtn) {
+      showPopBtn.addEventListener("click", () => setVscPopout(true, true))
+    }
+
+    ;[document.getElementById("vsc-dock-back-btn"), document.getElementById("vsc-modal-dock")].forEach((btn) => {
+      if (!btn) return
+      btn.addEventListener("click", () => {
+        setVscPopout(false, false)
+        setVscFocus(3)
+      })
+    })
+
+    if (vscPopModal) {
+      vscPopModal.addEventListener("click", (e) => {
+        if (e.target === vscPopModal) setVscPopout(true, false)
+      })
+    }
+
+    vscStage.querySelectorAll(".callout-note[data-vsc-focus]").forEach((note) => {
+      note.addEventListener("click", () => {
+        const idx = Number(note.getAttribute("data-vsc-focus"))
+        setVscFocus(idx)
+        if (idx === 1) {
+          activeVscFile = "server.ts"
+          switchVscTab("local")
+          setVscPopout(false, false)
+          syncVscFileView()
+        } else if (idx === 2) {
+          switchVscTab("local")
+          setVscPopout(true, true)
+        } else if (idx === 3) {
+          setVscPopout(false, false)
+          switchVscTab("ssh")
+        } else if (idx === 4) {
+          setVscPopout(false, false)
+          switchVscTab("files")
+        }
+      })
+    })
+
+    onLangChange(syncVscFileView)
+    syncVscFileView()
+  }
+
+  // Step 5: 1:1 Settings -> Models (Add SSH Server + Add API Provider + Hot Upgrade)
   const sshModal = document.getElementById("ssh-modal")
   const provModal = document.getElementById("prov-modal")
   const sshUpgBtn = document.getElementById("ssh-hs-upg")

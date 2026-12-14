@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Guide — Pigu</title>
-  <meta name="description" content="Pigu 6-step interactive guide: cross-platform install, 1:1 desktop workbench, models &amp; SSH/API providers, extensions (MCP, plugins, skills, multimodal), QR mobile remote control, and general settings." />
+  <meta name="description" content="Pigu v1.1.0 8-step interactive guide: cross-platform install, 1:1 desktop workbench, Multi-Agent (SubAgent &amp; Team), embedded multi-device VS Code &amp; Files, models &amp; SSH/API, extensions, QR mobile remote control, and general settings." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -25,16 +25,18 @@
 
         <span class="topbar-sep" aria-hidden="true"></span>
 
-        <div class="ghost-tabs" role="tablist" aria-label="Guide Steps" data-zh-aria="教程步骤切换">
+        <div class="ghost-tabs guide-tabs" role="tablist" aria-label="Guide Steps" data-zh-aria="教程步骤切换">
           <button type="button" class="ghost-tab active" data-guide-step="0"><span class="step-idx mono">1</span><span data-zh="安装">Install</span></button>
           <button type="button" class="ghost-tab" data-guide-step="1"><span class="step-idx mono">2</span><span data-zh="工作台">Workbench</span></button>
-          <button type="button" class="ghost-tab" data-guide-step="2"><span class="step-idx mono">3</span><span data-zh="模型">Models</span></button>
-          <button type="button" class="ghost-tab" data-guide-step="3"><span class="step-idx mono">4</span><span data-zh="拓展">Extensions</span></button>
-          <button type="button" class="ghost-tab" data-guide-step="4"><span class="step-idx mono">5</span><span data-zh="手机端">Mobile</span></button>
-          <button type="button" class="ghost-tab" data-guide-step="5"><span class="step-idx mono">6</span><span data-zh="通用">General</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="2"><span class="step-idx mono">3</span><span data-zh="多智能体">Multi-Agent</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="3"><span class="step-idx mono">4</span><span>VS Code</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="4"><span class="step-idx mono">5</span><span data-zh="模型">Models</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="5"><span class="step-idx mono">6</span><span data-zh="拓展">Extensions</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="6"><span class="step-idx mono">7</span><span data-zh="手机端">Mobile</span></button>
+          <button type="button" class="ghost-tab" data-guide-step="7"><span class="step-idx mono">8</span><span data-zh="通用">General</span></button>
         </div>
 
-        <span id="guide-counter" class="top-meta mono">01 / 06</span>
+        <span id="guide-counter" class="top-meta mono">01 / 08</span>
       </div>
 
       <div class="topbar-right">
@@ -47,7 +49,7 @@
           <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
           </svg>
-          <span id="gh-stars">271</span>
+          <span id="gh-stars">448</span>
         </a>
 
         <button type="button" id="lang-toggle" class="ghost-action" aria-label="Switch language">
@@ -153,8 +155,8 @@
                 </div>
 
                 <div class="callout-note active" data-wb-step="3" data-arrow-to="wb-hs-3" data-arrow-anchor="bottom">
-                  <div class="callout-title" data-zh="模型切换与思考程度">Model Switcher &amp; Thinking Effort</div>
-                  <div class="callout-desc" data-zh="点击左下角模型名热切 CLI / API，紧邻右侧切换思考程度（默认 / Low / Medium / High / Xhigh）">Hot-swap CLI / API models at bottom-left, and set thinking effort right next to it (Default / Low / Medium / High / Xhigh)</div>
+                  <div class="callout-title" data-zh="协作模式 · 模型与思考程度">Mode · Model &amp; Thinking Effort</div>
+                  <div class="callout-desc" data-zh="左下角点击图标可切 Agent / SubAgent / Team（右侧自动展开对应面板）；单代理下热切模型与思考档位">Switch Agent / SubAgent / Team via the mode icon at bottom-left, or hot-swap CLI / API models and thinking effort</div>
                 </div>
               </div>
 
@@ -369,6 +371,31 @@
                         </div>
                       </div>
 
+                      <!-- Collaboration Mode Popover (collaboration-mode.tsx:179-231) -->
+                      <div id="wb-mode-pop" class="v2-floating-menu v2-mode-menu" hidden>
+                        <div class="v2-menu-row selected" data-wb-pick-mode="single">
+                          <span style="display:inline-flex;align-items:center;gap:7px">
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="2.1" r="0.9" fill="currentColor" /><path d="M8 3V4.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" /><rect x="2.75" y="4.8" width="10.5" height="8.4" rx="2.2" stroke="currentColor" stroke-width="1.25" /><circle cx="6.05" cy="8.5" r="0.95" fill="currentColor" /><circle cx="9.95" cy="8.5" r="0.95" fill="currentColor" /><path d="M6.2 11.1H9.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+                            <span>Agent</span>
+                          </span>
+                          <span style="color:var(--primary)">✓</span>
+                        </div>
+                        <div class="v2-menu-row" data-wb-pick-mode="subagent">
+                          <span style="display:inline-flex;align-items:center;gap:7px">
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style="color:var(--primary)"><rect x="5.75" y="1.75" width="4.5" height="3.6" rx="0.85" stroke="currentColor" stroke-width="1.25" /><path d="M8 5.35V8M3 8H13M3 8V10.45M8 8V10.45M13 8V10.45" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /><rect x="1.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /><rect x="6.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /><rect x="11.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /></svg>
+                            <span>SubAgent</span>
+                          </span>
+                          <span style="font-size:10px;color:var(--v2-text-faint)">→</span>
+                        </div>
+                        <div class="v2-menu-row" data-wb-pick-mode="swarm">
+                          <span style="display:inline-flex;align-items:center;gap:7px">
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style="color:var(--primary)"><path d="M5.55 3.65H10.45M5.55 12.35H10.45M3.65 5.55V10.45M12.35 5.55V10.45M5.3 5.3L10.7 10.7M10.7 5.3L5.3 10.7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" /><rect x="1.75" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="1.75" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /></svg>
+                            <span>Team</span>
+                          </span>
+                          <span style="font-size:10px;color:var(--v2-text-faint)">→</span>
+                        </div>
+                      </div>
+
                       <!-- Thinking Effort Popover (editor.tsx:1134 ComposerEditorSelect Menu.RadioGroup) -->
                       <div id="wb-effort-pop" class="v2-floating-menu v2-effort-menu" hidden>
                         <div class="v2-menu-row" data-pick-effort="Default"><span data-zh="默认">Default</span><span class="effort-chk"></span></div>
@@ -392,6 +419,18 @@
                                 <path d="M8 2.88867V13.1109M2.88867 8H13.1109" stroke="currentColor" stroke-linejoin="round" />
                               </svg>
                             </span>
+                            <!-- ComposerCollaborationControl (Agent / SubAgent / Team) -->
+                            <button type="button" id="wb-mode-btn" class="v2-icon-btn" title="Agent (click to switch SubAgent / Team)" data-zh-title="Agent（点击切换 SubAgent / Team）">
+                              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                <circle cx="8" cy="2.1" r="0.9" fill="currentColor" />
+                                <path d="M8 3V4.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                                <rect x="2.75" y="4.8" width="10.5" height="8.4" rx="2.2" stroke="currentColor" stroke-width="1.25" />
+                                <path d="M1.4 8.1V9.9M14.6 8.1V9.9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                                <circle cx="6.05" cy="8.5" r="0.95" fill="currentColor" />
+                                <circle cx="9.95" cy="8.5" r="0.95" fill="currentColor" />
+                                <path d="M6.2 11.1H9.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                              </svg>
+                            </button>
                             <!-- Hotspot 3: Exact ComposerModelControl + Variant/Thinking Effort -->
                             <div id="wb-hs-3" class="v2-model-effort-group hl-target active" data-wb-step="3">
                               <button type="button" id="wb-model-btn" class="v2-ghost-chip" style="min-width:0;flex-shrink:1" title="Select model" data-zh-title="选择模型">
@@ -617,10 +656,570 @@
         </section>
 
         <!-- =========================================================
-             STEP 3: 1:1 AUTHENTIC SETTINGS -> MODELS (models.tsx + providers.tsx)
+             STEP 3: 1:1 MULTI-AGENT (SubAgent & Team) — NEW IN v1.1.0
+             (collaboration-mode.tsx + subagent/panel.tsx + swarm/panel.tsx)
+             ========================================================= -->
+        <section class="h-pane" aria-label="Step 3: Multi-Agent (SubAgent &amp; Team)" data-zh-aria="第 3 步：多智能体（SubAgent 与 Team）">
+          <div class="h-pane-inner">
+            <div class="stage-caption">
+              <h1 data-zh="多智能体协同（SubAgent &amp; Team）">Multi-Agent Collaboration (SubAgent &amp; Team)</h1>
+              <span class="v2-mode-pill-bar" role="tablist" aria-label="Multi-Agent Mode">
+                <button type="button" class="v2-mode-pill-btn active" data-ma-switch="subagent">SubAgent</button>
+                <button type="button" class="v2-mode-pill-btn" data-ma-switch="team">Team</button>
+              </span>
+              <span data-zh="切换模式后左侧隐藏模型下拉，右侧自动展开拓扑与检视面板；点击任意节点即可实时交互">Switching hides the left model picker and opens the right topology &amp; inspector — click any card to interact</span>
+            </div>
+
+            <div class="annotated-stage" data-stage="multi-agent">
+              <svg class="arrow-layer" aria-hidden="true"></svg>
+
+              <!-- Left Callouts -->
+              <div class="callout-col left" style="padding:36px 0 14px">
+                <div class="callout-note" data-ma-focus="2" data-arrow-to="ma-hs-chat">
+                  <div class="callout-title" data-zh="左侧统一对话与 @ 唤醒">Unified Chat &amp; @ Routing</div>
+                  <div class="callout-desc" data-zh="SubAgent 下对话式创建/编辑子代理；Team 下所有成员在共享群聊发言，@成员 直达唤醒任意节点">Create/edit SubAgents via chat; in Team mode every member speaks in one group thread and @member wakes any worker directly</div>
+                </div>
+
+                <div class="callout-note active" data-ma-focus="1" data-arrow-to="ma-hs-mode" data-arrow-anchor="bottom">
+                  <div class="callout-kicker" data-zh="v1.1.0 新入口">New in v1.1.0</div>
+                  <div class="callout-title" data-zh="输入框模式切换器">Composer Mode Switcher</div>
+                  <div class="callout-desc" data-zh="点击左下角图标在 Agent / SubAgent / Team 间切换；进入多智能体后自动隐藏单模型选择框">Click bottom-left icon to switch Agent / SubAgent / Team — automatically hides the single-model dropdown</div>
+                </div>
+              </div>
+
+              <!-- Center: 1:1 Multi-Agent Desktop Window -->
+              <div class="pigu-shell compact-sidebar">
+                <aside class="pigu-vsidebar">
+                  <div class="pigu-vsb-head">
+                    <div class="pigu-traffic"><i></i><i></i><i></i></div>
+                    <span class="v2-icon-btn">
+                      <svg width="16" height="16" viewBox="0 0 20 20" fill="none"><path d="M2.91732 2.91602L7.91732 2.91602L7.91732 17.0827H2.91732L2.91732 2.91602Z" fill="currentColor" /><path d="M2.91732 2.91602L17.084 2.91602M2.91732 2.91602L2.91732 17.0827M17.084 2.91602L17.084 17.0827M17.084 17.0827L2.91732 17.0827M7.91732 17.0827L7.91732 2.91602" stroke="currentColor" stroke-linecap="square" /></svg>
+                    </span>
+                  </div>
+                  <div class="pigu-vsb-actions">
+                    <div class="pigu-vsb-act"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M7.99998 1.3335L14 4.66683V11.3335L7.99998 14.6668L2 11.3335V4.66683L7.99998 1.3335Z" stroke="currentColor" /><path d="M9.99998 8.00016C9.99998 9.10476 9.10458 10.0002 7.99998 10.0002C6.89538 10.0002 5.99998 9.10476 5.99998 8.00016C5.99998 6.89556 6.89538 6.00016 7.99998 6.00016C9.10458 6.00016 9.99998 6.89556 9.99998 8.00016Z" stroke="currentColor" /></svg><span data-zh="设置">Settings</span></div>
+                    <div class="pigu-vsb-act"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M14 14L10.3454 10.3454M6.88889 11.7778C9.58889 11.7778 11.7778 9.58889 11.7778 6.88889C11.7778 4.18889 9.58889 2 6.88889 2C4.18889 2 2 4.18889 2 6.88889C2 9.58889 4.18889 11.7778 6.88889 11.7778Z" stroke="currentColor" /></svg><span data-zh="搜索会话">Search sessions</span></div>
+                  </div>
+                  <div class="pigu-vsb-sec-head">
+                    <span style="display:inline-flex;align-items:center;gap:4px"><span data-zh="项目">Projects</span><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M5.37624 6.75194C5.18184 6.41861 5.42224 6 5.80814 6H10.1921C10.578 6 10.8184 6.41861 10.624 6.75194L8.43203 10.5096C8.23909 10.8404 7.76119 10.8404 7.56825 10.5096L5.37624 6.75194Z" fill="currentColor" /></svg></span>
+                    <span style="color:var(--v2-icon-muted)">+</span>
+                  </div>
+                  <div class="pigu-vsb-tree">
+                    <div class="v2-proj-row">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--v2-icon-muted);flex-shrink:0"><path d="M1.33337 2V13.3333H14.6667V4H8.66671L6.66671 2H1.33337Z" stroke="currentColor" stroke-linecap="square" /></svg>
+                      <span class="v2-proj-name">pigu-team-demo</span>
+                      <span class="v2-proj-pill local" data-zh="本地">Local</span>
+                    </div>
+                    <div class="v2-ses-row" data-ma-switch="subagent" id="ma-ses-sub">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-zh="多子代理架构审计">Multi-SubAgent audit</span>
+                      <span class="v2-src-pill pigu">SubAgent</span>
+                    </div>
+                    <div class="v2-ses-row" data-ma-switch="team" id="ma-ses-team">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-zh="Team 协作演示">Team feature sprint</span>
+                      <span class="v2-src-pill codex">Team</span>
+                    </div>
+                    <div class="v2-proj-row" style="margin-top:4px">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--v2-icon-muted);flex-shrink:0"><path d="M1.33337 2V13.3333H14.6667V4H8.66671L6.66671 2H1.33337Z" stroke="currentColor" stroke-linecap="square" /></svg>
+                      <span class="v2-proj-name">ml-pipeline</span>
+                      <span class="v2-proj-pill ssh">gpu-server</span>
+                    </div>
+                  </div>
+                </aside>
+
+                <div class="pigu-main with-side">
+                  <!-- Left Chat Column -->
+                  <div class="pigu-session-frame">
+                    <!-- Team Header (visible only in Team mode) -->
+                    <div id="ma-team-header" class="v2-team-head" hidden>
+                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style="color:var(--primary);flex-shrink:0"><path d="M5.55 3.65H10.45M5.55 12.35H10.45M3.65 5.55V10.45M12.35 5.55V10.45M5.3 5.3L10.7 10.7M10.7 5.3L5.3 10.7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" /><rect x="1.75" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="1.75" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /></svg>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-zh="Team 协作演示（前后端 + SSH）">Team Sprint (Local + SSH)</span>
+                      <span class="v2-badge ver" data-zh="3 位成员">3 members</span>
+                    </div>
+
+                    <!-- SubAgent Chat Timeline -->
+                    <div id="ma-chat-subagent" class="pigu-timeline" style="padding:18px 14px 8px;gap:8px">
+                      <div class="v2-user-turn">
+                        <div class="v2-user-bubble" style="font-size:12px" data-zh="帮我用 @explore 梳理鉴权链路，并派 @gpu-test 在 gpu-server 跑完回归。">Have @explore trace auth flow and dispatch @gpu-test on gpu-server for regression.</div>
+                      </div>
+                      <div id="ma-hs-chat" class="v2-team-bubble hl-target" data-ma-focus="2">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+                          <strong style="font-size:11.5px">Supervisor</strong>
+                          <span class="v2-badge ok" data-zh="2 个子代理已完成">2 SubAgents done</span>
+                        </div>
+                        <div style="font-size:11.5px;color:var(--v2-text-muted);line-height:1.5" data-zh="• <code>@explore</code>（Claude）已定位 token 刷新竞态<br/>• <code>@gpu-test</code>（SSH · gpu-server）回归 42/42 通过<br/>在对话里直接说「新增一个 reviewer 子代理」即可自动生成 <code>.opencode/agents/reviewer.md</code>。">• <code>@explore</code> (Claude) isolated the token refresh race<br/>• <code>@gpu-test</code> (SSH · gpu-server) passed 42/42 tests<br/>Say “add a reviewer subagent” right here to author <code>.opencode/agents/reviewer.md</code> automatically.</div>
+                      </div>
+                    </div>
+
+                    <!-- Team Group Chat Timeline -->
+                    <div id="ma-chat-team" class="pigu-timeline" style="padding:10px 14px 8px;gap:7px" hidden>
+                      <div class="v2-team-bubble">
+                        <div class="v2-team-speaker"><span class="speaker-dot"></span><strong>backend</strong><span>→ @leader</span></div>
+                        <div data-zh="已在独立 Worktree 实现 <code>/api/todos</code>，单元测试全绿（+64 -4）。">Implemented <code>/api/todos</code> in isolated Worktree, tests green (+64 -4).</div>
+                      </div>
+                      <div class="v2-team-bubble">
+                        <div class="v2-team-speaker"><span class="speaker-dot ssh"></span><strong>gpu-test</strong><span class="v2-proj-pill ssh">gpu-server</span><span>→ @leader</span></div>
+                        <div data-zh="远端 GPU 回归套件 42/42 全部通过，无性能回退。">Remote GPU regression suite passed 42/42 with zero regressions.</div>
+                      </div>
+                      <div id="ma-hs-chat-team" class="v2-team-bubble hl-target" data-ma-focus="2" style="border-color:var(--primary-border)">
+                        <div class="v2-team-speaker"><span class="speaker-dot leader"></span><strong>leader</strong></div>
+                        <div data-zh="两端已验收通过；右侧可查看 Diff 并一键合并，或在下方直接 @ 任意成员追加指令。">Both verified — inspect Diff &amp; merge on the right, or @mention any member directly below.</div>
+                      </div>
+                    </div>
+
+                    <!-- Composer (Left model selector hidden in SubAgent & Team!) -->
+                    <div class="pigu-composer-dock" style="padding:0 10px 10px">
+                      <div id="ma-mode-pop" class="v2-floating-menu v2-mode-menu" hidden>
+                        <div class="v2-menu-row" data-ma-pick="single">
+                          <span>Agent</span>
+                          <span style="font-size:10px;color:var(--v2-text-faint)" data-zh="切回单代理">Single</span>
+                        </div>
+                        <div class="v2-menu-row selected" data-ma-pick="subagent">
+                          <span>SubAgent</span>
+                          <span class="ma-pick-chk" style="color:var(--primary)">✓</span>
+                        </div>
+                        <div class="v2-menu-row" data-ma-pick="team">
+                          <span>Team</span>
+                          <span class="ma-pick-chk" style="color:var(--primary)"></span>
+                        </div>
+                      </div>
+
+                      <div class="v2-composer">
+                        <div class="v2-composer-editor" style="padding:9px 11px 4px;font-size:11.5px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                          <span id="ma-input-text">Ask Main Agent, or create a new SubAgent via chat…</span>
+                          <span id="ma-mention-chips" style="display:inline-flex;gap:4px" hidden>
+                            <button type="button" class="v2-mention-chip mono" data-ma-mention="@backend">@backend</button>
+                            <button type="button" class="v2-mention-chip mono" data-ma-mention="@gpu-test">@gpu-test</button>
+                          </span>
+                        </div>
+                        <div class="v2-composer-bar" style="height:34px;padding:0 7px 2px">
+                          <div style="display:flex;align-items:center;gap:3px">
+                            <span class="v2-icon-btn" style="width:24px;height:24px">+</span>
+                            <!-- Hotspot 1: Collaboration mode button (model selector intentionally hidden!) -->
+                            <button type="button" id="ma-hs-mode" class="v2-icon-btn hl-target active" data-ma-focus="1" style="width:24px;height:24px;color:var(--primary)" title="Switch SubAgent / Team" data-zh-title="切换 SubAgent / Team">
+                              <svg id="ma-mode-ico-sub" width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5.75" y="1.75" width="4.5" height="3.6" rx="0.85" stroke="currentColor" stroke-width="1.25" /><path d="M8 5.35V8M3 8H13M3 8V10.45M8 8V10.45M13 8V10.45" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /><rect x="1.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /><rect x="6.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /><rect x="11.35" y="10.45" width="3.3" height="3.3" rx="0.7" stroke="currentColor" stroke-width="1.2" /></svg>
+                              <svg id="ma-mode-ico-team" width="15" height="15" viewBox="0 0 16 16" fill="none" hidden><path d="M5.55 3.65H10.45M5.55 12.35H10.45M3.65 5.55V10.45M12.35 5.55V10.45M5.3 5.3L10.7 10.7M10.7 5.3L5.3 10.7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" /><rect x="1.75" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="1.75" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="1.75" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /><rect x="10.45" y="10.45" width="3.8" height="3.8" rx="0.8" stroke="currentColor" stroke-width="1.2" /></svg>
+                            </button>
+                          </div>
+                          <span class="v2-submit-btn" style="width:24px;height:24px" aria-hidden="true">
+                            <svg width="12" height="12" viewBox="0 0 20 20" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M9.99991 2.24121L16.0921 8.33343L15.2083 9.21731L10.6249 4.63397V17.5001H9.37492V4.63398L4.7916 9.21731L3.90771 8.33343L9.99991 2.24121Z" fill="currentColor" /></svg>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Right Side Panel: 1:1 SubAgent / Team Visual Inspector -->
+                  <aside class="pigu-side-region wide-ma">
+                    <div class="pigu-pane-tabs" style="justify-content:space-between">
+                      <div style="display:flex;align-items:center;gap:4px">
+                        <span class="pigu-pane-tab" id="ma-side-tab-title">SubAgent</span>
+                        <span class="v2-icon-btn" style="width:22px;height:22px">+</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:2px">
+                        <span class="v2-icon-btn" style="width:22px;height:22px">
+                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.25C5.93 2.25 4.25 3.93 4.25 6V9.25L2.75 11V11.75H13.25V11L11.75 9.25V6C11.75 3.93 10.07 2.25 8 2.25Z" fill="currentColor" stroke="currentColor" stroke-linejoin="round" /></svg>
+                        </span>
+                      </div>
+                    </div>
+
+                    <!-- SUBAGENT PANEL BODY (1:1 subagent/panel.tsx) -->
+                    <div id="ma-panel-subagent" class="v2-ma-body">
+                      <div id="ma-hs-cards" class="hl-target" data-ma-focus="3" style="border-radius:10px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:2px">
+                        <!-- Centered Supervisor Card (no top-left icon, 3 rows) -->
+                        <button type="button" class="v2-ma-card" data-sub-node="supervisor">
+                          <div class="v2-ma-card-name"><span>Supervisor</span></div>
+                          <span class="v2-ma-card-model">gpt-5.4</span>
+                          <span class="v2-ma-card-effort">High</span>
+                        </button>
+
+                        <!-- Dashed Boundary: Main Agent above, Subagent below -->
+                        <div class="v2-ma-divider">
+                          <span class="v2-ma-divider-lbl">Main Agent</span>
+                          <div class="v2-ma-divider-line"></div>
+                          <span class="v2-ma-divider-lbl">Subagent</span>
+                        </div>
+
+                        <!-- Centered SubAgent Cards (no +, top-right × remove) -->
+                        <div class="v2-ma-cards-wrap">
+                          <div class="v2-ma-card" role="button" tabindex="0" data-sub-node="explore">
+                            <span class="v2-ma-card-x" title="Remove" data-zh-title="移除">×</span>
+                            <div class="v2-ma-card-name"><span>explore</span></div>
+                            <span class="v2-ma-card-model">claude-sonnet-4-6</span>
+                            <span class="v2-ma-card-effort">Medium</span>
+                          </div>
+                          <div class="v2-ma-card selected" role="button" tabindex="0" data-sub-node="gpu-test">
+                            <span class="v2-ma-card-x" title="Remove" data-zh-title="移除">×</span>
+                            <div class="v2-ma-card-name"><span>gpu-test</span><span class="v2-proj-pill ssh" style="font-size:8.5px;padding:1.5px 4px">SSH</span></div>
+                            <span class="v2-ma-card-model">codex-mini</span>
+                            <span class="v2-ma-card-effort">High</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Frameless Bottom Inspector (1:1 subagent/panel.tsx) -->
+                      <div id="ma-hs-inspector" class="v2-ma-inspector hl-target" data-ma-focus="4">
+                        <div style="display:flex;align-items:center;justify-content:space-between">
+                          <strong id="sub-insp-name" style="font-size:13px">gpu-test</strong>
+                          <button type="button" id="sub-detail-toggle" class="v2-btn ghost" style="height:22px;padding:0 6px;font-size:11px" data-zh="详情 ▾">Details ▾</button>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <span id="sub-insp-model" class="v2-select-btn" style="height:23px;font-size:11px">codex / codex-mini ▾</span>
+                          <span id="sub-insp-effort" class="v2-select-btn" style="height:23px;font-size:11px">High ▾</span>
+                        </div>
+                        <div id="sub-insp-target-row" class="v2-ma-kv">
+                          <span style="color:var(--v2-text-muted)" data-zh="执行设备">Host</span>
+                          <span id="sub-insp-host" class="v2-proj-pill ssh">gpu-server · ~/ml-pipeline</span>
+                        </div>
+                        <div id="sub-insp-desc" style="font-size:11px;color:var(--v2-text-muted);line-height:1.45" data-zh="在远程 gpu-server 运行集成与吞吐回归测试，仅汇报结论与失败堆栈。">Runs integration &amp; throughput regression tests on remote gpu-server and reports pass/fail traces.</div>
+                        <div id="sub-insp-extra" hidden style="padding-top:6px;border-top:0.5px solid var(--v2-border-muted);display:flex;flex-direction:column;gap:5px;font-size:10.5px;color:var(--v2-text-muted)">
+                          <div class="v2-ma-kv"><span data-zh="权限">Permissions</span><span class="v2-badge ok" data-zh="允许 读取 / 命令">Allow Read / Shell</span></div>
+                          <div class="v2-ma-kv"><span data-zh="步数上限">Max steps</span><span class="mono">20</span></div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- TEAM PANEL BODY (1:1 swarm/panel.tsx) -->
+                    <div id="ma-panel-team" class="v2-ma-body" hidden>
+                      <!-- Unified Flat Member Grid (no two layers, no + button) -->
+                      <div id="ma-hs-cards-team" class="v2-ma-cards-wrap hl-target" data-ma-focus="3" style="border-radius:10px;padding:2px">
+                        <button type="button" class="v2-ma-card" data-team-member="leader">
+                          <div class="v2-ma-card-name"><span>leader</span></div>
+                          <span class="v2-ma-card-model">gpt-5.4</span>
+                          <span class="v2-ma-card-effort">High</span>
+                        </button>
+                        <div class="v2-ma-card selected" role="button" tabindex="0" data-team-member="backend">
+                          <span class="v2-ma-card-x" title="Remove" data-zh-title="移除">×</span>
+                          <div class="v2-ma-card-name"><span>backend</span><span class="v2-badge ver" style="font-size:8.5px;padding:1px 4px">WT</span></div>
+                          <span class="v2-ma-card-model">claude-opus-4-6</span>
+                          <span class="v2-ma-card-effort">High</span>
+                        </div>
+                        <div class="v2-ma-card" role="button" tabindex="0" data-team-member="gpu-test">
+                          <span class="v2-ma-card-x" title="Remove" data-zh-title="移除">×</span>
+                          <div class="v2-ma-card-name"><span>gpu-test</span><span class="v2-proj-pill ssh" style="font-size:8.5px;padding:1.5px 4px">gpu</span></div>
+                          <span class="v2-ma-card-model">gemini-3.1-pro</span>
+                          <span class="v2-ma-card-effort">Default</span>
+                        </div>
+                      </div>
+
+                      <!-- Frameless 3-Tab Team Inspector (Member | Tasks | Details) -->
+                      <div id="ma-hs-inspector-team" class="v2-ma-inspector hl-target" data-ma-focus="4">
+                        <div class="v2-ma-tab-strip">
+                          <button type="button" class="v2-ma-tab active" data-team-tab="member" data-zh="成员">Member</button>
+                          <button type="button" class="v2-ma-tab" data-team-tab="tasks"><span data-zh="任务进度">Tasks</span><span class="v2-badge ver mono">3</span></button>
+                          <button type="button" class="v2-ma-tab" data-team-tab="details" data-zh="详情">Details</button>
+                        </div>
+
+                        <div id="team-pane-member" style="display:flex;flex-direction:column;gap:7px">
+                          <div style="display:flex;align-items:center;justify-content:space-between">
+                            <strong id="team-insp-name" style="font-size:12.5px">backend</strong>
+                            <span id="team-insp-status" class="v2-badge ok" data-zh="已就绪">Idle</span>
+                          </div>
+                          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                            <span id="team-insp-model" class="v2-select-btn" style="height:22px;font-size:10.5px">claude / claude-opus-4-6 ▾</span>
+                            <span id="team-insp-host" class="v2-proj-pill local" data-zh="本机 · Worktree">Local · Worktree</span>
+                          </div>
+                          <div id="team-wt-actions" style="display:flex;align-items:center;gap:5px">
+                            <span class="v2-badge mono" style="color:#49c970">+64 -4</span>
+                            <button type="button" id="team-merge-btn" class="v2-btn outline" style="height:22px;padding:0 7px;font-size:10.5px" data-zh="合并回主工作区">Merge Worktree</button>
+                          </div>
+                        </div>
+
+                        <div id="team-pane-tasks" hidden style="display:flex;flex-direction:column;gap:5px">
+                          <div class="v2-cat-row" style="min-height:26px;padding:4px 7px;border:0.5px solid var(--v2-border);border-radius:6px"><span style="font-size:11px" data-zh="实现 /api/todos 接口">Implement /api/todos API</span><span class="v2-badge ok" data-zh="已完成">Done</span></div>
+                          <div class="v2-cat-row" style="min-height:26px;padding:4px 7px;border:0.5px solid var(--v2-border);border-radius:6px"><span style="font-size:11px" data-zh="远端 GPU 回归测试">Remote GPU regression</span><span class="v2-badge ok" data-zh="已完成">Done</span></div>
+                          <div class="v2-cat-row" style="min-height:26px;padding:4px 7px;border:0.5px solid var(--v2-border);border-radius:6px"><span style="font-size:11px" data-zh="汇总并合并主工作区">Merge to main workspace</span><span class="v2-badge" data-zh="进行中">In progress</span></div>
+                        </div>
+
+                        <div id="team-pane-details" hidden style="display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--v2-text-muted)">
+                          <div class="v2-ma-kv"><span data-zh="Git 分支">Git branch</span><code class="mono">pigu/team-backend</code></div>
+                          <div class="v2-ma-kv"><span data-zh="变更文件">Changed files</span><code class="mono">server.ts</code></div>
+                          <div class="v2-ma-kv"><span data-zh="执行目录">Directory</span><code class="mono">.worktrees/backend</code></div>
+                        </div>
+                      </div>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+
+              <!-- Right Callouts -->
+              <div class="callout-col right" style="padding:26px 0 24px">
+                <div class="callout-note" data-ma-focus="3" data-arrow-to="ma-hs-cards">
+                  <div class="callout-title" data-zh="成员卡片与跨机 SSH 节点">Agent Cards &amp; SSH Nodes</div>
+                  <div class="callout-desc" data-zh="SubAgent 虚线分主从，Team 统一平铺展示；支持标记独立 Worktree（WT）与远端 SSH 节点，右上角 × 极简移除">SubAgent separates Main/Sub via a dashed line; Team uses a flat grid with WT &amp; SSH badges and top-right × remove</div>
+                </div>
+
+                <div class="callout-note" data-ma-focus="4" data-arrow-to="ma-hs-inspector">
+                  <div class="callout-title" data-zh="无框检视器与 Worktree 合并">Frameless Inspector &amp; Worktree</div>
+                  <div class="callout-desc" data-zh="点选任意成员配置模型、思考档位、执行设备与远端目录；Team 支持查看任务进度、详情与一键合并 Worktree">Click any card to set model, effort, host &amp; remote dir; in Team inspect tasks, details, and merge Git Worktrees</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =========================================================
+             STEP 4: 1:1 EMBEDDED MULTI-DEVICE VS CODE & FILES — NEW IN v1.1.0
+             (vscode/panel.tsx + file/panel.tsx + side-region.tsx)
+             ========================================================= -->
+        <section class="h-pane" aria-label="Step 4: Embedded VS Code &amp; Files Browser" data-zh-aria="第 4 步：右侧联动 VS Code 与文件浏览器">
+          <div class="h-pane-inner">
+            <div class="stage-caption">
+              <h1 data-zh="右侧原生联动 VS Code 与项目文件浏览器">Embedded Multi-Device VS Code &amp; Files Browser</h1>
+              <span data-zh="点击标签切换「VS Code · 本机 / SSH / 文件 / +」，点击 ↗ 体验独立弹窗三栏联动">Switch Local VS Code, SSH VS Code, Files &amp; Launcher tabs — click ↗ to preview the 3-pane popout window</span>
+            </div>
+
+            <div class="annotated-stage" data-stage="vscode">
+              <svg class="arrow-layer" aria-hidden="true"></svg>
+
+              <!-- Left Callouts -->
+              <div class="callout-col left" style="padding:28px 0 36px">
+                <div class="callout-note active" data-vsc-focus="1" data-arrow-to="vsc-hs-ai">
+                  <div class="callout-kicker" data-zh="双向协同">2-Way Sync</div>
+                  <div class="callout-title" data-zh="AI 双向感知与文件直达">AI Awareness &amp; File Routing</div>
+                  <div class="callout-desc" data-zh="对话中点击代码或 Notebook 路径直接定位至右侧 VS Code 标签（对 SubAgent / Team Worker 严格隔离）">Clicking code or Notebook links in chat jumps straight into VS Code (strictly isolated from workers)</div>
+                </div>
+
+                <div class="callout-note" data-vsc-focus="5" data-arrow-to="vsc-hs-sync">
+                  <div class="callout-title" data-zh="编辑器与终端实时上下文">Live Editor &amp; Terminal Context</div>
+                  <div class="callout-desc" data-zh="AI 实时读取当前打开文件、选区与集成终端输出，排查报错无需手工复制粘贴">AI reads your active file, selection, and terminal output live — no copy-pasting stack traces</div>
+                </div>
+              </div>
+
+              <!-- Center: 1:1 VS Code + Files Desktop Window -->
+              <div class="pigu-shell compact-sidebar">
+                <aside class="pigu-vsidebar">
+                  <div class="pigu-vsb-head">
+                    <div class="pigu-traffic"><i></i><i></i><i></i></div>
+                    <span class="v2-icon-btn">
+                      <svg width="16" height="16" viewBox="0 0 20 20" fill="none"><path d="M2.91732 2.91602L7.91732 2.91602L7.91732 17.0827H2.91732L2.91732 2.91602Z" fill="currentColor" /><path d="M2.91732 2.91602L17.084 2.91602M2.91732 2.91602L2.91732 17.0827M17.084 2.91602L17.084 17.0827M17.084 17.0827L2.91732 17.0827M7.91732 17.0827L7.91732 2.91602" stroke="currentColor" stroke-linecap="square" /></svg>
+                    </span>
+                  </div>
+                  <div class="pigu-vsb-actions">
+                    <div class="pigu-vsb-act"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M7.99998 1.3335L14 4.66683V11.3335L7.99998 14.6668L2 11.3335V4.66683L7.99998 1.3335Z" stroke="currentColor" /><path d="M9.99998 8.00016C9.99998 9.10476 9.10458 10.0002 7.99998 10.0002C6.89538 10.0002 5.99998 9.10476 5.99998 8.00016C5.99998 6.89556 6.89538 6.00016 7.99998 6.00016C9.10458 6.00016 9.99998 6.89556 9.99998 8.00016Z" stroke="currentColor" /></svg><span data-zh="设置">Settings</span></div>
+                    <div class="pigu-vsb-act"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M14 14L10.3454 10.3454M6.88889 11.7778C9.58889 11.7778 11.7778 9.58889 11.7778 6.88889C11.7778 4.18889 9.58889 2 6.88889 2C4.18889 2 2 4.18889 2 6.88889C2 9.58889 4.18889 11.7778 6.88889 11.7778Z" stroke="currentColor" /></svg><span data-zh="搜索会话">Search sessions</span></div>
+                  </div>
+                  <div class="pigu-vsb-sec-head">
+                    <span style="display:inline-flex;align-items:center;gap:4px"><span data-zh="项目">Projects</span><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M5.37624 6.75194C5.18184 6.41861 5.42224 6 5.80814 6H10.1921C10.578 6 10.8184 6.41861 10.624 6.75194L8.43203 10.5096C8.23909 10.8404 7.76119 10.8404 7.56825 10.5096L5.37624 6.75194Z" fill="currentColor" /></svg></span>
+                    <span style="color:var(--v2-icon-muted)">+</span>
+                  </div>
+                  <div class="pigu-vsb-tree">
+                    <div class="v2-proj-row">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--v2-icon-muted);flex-shrink:0"><path d="M1.33337 2V13.3333H14.6667V4H8.66671L6.66671 2H1.33337Z" stroke="currentColor" stroke-linecap="square" /></svg>
+                      <span class="v2-proj-name">pigu-team-demo</span>
+                      <span class="v2-proj-pill local" data-zh="本地">Local</span>
+                    </div>
+                    <div class="v2-ses-row selected">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-zh="联调待办服务与 Notebook">Debug API &amp; Notebook</span>
+                      <span class="v2-src-pill codex">Codex</span>
+                    </div>
+                    <div class="v2-proj-row" style="margin-top:4px">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--v2-icon-muted);flex-shrink:0"><path d="M1.33337 2V13.3333H14.6667V4H8.66671L6.66671 2H1.33337Z" stroke="currentColor" stroke-linecap="square" /></svg>
+                      <span class="v2-proj-name">ml-pipeline</span>
+                      <span class="v2-proj-pill ssh">gpu-server</span>
+                    </div>
+                  </div>
+                </aside>
+
+                <div class="pigu-main with-side">
+                  <!-- Left Chat Column with AI 2-Way Sync -->
+                  <div class="pigu-session-frame">
+                    <div class="pigu-timeline" style="padding:18px 14px 8px;gap:9px">
+                      <div class="v2-user-turn">
+                        <div class="v2-user-bubble" style="font-size:12px" data-zh="我看完 hello.py 了，帮我把 server.ts 的端口检查一起改了，并在右侧定位给我看。">Checked hello.py — update the port check in server.ts and open it on the right.</div>
+                      </div>
+                      <div class="v2-asst-text" style="font-size:12px" data-zh="已结合当前编辑器上下文修复端口监听逻辑，点击直达右侧 VS Code：">
+                        Updated port binding using your active editor context — click to jump straight into VS Code:
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <button type="button" id="vsc-hs-ai" class="v2-ai-link mono hl-target active" data-vsc-focus="1" data-vsc-open-file="server.ts">↗ server.ts:18</button>
+                        <button type="button" class="v2-ai-link mono" data-vsc-open-file="demo.ipynb">↗ demo.ipynb</button>
+                      </div>
+                      <div id="vsc-hs-sync" class="v2-sync-pill mono hl-target" data-vsc-focus="5" style="margin-top:auto">
+                        <span class="v2-dot"></span>
+                        <span id="vsc-sync-status">AI context: hello.py · L8 · zsh ✓</span>
+                      </div>
+                    </div>
+
+                    <div class="pigu-composer-dock" style="padding:0 10px 10px">
+                      <div class="v2-composer">
+                        <div class="v2-composer-editor" style="padding:9px 11px 4px;font-size:11.5px" data-zh="随便问点什么，支持随时与右侧 VS Code 双向联动…">Ask anything — live 2-way synced with VS Code on the right…</div>
+                        <div class="v2-composer-bar" style="height:34px;padding:0 7px 2px">
+                          <span style="font-size:11px;color:var(--v2-text-muted);padding-left:4px">codex / gpt-5.4 ▾</span>
+                          <span class="v2-submit-btn" style="width:24px;height:24px" aria-hidden="true">
+                            <svg width="12" height="12" viewBox="0 0 20 20" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M9.99991 2.24121L16.0921 8.33343L15.2083 9.21731L10.6249 4.63397V17.5001H9.37492V4.63398L4.7916 9.21731L3.90771 8.33343L9.99991 2.24121Z" fill="currentColor" /></svg>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Right Side Panel: Multi-Device VS Code + Files + Clean New Tab Launcher -->
+                  <aside class="pigu-side-region wide-vsc">
+                    <div id="vsc-hs-tabs" class="pigu-pane-tabs hl-target" data-vsc-focus="3" style="padding:0 6px;gap:3px;overflow-x:auto">
+                      <button type="button" class="v2-pane-tab-btn active" data-vsc-tab="local">
+                        <span style="color:#38bdf8;font-weight:700">VS</span>
+                        <span data-zh="本机">Local</span>
+                        <span id="vsc-hs-popout" class="hl-target" data-vsc-focus="2" title="Pop out to window" data-zh-title="弹出独立窗口" style="display:inline-flex;align-items:center;padding:1px 3px;border-radius:3px;color:var(--v2-text-muted)">↗</span>
+                      </button>
+                      <button type="button" class="v2-pane-tab-btn" data-vsc-tab="ssh">
+                        <span style="color:#60a5fa;font-weight:700">VS</span>
+                        <span class="mono" style="font-size:10.5px">gpu-server</span>
+                      </button>
+                      <button type="button" id="vsc-hs-files" class="v2-pane-tab-btn hl-target" data-vsc-tab="files" data-vsc-focus="4">
+                        <span data-zh="文件">Files</span>
+                      </button>
+                      <button type="button" class="v2-pane-tab-btn" data-vsc-tab="newtab" title="New tab" data-zh-title="新标签页">+</button>
+                    </div>
+
+                    <!-- TAB 1: VS Code · Local (Docked Clean Single Editor) -->
+                    <div id="vsc-pane-local" style="flex:1;min-height:0;display:flex;flex-direction:column">
+                      <div id="vsc-local-docked" style="flex:1;min-height:0;display:flex;flex-direction:column">
+                        <div class="v2-vsc-ed-tabs mono">
+                          <div style="display:flex;gap:2px">
+                            <button type="button" class="v2-vsc-ed-tab active" data-vsc-ed-file="hello.py">hello.py</button>
+                            <button type="button" class="v2-vsc-ed-tab" data-vsc-ed-file="server.ts">server.ts</button>
+                            <button type="button" class="v2-vsc-ed-tab" data-vsc-ed-file="demo.ipynb">demo.ipynb</button>
+                          </div>
+                          <span style="font-size:10px;color:var(--v2-text-faint)" data-zh="停靠极简">Docked</span>
+                        </div>
+                        <div id="vsc-local-code" class="v2-vsc-code mono">
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span><span style="color:#60a5fa">def</span> <span style="color:#fbbf24">greet</span>(name: str) -&gt; str:</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">2</span><span>    <span style="color:#c084fc">return</span> <span style="color:#34d399">f"Hello from Pigu + VS Code, {name}!"</span></span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">3</span><span></span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">4</span><span><span style="color:#c084fc">if</span> __name__ == <span style="color:#34d399">"__main__"</span>:</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">5</span><span>    print(greet(<span style="color:#34d399">"World"</span>))</span></div>
+                          <div class="v2-vsc-line hl"><span class="v2-vsc-ln">8</span><span style="color:#34d399"># Saved via Cmd+S inside Pigu right-panel VS Code!</span></div>
+                        </div>
+                        <div class="v2-vsc-status mono">
+                          <span>main*+ &nbsp;⊗ 0 ⚠ 0</span>
+                          <span id="vsc-local-lang">Ln 8, Col 51 · Python</span>
+                        </div>
+                      </div>
+
+                      <!-- Docked Placeholder when Popped Out -->
+                      <div id="vsc-local-popped" hidden style="flex:1;padding:24px 18px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px">
+                        <div style="font-size:12.5px;font-weight:600" data-zh="VS Code 已在独立窗口中打开">VS Code is open in a separate window</div>
+                        <div style="font-size:11px;color:var(--v2-text-muted);line-height:1.45" data-zh="对话中点击代码或 Notebook 文件仍会实时同步到该窗口，关闭窗口将自动收回右侧面板。">Clicking code or Notebook links still syncs live to the popout window.</div>
+                        <div style="display:flex;gap:6px">
+                          <button type="button" id="vsc-show-popout-btn" class="v2-btn neutral" data-zh="查看弹窗布局">Preview Popout</button>
+                          <button type="button" id="vsc-dock-back-btn" class="v2-btn outline" data-zh="收回右侧面板">Dock Back</button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- TAB 2: VS Code · gpu-server (SSH Multi-Device Tab) -->
+                    <div id="vsc-pane-ssh" hidden style="flex:1;min-height:0;display:flex;flex-direction:column">
+                      <div class="v2-vsc-ed-tabs mono">
+                        <span style="color:var(--pill-ssh-fg);font-weight:600">fused_step.py</span>
+                        <span class="v2-proj-pill ssh">SSH · ~/ml-pipeline</span>
+                      </div>
+                      <div class="v2-vsc-code mono">
+                        <div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span><span style="color:#c084fc">import</span> torch</span></div>
+                        <div class="v2-vsc-line"><span class="v2-vsc-ln">2</span><span><span style="color:#60a5fa">def</span> <span style="color:#fbbf24">fused_step</span>(batch, device=<span style="color:#34d399">"cuda:0"</span>):</span></div>
+                        <div class="v2-vsc-line hl"><span class="v2-vsc-ln">3</span><span>    <span style="color:#c084fc">return</span> torch.compile(step)(batch.to(device))</span></div>
+                        <div class="v2-vsc-line"><span class="v2-vsc-ln">4</span><span></span></div>
+                        <div class="v2-vsc-line"><span class="v2-vsc-ln">5</span><span style="color:var(--v2-text-muted)"># Remote SSH VS Code (0600 scoped token)</span></div>
+                      </div>
+                      <div class="v2-vsc-status ssh mono">
+                        <span>SSH: gpu-server</span>
+                        <span>CUDA 12.4 · Python</span>
+                      </div>
+                    </div>
+
+                    <!-- TAB 3: Project Files Browser (No VS Code Needed) -->
+                    <div id="vsc-pane-files" hidden style="flex:1;min-height:0;display:flex;flex-direction:column">
+                      <div class="v2-files-split">
+                        <div id="vsc-files-preview" class="v2-vsc-code mono" style="font-size:10.5px">
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span><span style="color:#60a5fa">export const</span> todos = [</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">2</span><span>  { id: 1, done: <span style="color:#34d399">true</span> },</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">3</span><span>  { id: 2, done: <span style="color:#fbbf24">false</span> },</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">4</span><span>]</span></div>
+                        </div>
+                        <div class="v2-files-tree">
+                          <div style="font-size:10.5px;font-weight:600;color:var(--v2-text);padding:2px 6px 4px">pigu-team-demo</div>
+                          <button type="button" class="v2-file-row active" data-fb-file="server.ts"><span class="mono">server.ts</span><span style="color:#49c970;font-size:9.5px">A</span></button>
+                          <button type="button" class="v2-file-row" data-fb-file="hello.py"><span class="mono">hello.py</span><span style="color:#49c970;font-size:9.5px">A</span></button>
+                          <button type="button" class="v2-file-row" data-fb-file="demo.ipynb"><span class="mono">demo.ipynb</span><span style="color:#49c970;font-size:9.5px">A</span></button>
+                          <button type="button" class="v2-file-row" data-fb-file="index.html"><span class="mono">index.html</span><span style="color:#49c970;font-size:9.5px">A</span></button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- TAB 4: Clean v1.1.0 New Tab Launcher (NO Sandbox button!) -->
+                    <div id="vsc-pane-newtab" hidden class="v2-launcher-list">
+                      <div class="v2-launcher-row"><span data-zh="审查">Review</span><span class="v2-kbd mono">⌃⌘R</span></div>
+                      <button type="button" class="v2-launcher-row" data-vsc-tab="files"><span data-zh="文件">Files</span><span class="v2-kbd mono">⌃⌘P</span></button>
+                      <div class="v2-launcher-row"><span data-zh="浏览器">Browser</span><span class="v2-kbd mono">⌃⌘B</span></div>
+                      <button type="button" class="v2-launcher-row" data-vsc-tab="local"><span>VS Code</span><span class="v2-kbd mono">⌃⌘E</span></button>
+                      <div class="v2-launcher-row"><span data-zh="终端">Terminal</span><span class="v2-kbd mono">⌃⌥T</span></div>
+                    </div>
+                  </aside>
+                </div>
+
+                <!-- 3-Pane Popped-Out VS Code Modal Preview (1:1 verify-vscode-popout-right-explorer.png) -->
+                <div id="vsc-popout-modal" class="v2-modal-backdrop" hidden>
+                  <div class="v2-dialog wide" style="max-width:540px">
+                    <div class="v2-dialog-head">
+                      <div style="display:flex;align-items:center;gap:7px">
+                        <span style="color:#38bdf8;font-weight:700" class="mono">VS Code</span>
+                        <span class="v2-badge ver" data-zh="独立多屏弹窗 · 自适应三栏">Popout Window · Adaptive 3-Pane</span>
+                      </div>
+                      <button type="button" class="v2-btn outline" id="vsc-modal-dock" style="height:22px;padding:0 7px;font-size:11px" data-zh="收回右侧面板">Dock Back</button>
+                    </div>
+                    <div class="v2-popout-3pane mono">
+                      <div class="v2-popout-left">
+                        <div class="v2-vsc-code" style="font-size:10.5px;padding:8px 10px">
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">1</span><span>&lt;!<span style="color:#60a5fa">DOCTYPE</span> html&gt;</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">17</span><span><span style="color:#60a5fa">const</span> todos = [</span></div>
+                          <div class="v2-vsc-line hl"><span class="v2-vsc-ln">18</span><span>  { id: 1, title: <span style="color:#34d399">"Multi-Agent"</span>, done: true },</span></div>
+                          <div class="v2-vsc-line"><span class="v2-vsc-ln">19</span><span>]</span></div>
+                        </div>
+                        <div class="v2-popout-term">
+                          <div style="display:flex;justify-content:space-between;color:var(--v2-text)">
+                            <span>Terminal · zsh</span>
+                            <span style="color:var(--v2-text-faint)">⌃`</span>
+                          </div>
+                          <div style="color:#34d399">$ bun test &nbsp;✓ 108 pass (0 fail)</div>
+                        </div>
+                      </div>
+                      <div class="v2-files-tree">
+                        <div style="font-size:10px;font-weight:700;color:var(--v2-text-muted);padding:2px 6px 4px">EXPLORER</div>
+                        <div class="v2-file-row"><span>demo.ipynb</span><span>U</span></div>
+                        <div class="v2-file-row"><span>hello.py</span><span>U</span></div>
+                        <div class="v2-file-row active"><span>index.html</span><span>A</span></div>
+                        <div class="v2-file-row"><span>server.ts</span><span>A</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right Callouts -->
+              <div class="callout-col right" style="padding:12px 0 18px">
+                <div class="callout-note" data-vsc-focus="3" data-arrow-to="vsc-hs-tabs">
+                  <div class="callout-title" data-zh="本机与 SSH 多设备双开">Local + SSH Side-by-Side</div>
+                  <div class="callout-desc" data-zh="「VS Code · 本机」与「VS Code · gpu-server」可独立标签同开，隔离作用域 Token">Open Local and remote SSH VS Code simultaneously with isolated 0600 scoped tokens</div>
+                </div>
+
+                <div class="callout-note" data-vsc-focus="2" data-arrow-to="vsc-hs-popout" data-arrow-arc="top">
+                  <div class="callout-title" data-zh="停靠极简 · 拖出三栏（多屏）">Minimal Dock · 3-Pane Popout</div>
+                  <div class="callout-desc" data-zh="停靠极简单编辑器；点 ↗ 弹至副屏自动展开右侧文件树与底部终端（⌃`）">Minimal single editor docked; click ↗ for right Explorer tree &amp; bottom zsh terminal (⌃`)</div>
+                </div>
+
+                <div class="callout-note" data-vsc-focus="4" data-arrow-to="vsc-hs-files">
+                  <div class="callout-title" data-zh="免启动「文件」目录浏览器">Built-in Project "Files" Browser</div>
+                  <div class="callout-desc" data-zh="不启动 VS Code 也能浏览整个项目目录与预览；点 + 展开极简启动器">Browse the full project tree and preview files without starting VS Code; + opens clean launcher</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =========================================================
+             STEP 5: 1:1 AUTHENTIC SETTINGS -> MODELS (models.tsx + providers.tsx)
              How to Add SSH Server + How to Add API Provider + Device Hot Upgrade
              ========================================================= -->
-        <section class="h-pane" aria-label="Step 3: Models, SSH Servers &amp; API Providers" data-zh-aria="第 3 步：模型、服务器与供应商">
+        <section class="h-pane" aria-label="Step 5: Models, SSH Servers &amp; API Providers" data-zh-aria="第 5 步：模型、服务器与供应商">
           <div class="h-pane-inner">
             <div class="stage-caption">
               <h1 data-zh="设置 · 模型（添加服务器与添加供应商）">Settings · Models (Add SSH Server &amp; API Provider)</h1>
@@ -703,19 +1302,19 @@
                       </div>
 
                       <div class="v2-nav-list">
-                        <div id="ssh-hs-nav" class="v2-nav-item selected hl-target active" data-ssh-focus="1" data-jump-step="2">
+                        <div id="ssh-hs-nav" class="v2-nav-item selected hl-target active" data-ssh-focus="1" data-jump-step="4">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M14 8C9.83336 8 8 9.83336 8 14C8 9.83336 6.16666 8 2 8C6.16666 8 8 6.16666 8 2C8 6.16666 9.83336 8 14 8Z" stroke="currentColor" /></svg>
                           <span data-zh="模型">Models</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="3">
+                        <div class="v2-nav-item" data-jump-step="5">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 6.75047V9.25047M10.668 6.75047V9.25047M5.33398 6.75047V9.25047M1.33398 2.44531V13.5553H14.6673V2.44531H1.33398Z" stroke="currentColor" stroke-linecap="square" /></svg>
                           <span data-zh="拓展">Extensions</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="4">
+                        <div class="v2-nav-item" data-jump-step="6">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="4" y="1.5" width="8" height="13" rx="1.5" stroke="currentColor" /><path d="M6.5 3.5H9.5" stroke="currentColor" stroke-linecap="round" /><circle cx="8" cy="12" r="0.8" fill="currentColor" /></svg>
                           <span data-zh="手机端">Mobile</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="5">
+                        <div class="v2-nav-item" data-jump-step="7">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M11.7778 4.66797H14.4444M11.7778 4.66797C11.7778 5.77254 10.8823 6.66797 9.77776 6.66797C8.67319 6.66797 7.77776 5.77254 7.77776 4.66797M11.7778 4.66797C11.7778 3.5634 10.8823 2.66797 9.77776 2.66797C8.67319 2.66797 7.77776 3.5634 7.77776 4.66797M1.55554 4.66797H7.77776M4.22221 11.3346H1.55554M4.22221 11.3346C4.22221 12.4392 5.11764 13.3346 6.22221 13.3346C7.32678 13.3346 8.22221 12.4392 8.22221 11.3346M4.22221 11.3346C4.22221 10.2301 5.11764 9.33464 6.22221 9.33464C7.32678 9.33464 8.22221 10.2301 8.22221 11.3346M14.4444 11.3346H8.22221" stroke="currentColor" /></svg>
                           <span data-zh="通用">General</span>
                         </div>
@@ -875,10 +1474,10 @@
         </section>
 
         <!-- =========================================================
-             STEP 4: 1:1 AUTHENTIC SETTINGS -> EXTENSIONS (extensions.tsx)
+             STEP 6: 1:1 AUTHENTIC SETTINGS -> EXTENSIONS (extensions.tsx)
              MCP · Plugins · Skills · Multimodal Routing
              ========================================================= -->
-        <section class="h-pane" aria-label="Step 4: Extensions Settings" data-zh-aria="第 4 步：拓展设置">
+        <section class="h-pane" aria-label="Step 6: Extensions Settings" data-zh-aria="第 6 步：拓展设置">
           <div class="h-pane-inner">
             <div class="stage-caption">
               <h1 data-zh="设置 · 拓展（MCP · 插件 · 技能 · 多模态）">Settings · Extensions (MCP · Plugins · Skills · Multimodal)</h1>
@@ -960,19 +1559,19 @@
                       </div>
 
                       <div class="v2-nav-list">
-                        <div class="v2-nav-item" data-jump-step="2">
+                        <div class="v2-nav-item" data-jump-step="4">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M14 8C9.83336 8 8 9.83336 8 14C8 9.83336 6.16666 8 2 8C6.16666 8 8 6.16666 8 2C8 6.16666 9.83336 8 14 8Z" stroke="currentColor" /></svg>
                           <span data-zh="模型">Models</span>
                         </div>
-                        <div id="ext-hs-nav" class="v2-nav-item selected hl-target active" data-ext-focus="1" data-jump-step="3">
+                        <div id="ext-hs-nav" class="v2-nav-item selected hl-target active" data-ext-focus="1" data-jump-step="5">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 6.75047V9.25047M10.668 6.75047V9.25047M5.33398 6.75047V9.25047M1.33398 2.44531V13.5553H14.6673V2.44531H1.33398Z" stroke="currentColor" stroke-linecap="square" /></svg>
                           <span data-zh="拓展">Extensions</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="4">
+                        <div class="v2-nav-item" data-jump-step="6">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="4" y="1.5" width="8" height="13" rx="1.5" stroke="currentColor" /><path d="M6.5 3.5H9.5" stroke="currentColor" stroke-linecap="round" /><circle cx="8" cy="12" r="0.8" fill="currentColor" /></svg>
                           <span data-zh="手机端">Mobile</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="5">
+                        <div class="v2-nav-item" data-jump-step="7">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M11.7778 4.66797H14.4444M11.7778 4.66797C11.7778 5.77254 10.8823 6.66797 9.77776 6.66797C8.67319 6.66797 7.77776 5.77254 7.77776 4.66797M11.7778 4.66797C11.7778 3.5634 10.8823 2.66797 9.77776 2.66797C8.67319 2.66797 7.77776 3.5634 7.77776 4.66797M1.55554 4.66797H7.77776M4.22221 11.3346H1.55554M4.22221 11.3346C4.22221 12.4392 5.11764 13.3346 6.22221 13.3346C7.32678 13.3346 8.22221 12.4392 8.22221 11.3346M4.22221 11.3346C4.22221 10.2301 5.11764 9.33464 6.22221 9.33464C7.32678 9.33464 8.22221 10.2301 8.22221 11.3346M14.4444 11.3346H8.22221" stroke="currentColor" /></svg>
                           <span data-zh="通用">General</span>
                         </div>
@@ -1163,9 +1762,9 @@
         </section>
 
         <!-- =========================================================
-             STEP 5: 1:1 AUTHENTIC SETTINGS -> MOBILE (mobile.tsx)
+             STEP 7: 1:1 AUTHENTIC SETTINGS -> MOBILE (mobile.tsx)
              ========================================================= -->
-        <section class="h-pane" aria-label="Step 5: Mobile Remote Control" data-zh-aria="第 5 步：手机端设置">
+        <section class="h-pane" aria-label="Step 7: Mobile Remote Control" data-zh-aria="第 7 步：手机端设置">
           <div class="h-pane-inner">
             <div class="stage-caption">
               <h1 data-zh="设置 · 手机端（免装新 App 扫码远控）">Settings · Mobile (Scan QR to Remote Control — Zero Extra Apps)</h1>
@@ -1247,19 +1846,19 @@
                       </div>
 
                       <div class="v2-nav-list">
-                        <div class="v2-nav-item" data-jump-step="2">
+                        <div class="v2-nav-item" data-jump-step="4">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M14 8C9.83336 8 8 9.83336 8 14C8 9.83336 6.16666 8 2 8C6.16666 8 8 6.16666 8 2C8 6.16666 9.83336 8 14 8Z" stroke="currentColor" /></svg>
                           <span data-zh="模型">Models</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="3">
+                        <div class="v2-nav-item" data-jump-step="5">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 6.75047V9.25047M10.668 6.75047V9.25047M5.33398 6.75047V9.25047M1.33398 2.44531V13.5553H14.6673V2.44531H1.33398Z" stroke="currentColor" stroke-linecap="square" /></svg>
                           <span data-zh="拓展">Extensions</span>
                         </div>
-                        <div id="mob-hs-nav" class="v2-nav-item selected hl-target active" data-mob-focus="1" data-jump-step="4">
+                        <div id="mob-hs-nav" class="v2-nav-item selected hl-target active" data-mob-focus="1" data-jump-step="6">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="4" y="1.5" width="8" height="13" rx="1.5" stroke="currentColor" /><path d="M6.5 3.5H9.5" stroke="currentColor" stroke-linecap="round" /><circle cx="8" cy="12" r="0.8" fill="currentColor" /></svg>
                           <span data-zh="手机端">Mobile</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="5">
+                        <div class="v2-nav-item" data-jump-step="7">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M11.7778 4.66797H14.4444M11.7778 4.66797C11.7778 5.77254 10.8823 6.66797 9.77776 6.66797C8.67319 6.66797 7.77776 5.77254 7.77776 4.66797M11.7778 4.66797C11.7778 3.5634 10.8823 2.66797 9.77776 2.66797C8.67319 2.66797 7.77776 3.5634 7.77776 4.66797M1.55554 4.66797H7.77776M4.22221 11.3346H1.55554M4.22221 11.3346C4.22221 12.4392 5.11764 13.3346 6.22221 13.3346C7.32678 13.3346 8.22221 12.4392 8.22221 11.3346M4.22221 11.3346C4.22221 10.2301 5.11764 9.33464 6.22221 9.33464C7.32678 9.33464 8.22221 10.2301 8.22221 11.3346M14.4444 11.3346H8.22221" stroke="currentColor" /></svg>
                           <span data-zh="通用">General</span>
                         </div>
@@ -1404,10 +2003,10 @@
         </section>
 
         <!-- =========================================================
-             STEP 6: 1:1 AUTHENTIC SETTINGS -> GENERAL (general.tsx)
+             STEP 8: 1:1 AUTHENTIC SETTINGS -> GENERAL (general.tsx)
              Language · Color Scheme · Theme · UI Zoom (No Shortcuts Step)
              ========================================================= -->
-        <section class="h-pane" aria-label="Step 6: General &amp; Appearance Settings" data-zh-aria="第 6 步：通用与外观设置">
+        <section class="h-pane" aria-label="Step 8: General &amp; Appearance Settings" data-zh-aria="第 8 步：通用与外观设置">
           <div class="h-pane-inner">
             <div class="stage-caption">
               <h1 data-zh="设置 · 通用（语言 · 配色方案 · 主题 · 界面缩放）">Settings · General (Language · Color Scheme · Theme · UI Zoom)</h1>
@@ -1489,19 +2088,19 @@
                       </div>
 
                       <div class="v2-nav-list">
-                        <div class="v2-nav-item" data-jump-step="2">
+                        <div class="v2-nav-item" data-jump-step="4">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M14 8C9.83336 8 8 9.83336 8 14C8 9.83336 6.16666 8 2 8C6.16666 8 8 6.16666 8 2C8 6.16666 9.83336 8 14 8Z" stroke="currentColor" /></svg>
                           <span data-zh="模型">Models</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="3">
+                        <div class="v2-nav-item" data-jump-step="5">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 6.75047V9.25047M10.668 6.75047V9.25047M5.33398 6.75047V9.25047M1.33398 2.44531V13.5553H14.6673V2.44531H1.33398Z" stroke="currentColor" stroke-linecap="square" /></svg>
                           <span data-zh="拓展">Extensions</span>
                         </div>
-                        <div class="v2-nav-item" data-jump-step="4">
+                        <div class="v2-nav-item" data-jump-step="6">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="4" y="1.5" width="8" height="13" rx="1.5" stroke="currentColor" /><path d="M6.5 3.5H9.5" stroke="currentColor" stroke-linecap="round" /><circle cx="8" cy="12" r="0.8" fill="currentColor" /></svg>
                           <span data-zh="手机端">Mobile</span>
                         </div>
-                        <div id="gen-hs-nav" class="v2-nav-item selected hl-target active" data-gen-focus="1" data-jump-step="5">
+                        <div id="gen-hs-nav" class="v2-nav-item selected hl-target active" data-gen-focus="1" data-jump-step="7">
                           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M11.7778 4.66797H14.4444M11.7778 4.66797C11.7778 5.77254 10.8823 6.66797 9.77776 6.66797C8.67319 6.66797 7.77776 5.77254 7.77776 4.66797M11.7778 4.66797C11.7778 3.5634 10.8823 2.66797 9.77776 2.66797C8.67319 2.66797 7.77776 3.5634 7.77776 4.66797M1.55554 4.66797H7.77776M4.22221 11.3346H1.55554M4.22221 11.3346C4.22221 12.4392 5.11764 13.3346 6.22221 13.3346C7.32678 13.3346 8.22221 12.4392 8.22221 11.3346M4.22221 11.3346C4.22221 10.2301 5.11764 9.33464 6.22221 9.33464C7.32678 9.33464 8.22221 10.2301 8.22221 11.3346M14.4444 11.3346H8.22221" stroke="currentColor" /></svg>
                           <span data-zh="通用">General</span>
                         </div>
