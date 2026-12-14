@@ -14,8 +14,16 @@
   --primary-soft: rgba(255, 107, 43, 0.15);
   --primary-tint: rgba(255, 107, 43, 0.07);
   --primary-border: rgba(255, 107, 43, 0.48);
-  --emerald: #10b981;
-  --amber: #f59e0b;
+  --blue: #38bdf8;
+  --blue-soft: rgba(56, 189, 248, 0.14);
+  --blue-border: rgba(56, 189, 248, 0.48);
+  --emerald: #34d399;
+  --emerald-soft: rgba(16, 185, 129, 0.14);
+  --emerald-border: rgba(52, 211, 153, 0.45);
+  --amber: #fbbf24;
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.12);
+  --red-border: rgba(248, 113, 113, 0.4);
   --arrow-idle: rgba(160, 168, 186, 0.34);
 
   /* Exact @opencode/ui v2 Tokens (packages/ui/src/styles/tokens/colors.css + theme.css) */
@@ -75,8 +83,16 @@
   --primary-soft: rgba(232, 85, 18, 0.12);
   --primary-tint: rgba(232, 85, 18, 0.05);
   --primary-border: rgba(232, 85, 18, 0.42);
+  --blue: #0284c7;
+  --blue-soft: rgba(2, 132, 199, 0.1);
+  --blue-border: rgba(2, 132, 199, 0.42);
   --emerald: #059669;
+  --emerald-soft: rgba(5, 150, 105, 0.11);
+  --emerald-border: rgba(5, 150, 105, 0.4);
   --amber: #d97706;
+  --red: #dc2626;
+  --red-soft: rgba(220, 38, 38, 0.09);
+  --red-border: rgba(220, 38, 38, 0.34);
   --arrow-idle: rgba(100, 98, 92, 0.34);
 
   /* Exact @opencode/ui v2 Tokens (Light) */
@@ -2185,5 +2201,704 @@ button {
   .ppt-grid-3,
   .ppt-grid-2 {
     grid-template-columns: 1fr;
+  }
+}
+
+/* =========================================================
+   5. v1.1.0 MULTI-AGENT LAUNCH DECK (SCOPED .v110-*)
+   ========================================================= */
+.ppt-deck[data-deck="v1.1.0"] .ppt-slide {
+  padding: 16px max(28px, calc((100% - 1120px) / 2));
+}
+
+.v110-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 750;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--fg-sub);
+  white-space: nowrap;
+}
+
+.v110-pill.primary {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.v110-pill.blue {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue);
+}
+
+.v110-pill.emerald {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald);
+}
+
+.v110-pill.red {
+  background: var(--red-soft);
+  border-color: var(--red-border);
+  color: var(--red);
+}
+
+/* Slide 1: Ultra-Minimal Multi-Agent Cover */
+.v110-cover-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 34px;
+  padding: 12px 0;
+}
+
+.v110-cover-graph-wrap {
+  width: min(640px, 90vw);
+}
+
+.v110-cover-graph-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+@keyframes v110GraphPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.06);
+  }
+}
+
+.v110-graph-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: v110GraphPulse 4.2s ease-in-out infinite;
+}
+
+.v110-cover-title {
+  margin: 0;
+  font-size: clamp(60px, 8.2vw, 96px);
+  font-weight: 850;
+  line-height: 1.02;
+  letter-spacing: -0.045em;
+  color: var(--fg);
+}
+
+/* Slide 2: Agent / SubAgent / Team Topologies */
+.v110-topo-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  align-items: stretch;
+}
+
+.v110-topo-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: 24px;
+  padding: 24px 22px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.v110-topo-card.featured {
+  border-color: var(--primary-border);
+  background: linear-gradient(180deg, var(--primary-tint), var(--surface));
+}
+
+.v110-topo-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v110-topo-name {
+  font-size: 28px;
+  font-weight: 840;
+  letter-spacing: -0.03em;
+  color: var(--fg);
+}
+
+.v110-topo-name.accent {
+  color: var(--primary);
+}
+
+.v110-topo-canvas {
+  width: 100%;
+  height: 340px;
+  border-radius: 18px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+
+.v110-topo-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.v110-topo-caption {
+  font-size: 16px;
+  font-weight: 780;
+  color: var(--fg-sub);
+  text-align: center;
+}
+
+.v110-topo-caption.accent {
+  color: var(--primary);
+}
+
+/* Slide 3: Cross-Model & Cross-Device SSH + @ Routing */
+.v110-cross-grid {
+  display: grid;
+  grid-template-columns: 0.78fr 1.22fr;
+  gap: 18px;
+  align-items: stretch;
+}
+
+.v110-roster-panel {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.v110-roster-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--fg-sub);
+}
+
+.v110-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v110-engine-chip {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--fg);
+}
+
+.v110-ssh-box {
+  border-radius: 16px;
+  padding: 13px 14px;
+  background: var(--blue-soft);
+  border: 1.5px solid var(--blue-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.v110-ssh-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.v110-ssh-mini-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--blue-border);
+  font-size: 12px;
+  font-weight: 750;
+  color: var(--fg);
+}
+
+.v110-cross-right {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v110-mini-topo-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  flex: 1;
+}
+
+.v110-mini-topo-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v110-mini-topo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 15px;
+  font-weight: 820;
+}
+
+.v110-mini-topo-canvas {
+  flex: 1;
+  min-height: 250px;
+  border-radius: 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  padding: 8px;
+}
+
+.v110-mention-bar {
+  background: var(--surface);
+  border: 1px solid var(--primary-border);
+  border-radius: 16px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+}
+
+.v110-mention-token {
+  color: var(--primary);
+  font-weight: 820;
+}
+
+.v110-mention-token.ssh {
+  color: var(--blue);
+}
+
+/* Slide 4: Why Integrate VS Code (50/50 Visual Split) */
+.v110-split-stage {
+  display: grid;
+  grid-template-columns: 1fr 1px 1fr;
+  align-items: stretch;
+  position: relative;
+}
+
+.v110-split-divider {
+  background: var(--border-strong);
+  position: relative;
+}
+
+.v110-vs-badge {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1.5px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 850;
+  color: var(--fg);
+}
+
+.v110-split-col-left {
+  padding: 4px 32px 4px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.v110-split-col-right {
+  padding: 4px 0 4px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.v110-col-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v110-col-title {
+  font-size: 20px;
+  font-weight: 830;
+  letter-spacing: -0.02em;
+}
+
+.v110-mock-frame {
+  flex: 1;
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 20px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v110-mock-frame.pigu-ide {
+  border-color: var(--primary-border);
+  background: linear-gradient(180deg, var(--primary-tint), var(--surface));
+}
+
+.v110-app-split {
+  display: grid;
+  grid-template-columns: 0.72fr 1.28fr;
+  gap: 10px;
+  flex: 1;
+  min-height: 235px;
+}
+
+.v110-app-subpane {
+  border-radius: 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v110-readonly-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+  color: var(--red);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.v110-diff-line {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+
+.v110-diff-del {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--red);
+}
+
+.v110-diff-add {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--emerald);
+}
+
+.v110-jumpout-box {
+  border-radius: 13px;
+  border: 1.5px dashed var(--border-strong);
+  background: var(--surface-2);
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--muted);
+}
+
+.v110-vsc-live-grid {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 8px;
+  flex: 1;
+}
+
+.v110-vsc-editor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v110-vsc-code-box {
+  flex: 1;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 10px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--fg-sub);
+}
+
+.v110-vsc-term-box {
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--emerald-border);
+  padding: 7px 10px;
+  font-size: 11px;
+  color: var(--emerald);
+  font-weight: 700;
+}
+
+.v110-vsc-tree-box {
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 9px;
+  font-size: 11px;
+  color: var(--fg-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v110-tag-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.v110-mini-stat-pill {
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--fg);
+}
+
+/* Slide 5: 5-Way Comparison Table (With ORCH) */
+.v110-table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  overflow-x: auto;
+}
+
+.v110-cmp-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: center;
+  font-size: 13px;
+}
+
+.v110-cmp-table th,
+.v110-cmp-table td {
+  padding: 13px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.v110-cmp-table tr:last-child td {
+  border-bottom: none;
+}
+
+.v110-cmp-table th {
+  background: var(--surface-2);
+  font-weight: 750;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.v110-cmp-table th:first-child,
+.v110-cmp-table td:first-child {
+  text-align: left;
+  padding-left: 20px;
+  font-weight: 780;
+  color: var(--fg);
+}
+
+.v110-cmp-table .col-pigu-head {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 14.5px;
+  font-weight: 850;
+}
+
+.v110-cmp-table .col-pigu {
+  background: var(--primary-tint);
+  color: var(--primary);
+  font-weight: 800;
+}
+
+.v110-cmp-table .col-orch-head {
+  color: var(--fg);
+  font-weight: 800;
+}
+
+.v110-cmp-table .cell-partial {
+  color: var(--amber);
+  font-weight: 700;
+}
+
+.v110-cmp-table .cell-no {
+  color: var(--muted);
+}
+
+.v110-cmp-table .cell-yes-muted {
+  color: var(--emerald);
+  font-weight: 700;
+}
+
+/* Slide 6: Official Website + GitHub Repo Showcase */
+.v110-web-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: stretch;
+}
+
+.v110-browser-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 22px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+.v110-browser-card:hover {
+  transform: translateY(-3px);
+  border-color: var(--primary-border);
+}
+
+.v110-browser-chrome {
+  padding: 11px 16px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.v110-traffic-dots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.v110-traffic-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.v110-url-bar {
+  flex: 1;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-sub);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v110-browser-preview {
+  flex: 1;
+  padding: 28px 26px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 290px;
+}
+
+.v110-repo-file-list {
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  margin-top: 16px;
+}
+
+.v110-repo-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.v110-repo-file-row:last-child {
+  border-bottom: none;
+}
+
+.v110-browser-footer {
+  padding: 16px 20px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .v110-topo-grid,
+  .v110-cross-grid,
+  .v110-mini-topo-pair,
+  .v110-split-stage,
+  .v110-web-grid {
+    grid-template-columns: 1fr;
+  }
+  .v110-split-divider {
+    display: none;
+  }
+  .v110-split-col-left,
+  .v110-split-col-right {
+    padding: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v110-graph-halo {
+    animation: none !important;
   }
 }

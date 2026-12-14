@@ -32,42 +32,42 @@
   </g>
 
   <!-- Monumental Tagline -->
-  <text x="600" y="280" text-anchor="middle" class="sans" font-size="28" font-weight="700" fill="#86868B" letter-spacing="-0.4">
-    把顶级 AI 算力，装进日常聊天框与桌面工作台。
+  <text x="600" y="280" text-anchor="middle" class="sans" font-size="27" font-weight="700" fill="#86868B" letter-spacing="-0.4">
+    Multi-Agent 多引擎协同，把顶级 AI 算力装进工作台与聊天框。
   </text>
 
   <!-- 6 Clean Keynote Pillar Cards (2x3) -->
   <g transform="translate(64, 322)">
     <!-- Row 1 -->
     <rect x="0" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="26" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">统管 9 大厂商</text>
+    <text x="26" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">Multi-Agent 协同</text>
     <text x="298" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">01</text>
-    <text x="26" y="60" class="sans" font-size="13" fill="#86868B">Claude · Codex · Antigravity · OpenCode 双向同步</text>
+    <text x="26" y="60" class="sans" font-size="12.5" fill="#86868B">SubAgent 与 Team 群聊，本机 Worktree + 跨机 SSH</text>
 
     <rect x="364" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="390" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">换脑不失忆</text>
+    <text x="390" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">右侧联动 VS Code</text>
     <text x="662" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">02</text>
-    <text x="390" y="60" class="sans" font-size="13" fill="#86868B">同窗无损切换 CLI 与云端 API，直通原生 /compact</text>
+    <text x="390" y="60" class="sans" font-size="12.5" fill="#86868B">本机与 SSH 多设备编辑、文件树、终端与 AI 双向控</text>
 
     <rect x="728" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="754" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">免装新 App 远控</text>
+    <text x="754" y="36" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">9 大厂商 · 无损换脑</text>
     <text x="1026" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">03</text>
-    <text x="754" y="60" class="sans" font-size="13" fill="#86868B">飞书 · 微信 · 钉钉 · 企微 · QQ 三端传文件与拉群</text>
+    <text x="754" y="60" class="sans" font-size="12.5" fill="#86868B">Claude · Codex · Gemini 与云端 API 同窗热切</text>
 
     <!-- Row 2 -->
     <rect x="0" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="26" y="134" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">Artifacts 实时沙盒</text>
+    <text x="26" y="134" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">免装新 App 远控</text>
     <text x="298" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">04</text>
-    <text x="26" y="158" class="sans" font-size="13" fill="#86868B">右侧即时渲染 HTML · React · 图表，全引擎共享</text>
+    <text x="26" y="158" class="sans" font-size="12.5" fill="#86868B">飞书 · 微信 · 钉钉 · 企微 · QQ 三端传文件与拉群</text>
 
     <rect x="364" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="390" y="134" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">双栏长期记忆</text>
+    <text x="390" y="134" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">沙盒与双栏记忆</text>
     <text x="662" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">05</text>
-    <text x="390" y="158" class="sans" font-size="13" fill="#86868B">全局与项目 .md 独立开关，自动同步 CLAUDE.md</text>
+    <text x="390" y="158" class="sans" font-size="12.5" fill="#86868B">Artifacts 实时交互视图 + 自动同步 CLAUDE.md</text>
 
     <rect x="728" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
     <text x="754" y="134" class="sans" font-size="20" font-weight="800" fill="#F5F5F7">任意 SSH 热升级</text>
     <text x="1026" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">06</text>
-    <text x="754" y="158" class="sans" font-size="13" fill="#86868B">86.5 MB 空白机自动装，设备独立版本与一键热升级</text>
+    <text x="754" y="158" class="sans" font-size="12.5" fill="#86868B">86.5 MB 空白机自动装，设备独立版本与一键热升级</text>
   </g>
 </svg>

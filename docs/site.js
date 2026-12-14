@@ -2,6 +2,14 @@ const RELEASE_BASE = "https://github.com/AntarcticLu/pigu/releases/latest/downlo
 
 const SPEAKER_NOTES = {
   en: {
+    "v1.1.0": [
+      "Slide 1 (Cover): Pigu v1.1.0 centers on one theme — Multi-Agent. With Pigu as the hub, Claude, Codex, Gemini, Antigravity, DeepSeek, and remote SSH compute nodes weave into a single collaborative network.",
+      "Slide 2 (Three Modes): Left is today's Agent mode (1-to-1 with a single model). Center is SubAgent mode: User talks only to Main Agent, which dispatches isolated SubAgents that report back without talking to each other. Right is Team mode: a full mesh of Leader and Workers where User can address Leader or directly @mention any Worker in the shared group chat.",
+      "Slide 3 (Cross-Vendor & Cross-Device SSH): On the left is Pigu's compute roster — local CLIs and cloud APIs alongside remote SSH servers with auto-discovered directories and models. On the right, those agents populate real SubAgent and Team graphs: run Codex locally as the brain, delegate backend to Claude and frontend to Gemini in isolated Git worktrees, and dispatch remote GPU regression tests over SSH — routing directly via @claude, @gemini, and @ssh.",
+      "Slide 4 (Why Integrate VS Code): Standalone agent apps like Antigravity 2.0 and Codex Desktop separate chat from the editor, leaving only a read-only Files Changed / Diff pane — forcing constant window-switching to external VS Code for inline edits, Notebooks, or terminals. Pigu embeds your local and remote SSH VS Code right in the side panel: ultra-clean single editor when docked, adaptive right file tree + bottom terminal when popped out, plus 2-way AI context sync strictly isolated from SubAgent/Team workers.",
+      "Slide 5 (5-Way Comparison · Verified Dec 2026): ORCH (MIT CLI) excels at local CLI task queues and worktrees, but is terminal-only with no SSH or mobile. T3 Code (MIT) added cross-host subagents and ACP, yet still lacks Team mesh chat, embedded VS Code, built-in core/cloud API, and zero-app mobile IM. Agents Anywhere (Apache-2.0) supports 3 CLIs with lightweight file/terminal viewing, but lacks multi-agent orchestration and embedded IDE and needs a Connector/backend. Alma (closed-source) offers cloud API + CLI GUI + memory, without multi-host orchestration or embedded IDE. Only Pigu v1.1.0 unites SubAgent + Team chat, cross-SSH auto-deploy, 2-way multi-device VS Code, built-in core + 9 CLIs + cloud API, and 5 zero-app IMs.",
+      "Slide 6 (Closing): Visit the official website for the 1:1 interactive guide, or explore the MIT-licensed GitHub repository. Thank you!",
+    ],
     "v1.0.0": [
       "Welcome to Pigu v1.0.0: put frontier AI compute inside your everyday chat apps, unifying phone, desktop, and remote SSH servers.",
       "Four v1.0 foundations: 9 AI engines in one workbench, zero-amnesia model hot-swapping, one-line SSH to bare servers, and unified MCP / Plugins / Skills.",
@@ -24,6 +32,14 @@ const SPEAKER_NOTES = {
     ],
   },
   zh: {
+    "v1.1.0": [
+      "第 1 页（封面）：今天 Pigu v1.1.0 发布的核心主题只有一个词——Multi-Agent。图中以 Pigu 为中枢，把 Claude、Codex、Gemini、Antigravity、DeepSeek 与远程 SSH 算力机真正织成一张协作网络。",
+      "第 2 页（三种模式）：最左边是我们当前熟悉的 Agent 模式：User 直接和单个 Agent 往返；中间是 SubAgent 模式：User 只跟 Main Agent 沟通，由 Main Agent 拆任务分发给多个 SubAgent，子代理各自独立上下文、彼此不通信，只向 Main Agent 汇报；最右边是 Team 模式：不仅 Leader 和所有 Worker 之间网状全互联，User 在共享群聊里既可以吩咐 Leader，也可以用 @ 直接给任意 Worker 下命令。",
+      "第 3 页（跨模型 + 跨设备 SSH）：左半边是 Pigu 已经接通的算力版图——本机囊括 Claude、Codex、Gemini、Antigravity、DeepSeek 与云端 API；蓝色区域则是通过 SSH 隧道直接纳管的远程算力服务器，自动识别远端目录与远端模型。右半边把它们直接装进第二页的 SubAgent 和 Team 图里：本机 Codex 当大脑，派本机 Claude 写后端、Gemini 改前端（隔离 Git Worktree 互不踩踏），再把蓝色 SSH 节点派去远端 GPU 跑回归测试；群聊里直接 @claude、@gemini、@ssh 即可精准唤醒。",
+      "第 4 页（为什么集成 VS Code）：很多开发者用 Antigravity 2.0 独立客户端或 Codex 桌面端时都会遇到割裂感——右侧只有只读的 Files Changed / Diff 面板，不能顺手改代码、看完整项目目录树、编辑 .ipynb Notebook 或在同屏终端跑命令，每次都要切去外部独立 VS Code。Pigu 直接在右侧栏联动本机与远程 SSH 的 VS Code：停靠时极致聚焦单编辑器，拖出独立弹窗自动展开右侧文件树与底部终端，并支持 AI 双向感知与辅助定位（对 SubAgent/Team Worker 严格隔离不抢焦点）。",
+      "第 5 页（五大产品对比 · 2026 年 12 月最新核实）：ORCH（MIT 开源 CLI）擅长终端任务队列和本机 Worktree 编排，但纯终端无编辑器、无跨 SSH；T3 Code（MIT）已补齐 delegate_task 跨机子代理和 ACP，但仍无 Team 群聊、无右侧内嵌 VS Code、无内置引擎/直连云端 API、手机需装独立 App；Agents Anywhere（Apache-2.0）支持 3 款外部 CLI 并带轻量文件终端查看，但缺多智能体编排与内嵌 IDE，远程需 Connector 与后端；Alma（闭源）主打记忆、云端 API 与桌面聚合，但无多机多代理编排与内嵌 IDE。只有 Pigu v1.1.0 同时打通 SubAgent + Team 群聊、跨 SSH 自装委派、右侧多设备 VS Code 双向联动、内置核心引擎与云端/CLI 混排，以及 5 大日常 IM 免装 App。",
+      "第 6 页（收尾）：欢迎访问官方网站体验 1:1 交互式上手教程，或直接前往 GitHub 仓库查看源码、提 Issue、点亮 Star。谢谢大家！",
+    ],
     "v1.0.0": [
       "欢迎来到 Pigu v1.0.0 正式版：把顶级 AI 算力装进日常聊天框，打通手机、电脑与远程服务器三端协同。",
       "v1.0 四大底座：统管 9 大厂商、同会话换脑不失忆、空白机 SSH 直连、插件/MCP/Skill 统一聚合。",
@@ -63,7 +79,7 @@ function applyStaticLangDom(lang) {
   document.documentElement.setAttribute("lang", isZh ? "zh-CN" : "en")
 
   if (document.getElementById("ppt-viewport")) {
-    document.title = isZh ? "Pigu — 新一代多引擎 AI 编程工作台" : "Pigu — Multi-Engine AI Coding Workbench"
+    document.title = isZh ? "Pigu — Multi-Agent 多引擎 AI 编程工作台" : "Pigu — Multi-Agent AI Coding Workbench"
   } else if (document.getElementById("guide-viewport")) {
     document.title = isZh ? "教程 — Pigu" : "Guide — Pigu"
   }
@@ -454,7 +470,7 @@ function initSlideDeck() {
   const noteVer = document.getElementById("teleprompter-version")
   const noteText = document.getElementById("teleprompter-text")
 
-  let activeDeckName = "v1.0.0"
+  let activeDeckName = "v1.1.0"
   let current = 0
   let showNotes = false
 
@@ -495,13 +511,13 @@ function initSlideDeck() {
     if (nextBtn) {
       if (current === total - 1) {
         nextBtn.textContent =
-          activeDeckName === "v1.0.0"
+          activeDeckName === "v1.1.0"
             ? isZh
               ? "进入上手教程 →"
               : "Open Guide →"
             : isZh
-              ? "回到 v1.0.0 →"
-              : "Back to v1.0.0 →"
+              ? "回到 v1.1.0 →"
+              : "Back to v1.1.0 →"
       } else {
         nextBtn.textContent = isZh ? "下一页 →" : "Next →"
       }
@@ -553,11 +569,11 @@ function initSlideDeck() {
     nextBtn.addEventListener("click", () => {
       const slides = getActiveSlides()
       if (current === slides.length - 1) {
-        if (activeDeckName === "v1.0.0") {
+        if (activeDeckName === "v1.1.0") {
           window.location.href = "guide.html"
           return
         }
-        switchDeck("v1.0.0")
+        switchDeck("v1.1.0")
         return
       }
       goTo(current + 1)
@@ -579,6 +595,7 @@ function initSlideDeck() {
   })
 
   document.addEventListener("keydown", (e) => {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return
     if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
       e.preventDefault()
       goTo(current + 1)
@@ -587,6 +604,14 @@ function initSlideDeck() {
     if (e.key === "ArrowLeft" || e.key === "PageUp") {
       e.preventDefault()
       goTo(current - 1)
+      return
+    }
+    if (e.key === "Home") {
+      goTo(0)
+      return
+    }
+    if (e.key === "End") {
+      goTo(getActiveSlides().length - 1)
       return
     }
     if (e.key === "s" || e.key === "S") {

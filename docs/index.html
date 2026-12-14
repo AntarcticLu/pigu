@@ -3,12 +3,76 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pigu — Multi-Engine AI Coding Workbench</title>
-  <meta name="description" content="Put frontier AI compute inside your everyday chat apps and desktop workbench. Orchestrate 9 CLI engines, hot-swap models in one session, connect remote SSH servers, and code from mobile IMs with zero extra apps." />
+  <title>Pigu — Multi-Agent AI Coding Workbench</title>
+  <meta name="description" content="Pigu v1.1.0: Multi-Agent (Agent / SubAgent / Team) across local models and remote SSH servers, native side-panel VS Code with 2-way AI control, 9+ CLI engines, and zero-app mobile IM control." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <!-- Shared Brand Icon Symbols & SVG Arrow Markers (v1.1.0 Deck) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="geminiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4285F4" />
+        <stop offset="55%" stop-color="#7B61FF" />
+        <stop offset="100%" stop-color="#D96570" />
+      </linearGradient>
+
+      <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--fg-sub)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+
+      <marker id="arr-sub" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--fg)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+
+      <marker id="arr-team" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--primary)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+
+      <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--blue)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+
+      <symbol id="ico-claude" viewBox="-11.5 -11.5 123 123">
+        <path fill="#D97757" d="m19.6 66.5 19.7-11 .3-1-.3-.5h-1l-3.3-.2-11.2-.3L14 53l-9.5-.5-2.4-.5L0 49l.2-1.5 2-1.3 2.9.2 6.3.5 9.5.6 6.9.4L38 49.1h1.6l.2-.7-.9-.8L29 41l-10.6-7-8.6-6.1-1.5-2-.6-4.2 2.7-3 4.6.5 11.7 9L37 36l1.5 1.2.7-.7-.7-1.1L33 25l-8.7-14.7-.7-2.6-.4-3 3-4.2L28 0l4.2.6L33.8 2l6.7 15.3L47 29.9l3 7.2.3 1h.7v-.5l2.5-27.1.3-3.2 1.6-3.8 3-2L61 2.6l2 2.9-1.4 9.5L59 27.1l-1.5 8.2h.9l5.1-6.5 9.9-12.1L77 13l2.3-1.8h4.3l3.1 4.7-1.4 4.9-8.1 10.3-8.5 12.8.3.4h.7l26-5 3.5 1.6.4 1.6-1.4 3.4-32.1 7.3.2.3 9.2.8h6.8l12.6 1 3.3 2 1.9 2.7-.3 2-5.1 2.6-28.2-6.7h-.8v.4l12.9 12L89 80.1l.5 2.4-1.3 2-1.4-.2-20.8-16.8h-.5v.7l11.6 17.4.5 4.5-.7 1.4-2.6 1-2.7-.6-16.5-25.2-.5.4-2.9 30.2-1.3 1.5-3 1.2-2.5-2-1.4-3 6.2-31.1v-.2H49L43 72l-16.2 19.9-1.7.7-3-1.5.3-2.8L44 60.2l-.1-.5h-.3L17.2 77.4l-4.7.6-2-2 .2-3 9-6.5Z" />
+      </symbol>
+
+      <symbol id="ico-codex" viewBox="0 0 40 40">
+        <path fill="#10A37F" d="M32.8377 17.282C33.2127 16.25 33.3072 15.218 33.2127 14.1875C33.1197 13.1571 32.7447 12.1251 32.2752 11.1876C31.4322 9.78209 30.2127 8.6571 28.8072 8.0001C27.3072 7.34461 25.7127 7.15711 24.1197 7.53211C23.3698 6.78212 22.5253 6.12512 21.5878 5.65713C20.6503 5.18913 19.5253 5.00013 18.4948 5.00013C16.8851 4.99074 15.3125 5.48246 13.9948 6.40712C12.6824 7.34311 11.7449 8.6571 11.2754 10.1571C10.1504 10.4376 9.21289 10.9071 8.27539 11.4696C7.4324 12.1251 6.77541 12.9696 6.21291 13.8126C5.36992 15.2195 5.08792 16.8125 5.27542 18.407C5.46399 19.9968 6.11605 21.496 7.1504 22.718C6.79608 23.7086 6.66795 24.7659 6.77541 25.8124C6.86991 26.8444 7.2449 27.8749 7.7129 28.8124C8.55739 30.2194 9.77538 31.3444 11.1824 31.9999C12.6824 32.6569 14.2753 32.8444 15.8698 32.4694C16.6198 33.2194 17.4628 33.8749 18.4003 34.3444C19.3378 34.8139 20.4628 34.9999 21.4948 34.9999C23.1043 35.0097 24.6769 34.5185 25.9947 33.5944C27.3072 32.6569 28.2447 31.3444 28.7127 29.8444C29.7719 29.6432 30.7682 29.1934 31.6197 28.5319C32.4627 27.8749 33.2127 27.1249 33.6822 26.1874C34.5251 24.7819 34.8071 23.1875 34.6196 21.5945C34.4322 20 33.8697 18.5015 32.8377 17.282ZM21.5878 33.0304C20.0878 33.0304 18.9628 32.5609 17.9323 31.7179C17.9323 31.7179 18.0253 31.6234 18.1198 31.6234L24.1197 28.1554C24.2862 28.0803 24.4196 27.9469 24.4947 27.7804C24.5698 27.636 24.6021 27.4731 24.5877 27.3109V18.875L27.1197 20.375V27.3124C27.1455 28.0547 27.0215 28.7945 26.755 29.4878C26.4885 30.181 26.085 30.8134 25.5687 31.3473C25.0523 31.8811 24.4337 32.3054 23.7497 32.5949C23.0658 32.8843 22.3305 33.0314 21.5878 33.0304ZM9.49488 27.8749C8.83789 26.7499 8.55739 25.4374 8.83789 24.125C8.83789 24.125 8.93239 24.2195 9.02539 24.2195L15.0253 27.6874C15.1693 27.7638 15.3325 27.7966 15.4948 27.7819C15.6823 27.7819 15.8698 27.7819 15.9628 27.6874L23.2753 23.4695V26.3749L17.1823 29.9374C16.5506 30.3042 15.8527 30.5427 15.1287 30.6393C14.4046 30.7358 13.6686 30.6884 12.9629 30.4999C11.4629 30.1249 10.2449 29.1874 9.49488 27.8749ZM7.9004 14.8445C8.56239 13.7234 9.58826 12.8627 10.8074 12.4056V19.532C10.8074 19.718 10.8074 19.907 10.9004 20C10.9755 20.1665 11.1089 20.2998 11.2754 20.375L18.5878 24.5944L16.0573 26.0944L10.0574 22.625C9.41842 22.2639 8.85742 21.7797 8.40684 21.2004C7.95627 20.6211 7.62506 19.9582 7.4324 19.25C7.05741 17.8445 7.1504 16.157 7.9004 14.8445ZM28.6197 19.625L21.3073 15.407L23.8377 13.9071L29.8377 17.375C30.7752 17.9375 31.5252 18.6875 31.9947 19.625C32.4642 20.5625 32.7447 21.5945 32.6502 22.7195C32.5603 23.7755 32.1699 24.7837 31.5252 25.6249C30.8697 26.4694 30.0252 27.1249 28.9947 27.4999V20.375C28.9947 20.1875 28.9947 20 28.9002 19.907C28.9002 19.907 28.8072 19.718 28.6197 19.625ZM31.1502 15.875C31.1502 15.875 31.0572 15.782 30.9627 15.782L24.9627 12.3126C24.7752 12.2196 24.6822 12.2196 24.4947 12.2196C24.3072 12.2196 24.1197 12.2196 24.0252 12.3126L16.7128 16.532V13.6251L22.8073 10.0626C23.7448 9.50009 24.7752 9.31259 25.9002 9.31259C26.9322 9.31259 27.9627 9.68759 28.9002 10.3446C29.7447 11.0001 30.4947 11.8446 30.8697 12.7821C31.2447 13.7196 31.3377 14.8445 31.1502 15.875ZM15.4003 21.125L12.8699 19.625V12.5946C12.8699 11.5626 13.1503 10.4376 13.7128 9.59459C14.2753 8.6571 15.1198 8.0001 16.0573 7.53211C17.0127 7.05249 18.0956 6.88812 19.1503 7.06261C20.1823 7.15711 21.2128 7.62511 22.0573 8.2821C22.0573 8.2821 21.9628 8.3751 21.8698 8.3751L15.8698 11.8446C15.7033 11.9197 15.57 12.0531 15.4948 12.2196C15.4003 12.4071 15.4003 12.5001 15.4003 12.6876V21.125ZM16.7128 18.125L19.9948 16.25L23.2753 18.125V21.875L19.9948 23.75L16.7128 21.875V18.125Z" />
+      </symbol>
+
+      <symbol id="ico-gemini" viewBox="0 0 28 28">
+        <path fill="url(#geminiGrad)" d="M14 2C14.7 8.8 19.2 13.3 26 14C19.2 14.7 14.7 19.2 14 26C13.3 19.2 8.8 14.7 2 14C8.8 13.3 13.3 8.8 14 2Z" />
+      </symbol>
+
+      <symbol id="ico-agy" viewBox="0 0 40 40">
+        <path fill="#3186FF" d="M33 34.7c1.8 1.4 4.5.5 2-2.1C27.6 25 29.2 4 20 4S12.5 25 5.1 32.6c-2.7 2.8.2 3.6 2 2.1 6.9-5 6.5-13.8 13-13.8s6 8.8 12.9 13.8Z" />
+      </symbol>
+
+      <symbol id="ico-deepseek" viewBox="0 0 40 40">
+        <path fill="#4D6BFE" d="M35.6638 9.91965C35.3251 9.75432 35.1785 10.0703 34.9811 10.2316C34.9131 10.2836 34.8558 10.3516 34.7985 10.413C34.3025 10.9423 33.7238 11.289 32.9678 11.2476C31.8625 11.1863 30.9186 11.533 30.0839 12.3783C29.9066 11.3356 29.3173 10.7143 28.4213 10.3143C27.9519 10.1063 27.4773 9.89965 27.148 9.44766C26.9186 9.12633 26.856 8.76767 26.7413 8.41568C26.668 8.20235 26.5946 7.98502 26.3506 7.94902C26.084 7.90769 25.98 8.13035 25.876 8.31702C25.4587 9.07967 25.2973 9.91965 25.3133 10.7703C25.3493 12.6849 26.1573 14.2102 27.764 15.2942C27.9466 15.4182 27.9933 15.5435 27.9359 15.7249C27.8266 16.0982 27.696 16.4609 27.5813 16.8355C27.508 17.0742 27.3986 17.1248 27.1426 17.0222C26.2777 16.6504 25.4919 16.1164 24.828 15.4489C23.6854 14.3449 22.6534 13.1263 21.3654 12.1716C21.067 11.9511 20.7606 11.7416 20.4468 11.5436C19.1335 10.2676 20.6201 9.21967 20.9641 9.09567C21.3241 8.965 21.0881 8.51968 19.9254 8.52501C18.7628 8.53035 17.6988 8.91834 16.3428 9.43699C16.1413 9.51421 15.934 9.57529 15.7229 9.61966C14.4557 9.38091 13.1598 9.33506 11.8789 9.48366C9.36565 9.76365 7.35902 10.953 5.88305 12.9809C4.10975 15.4182 3.69243 18.1888 4.20308 21.0768C4.74041 24.122 6.29504 26.6433 8.683 28.6139C11.1603 30.6579 14.0122 31.6592 17.2668 31.4672C19.2428 31.3539 21.4441 31.0886 23.9254 28.9873C24.552 29.2993 25.208 29.4233 26.2986 29.5166C27.1386 29.5953 27.9466 29.4766 28.5719 29.3459C29.5519 29.1379 29.4839 28.23 29.1306 28.0646C26.2573 26.726 26.888 27.2713 26.3133 26.83C27.7746 25.102 29.9746 23.3074 30.8359 17.4928C30.9026 17.0302 30.8452 16.7395 30.8359 16.3662C30.8306 16.1395 30.8826 16.0502 31.1426 16.0249C31.8639 15.95 32.5637 15.7349 33.2025 15.3915C35.0638 14.3742 35.8158 12.7049 35.9931 10.7023C36.0198 10.3956 35.9878 10.081 35.6638 9.91965ZM19.4414 27.9433C16.6562 25.754 15.3055 25.0327 14.7482 25.0634C14.2256 25.0954 14.3202 25.6913 14.4349 26.0807C14.5549 26.4647 14.7109 26.7286 14.9295 27.066C15.0815 27.2886 15.1855 27.6206 14.7789 27.87C13.8816 28.4246 12.3229 27.6833 12.2496 27.6473C10.435 26.578 8.91632 25.1673 7.84834 23.2381C6.81637 21.3808 6.21638 19.3888 6.11771 17.2622C6.09105 16.7475 6.24171 16.5662 6.7537 16.4729C7.42583 16.3442 8.11451 16.3267 8.79233 16.4209C11.6349 16.8368 14.0536 18.1075 16.0828 20.1194C17.2402 21.2661 18.1161 22.6354 19.0188 23.974C19.9788 25.3953 21.0108 26.75 22.3254 27.8593C22.7894 28.2486 23.1587 28.5446 23.5134 28.7619C22.4441 28.8819 20.6601 28.9086 19.4414 27.9433Z" />
+      </symbol>
+
+      <symbol id="ico-ssh" viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="3" fill="none" stroke="#38BDF8" stroke-width="2" />
+        <path d="M6.5 10l3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+
+      <symbol id="ico-opencode" viewBox="0 0 24 24">
+        <path fill="currentColor" d="M8.4 17.4H19.2V21H4.8V13.8H8.4V17.4ZM15.6 10.2V13.8H8.4V10.2H15.6ZM19.2 10.2H15.6V6.6H4.8V3H19.2V10.2Z" />
+      </symbol>
+
+      <symbol id="ico-cursor" viewBox="0 0 40 40">
+        <path fill="currentColor" d="M29.6 14.2 21 9.1a1 1 0 0 0-.9 0l-8.7 5.1c-.2.1-.4.4-.4.7v10.2c0 .3.2.6.4.7l8.7 5.1c.3.2.6.2.9 0l8.6-5.1c.3-.1.4-.4.4-.7V14.9c0-.3-.1-.6-.4-.7Z" />
+      </symbol>
+
+      <symbol id="ico-api" viewBox="0 0 24 24">
+        <path fill="none" stroke="#A78BFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
+      </symbol>
+    </defs>
+  </svg>
+
   <div class="stage-shell">
     <!-- Unified Borderless Top Bar -->
     <header class="site-topbar">
@@ -26,11 +90,12 @@
         <span class="topbar-sep" aria-hidden="true"></span>
 
         <div class="ghost-tabs" role="tablist" aria-label="PPT Version Switcher" data-zh-aria="选择发布会 PPT 版本">
-          <button type="button" class="ghost-tab active mono" data-switch-deck="v1.0.0">v1.0.0</button>
+          <button type="button" class="ghost-tab active mono" data-switch-deck="v1.1.0">v1.1.0</button>
+          <button type="button" class="ghost-tab mono" data-switch-deck="v1.0.0">v1.0.0</button>
           <button type="button" class="ghost-tab mono" data-switch-deck="v0.0.1">v0.0.1</button>
         </div>
 
-        <span id="ppt-counter" class="top-meta mono">01 / 08</span>
+        <span id="ppt-counter" class="top-meta mono">01 / 06</span>
         <button type="button" id="teleprompter-btn" class="ghost-action" data-zh="提词器 (S)">Notes (S)</button>
       </div>
 
@@ -44,7 +109,7 @@
           <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
           </svg>
-          <span id="gh-stars">271</span>
+          <span id="gh-stars">448</span>
         </a>
 
         <button type="button" id="lang-toggle" class="ghost-action" aria-label="Switch language">
@@ -71,9 +136,647 @@
     <main id="ppt-viewport" class="h-viewport">
 
       <!-- ========================================================
-           DECK A: v1.0.0 LAUNCH KEYNOTE (8 SLIDES)
+           DECK 0: v1.1.0 MULTI-AGENT LAUNCH KEYNOTE (6 SLIDES)
            ======================================================== -->
-      <div class="ppt-deck h-track" data-deck="v1.0.0">
+      <div class="ppt-deck h-track" data-deck="v1.1.0">
+        <!-- v1.1.0 Slide 1: Ultra-Minimal Multi-Agent Cover -->
+        <section class="ppt-slide active" style="text-align:center">
+          <div class="v110-cover-stage">
+            <div class="v110-cover-graph-wrap" aria-hidden="true">
+              <svg class="v110-cover-graph-svg" viewBox="0 0 640 240" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <radialGradient id="centerGlow" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.34" />
+                    <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+                  </radialGradient>
+                </defs>
+
+                <circle class="v110-graph-halo" cx="320" cy="120" r="88" fill="url(#centerGlow)" />
+
+                <g stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4 5">
+                  <line x1="88" y1="88" x2="188" y2="48" />
+                  <line x1="88" y1="88" x2="170" y2="188" />
+                  <line x1="188" y1="48" x2="452" y2="48" />
+                  <line x1="452" y1="48" x2="552" y2="88" />
+                  <line x1="552" y1="88" x2="472" y2="188" />
+                  <line x1="170" y1="188" x2="472" y2="188" />
+                </g>
+
+                <g stroke="var(--primary)" stroke-opacity="0.52" stroke-width="2">
+                  <line x1="320" y1="120" x2="188" y2="48" />
+                  <line x1="320" y1="120" x2="452" y2="48" />
+                  <line x1="320" y1="120" x2="170" y2="188" />
+                  <line x1="320" y1="120" x2="472" y2="188" />
+                  <line x1="320" y1="120" x2="88" y2="88" stroke-opacity="0.28" />
+                  <line x1="320" y1="120" x2="552" y2="88" stroke-opacity="0.28" />
+                </g>
+
+                <g fill="var(--primary)" fill-opacity="0.85">
+                  <circle cx="254" cy="84" r="3" />
+                  <circle cx="386" cy="84" r="3" />
+                  <circle cx="245" cy="154" r="3" />
+                  <circle cx="396" cy="154" r="3" />
+                </g>
+
+                <g transform="translate(64, 64)">
+                  <rect width="48" height="48" rx="13" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5" />
+                  <use href="#ico-agy" x="12" y="12" width="24" height="24" />
+                </g>
+
+                <g transform="translate(161, 21)">
+                  <rect width="54" height="54" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <use href="#ico-claude" x="13" y="13" width="28" height="28" />
+                </g>
+
+                <g transform="translate(425, 21)">
+                  <rect width="54" height="54" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <use href="#ico-codex" x="12" y="12" width="30" height="30" />
+                </g>
+
+                <g transform="translate(528, 64)">
+                  <rect width="48" height="48" rx="13" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5" />
+                  <use href="#ico-deepseek" x="10" y="10" width="28" height="28" />
+                </g>
+
+                <g transform="translate(143, 161)">
+                  <rect width="54" height="54" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <use href="#ico-gemini" x="13" y="13" width="28" height="28" />
+                </g>
+
+                <g transform="translate(445, 161)">
+                  <rect width="54" height="54" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <use href="#ico-ssh" x="13" y="13" width="28" height="28" />
+                </g>
+
+                <g transform="translate(282, 82)">
+                  <rect width="76" height="76" rx="22" fill="var(--surface)" stroke="var(--primary)" stroke-width="2" />
+                  <g transform="translate(24, 20) scale(0.35)">
+                    <path opacity="0.28" d="M60 50H20V30H60V50Z" fill="var(--primary)" />
+                    <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="var(--primary)" />
+                  </g>
+                </g>
+              </svg>
+            </div>
+
+            <h1 class="v110-cover-title">Multi-Agent</h1>
+          </div>
+        </section>
+
+        <!-- v1.1.0 Slide 2: Agent / SubAgent / Team Topologies (All with User) -->
+        <section class="ppt-slide">
+          <div class="v110-topo-grid">
+            <!-- 1. Agent -->
+            <div class="v110-topo-card">
+              <div class="v110-topo-card-head">
+                <span class="v110-topo-name">Agent</span>
+                <span class="v110-pill" data-zh="当前模式">Current Mode</span>
+              </div>
+
+              <div class="v110-topo-canvas">
+                <svg class="v110-topo-svg" viewBox="0 0 280 310" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="102" y="28" width="76" height="36" rx="18" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <text x="140" y="51" text-anchor="middle" fill="var(--fg-sub)" font-size="13.5" font-weight="750">User</text>
+
+                  <line x1="140" y1="74" x2="140" y2="168" stroke="var(--fg-sub)" stroke-width="2.1" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+
+                  <rect x="86" y="180" width="108" height="60" rx="16" fill="var(--surface)" stroke="var(--fg)" stroke-width="2.2" />
+                  <text x="140" y="215" text-anchor="middle" fill="var(--fg)" font-size="16" font-weight="820">Agent</text>
+                </svg>
+              </div>
+
+              <div class="v110-topo-caption" data-zh="一对一，单模型完成全部任务">1-to-1 with a single model</div>
+            </div>
+
+            <!-- 2. SubAgent -->
+            <div class="v110-topo-card">
+              <div class="v110-topo-card-head">
+                <span class="v110-topo-name">SubAgent</span>
+                <span class="v110-pill emerald" data-zh="主从分治">Hub-and-Spoke</span>
+              </div>
+
+              <div class="v110-topo-canvas">
+                <svg class="v110-topo-svg" viewBox="0 0 280 310" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="102" y="14" width="76" height="34" rx="17" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <text x="140" y="36" text-anchor="middle" fill="var(--fg-sub)" font-size="13" font-weight="750">User</text>
+
+                  <line x1="140" y1="54" x2="140" y2="88" stroke="var(--fg-sub)" stroke-width="2" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+
+                  <rect x="92" y="96" width="96" height="44" rx="13" fill="var(--emerald-soft)" stroke="var(--emerald)" stroke-width="2.3" />
+                  <text x="140" y="123" text-anchor="middle" fill="var(--fg)" font-size="13.5" font-weight="820">Main Agent</text>
+
+                  <line x1="112" y1="146" x2="66" y2="194" stroke="var(--fg)" stroke-width="2" marker-start="url(#arr-sub)" marker-end="url(#arr-sub)" />
+                  <line x1="140" y1="148" x2="140" y2="234" stroke="var(--fg)" stroke-width="2" marker-start="url(#arr-sub)" marker-end="url(#arr-sub)" />
+                  <line x1="168" y1="146" x2="214" y2="194" stroke="var(--fg)" stroke-width="2" marker-start="url(#arr-sub)" marker-end="url(#arr-sub)" />
+
+                  <rect x="22" y="196" width="44" height="44" rx="12" fill="var(--surface)" stroke="var(--emerald)" stroke-width="2.2" />
+                  <text x="44" y="256" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">SubAgent</text>
+
+                  <rect x="118" y="242" width="44" height="44" rx="12" fill="var(--surface)" stroke="var(--emerald)" stroke-width="2.2" />
+                  <text x="140" y="302" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">SubAgent</text>
+
+                  <rect x="214" y="196" width="44" height="44" rx="12" fill="var(--surface)" stroke="var(--emerald)" stroke-width="2.2" />
+                  <text x="236" y="256" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">SubAgent</text>
+                </svg>
+              </div>
+
+              <div class="v110-topo-caption" data-zh="主代理统一分发，子代理互不通信">Main Agent dispatches, isolated peers</div>
+            </div>
+
+            <!-- 3. Team -->
+            <div class="v110-topo-card featured">
+              <div class="v110-topo-card-head">
+                <span class="v110-topo-name accent">Team</span>
+                <span class="v110-pill primary" data-zh="网状协同">Full Mesh</span>
+              </div>
+
+              <div class="v110-topo-canvas">
+                <svg class="v110-topo-svg" viewBox="0 0 280 310" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="102" y="12" width="76" height="32" rx="16" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <text x="140" y="33" text-anchor="middle" fill="var(--fg-sub)" font-size="13" font-weight="750">User</text>
+
+                  <line x1="140" y1="50" x2="140" y2="88" stroke="var(--fg-sub)" stroke-width="1.9" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+                  <path d="M 108 42 Q 48 76 45 164" fill="none" stroke="var(--fg-sub)" stroke-width="1.7" stroke-dasharray="4 3" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+                  <path d="M 172 42 Q 232 76 235 164" fill="none" stroke="var(--fg-sub)" stroke-width="1.7" stroke-dasharray="4 3" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+
+                  <line x1="116" y1="126" x2="68" y2="170" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                  <line x1="164" y1="126" x2="212" y2="170" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                  <line x1="68" y1="210" x2="116" y2="254" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                  <line x1="212" y1="210" x2="164" y2="254" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                  <line x1="140" y1="140" x2="140" y2="240" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                  <line x1="78" y1="190" x2="202" y2="190" stroke="var(--primary)" stroke-width="2" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+
+                  <rect x="119" y="94" width="42" height="40" rx="12" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="2.4" />
+                  <text x="169" y="114" text-anchor="start" fill="var(--primary)" font-size="12" font-weight="820">Leader</text>
+
+                  <rect x="22" y="170" width="46" height="40" rx="11" fill="var(--surface)" stroke="var(--primary)" stroke-width="2.2" />
+                  <text x="45" y="226" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">Worker</text>
+
+                  <rect x="212" y="170" width="46" height="40" rx="11" fill="var(--surface)" stroke="var(--primary)" stroke-width="2.2" />
+                  <text x="235" y="226" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">Worker</text>
+
+                  <rect x="119" y="248" width="42" height="42" rx="12" fill="var(--surface)" stroke="var(--primary)" stroke-width="2.2" />
+                  <text x="171" y="274" text-anchor="start" fill="var(--fg-sub)" font-size="12" font-weight="750">...Agents</text>
+                </svg>
+              </div>
+
+              <div class="v110-topo-caption accent" data-zh="成员直连，用户可直达任意成员">Mesh peers — address any member</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.1.0 Slide 3: Cross-Vendor & Cross-Device SSH + @ Routing -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <h2 class="slide-title" data-zh="跨厂商 · <span class=&quot;accent-text&quot;>跨设备 SSH 协同</span>">Cross-Vendor · <span class="accent-text">Cross-Device SSH</span></h2>
+          </div>
+
+          <div class="v110-cross-grid">
+            <!-- Left: Local Models vs SSH Compute -->
+            <div class="v110-roster-panel">
+              <div class="v110-roster-section-head">
+                <span data-zh="本机模型 / CLI">Local Models / CLIs</span>
+                <span class="v110-pill emerald mono">Local</span>
+              </div>
+
+              <div class="v110-engine-grid">
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-claude" /></svg>
+                  <span>Claude</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-codex" /></svg>
+                  <span>Codex</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-gemini" /></svg>
+                  <span>Gemini</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-agy" /></svg>
+                  <span>Antigravity</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-deepseek" /></svg>
+                  <span>DeepSeek</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="16" height="16"><use href="#ico-opencode" /></svg>
+                  <span>OpenCode</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-cursor" /></svg>
+                  <span>Cursor</span>
+                </div>
+                <div class="v110-engine-chip">
+                  <svg width="18" height="18"><use href="#ico-api" /></svg>
+                  <span data-zh="云端 API">Cloud API</span>
+                </div>
+              </div>
+
+              <div class="v110-ssh-box">
+                <div class="v110-roster-section-head">
+                  <span style="color:var(--blue);display:inline-flex;align-items:center;gap:6px">
+                    <svg width="16" height="16"><use href="#ico-ssh" /></svg>
+                    <span data-zh="远程算力机（SSH 隧道）">Remote Compute (SSH)</span>
+                  </span>
+                  <span class="v110-pill blue mono">SSH</span>
+                </div>
+
+                <div class="v110-ssh-chip-row">
+                  <span class="v110-ssh-mini-chip">
+                    <svg width="14" height="14"><use href="#ico-claude" /></svg>
+                    <span data-zh="远端 Claude">Remote Claude</span>
+                  </span>
+                  <span class="v110-ssh-mini-chip">
+                    <svg width="14" height="14"><use href="#ico-codex" /></svg>
+                    <span data-zh="远端 Codex">Remote Codex</span>
+                  </span>
+                  <span class="v110-ssh-mini-chip">
+                    <svg width="14" height="14"><use href="#ico-api" /></svg>
+                    <span data-zh="远端云模型">Remote Cloud API</span>
+                  </span>
+                </div>
+
+                <div class="mono" style="font-size:11.5px;color:var(--fg-sub)" data-zh="gpu-server · ~/project（自动识别远端目录与模型）">
+                  gpu-server · ~/project (auto-detect dirs &amp; models)
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: SubAgent & Team Populated Graphs + @ Bar -->
+            <div class="v110-cross-right">
+              <div class="v110-mini-topo-pair">
+                <div class="v110-mini-topo-card">
+                  <div class="v110-mini-topo-head">
+                    <span>SubAgent</span>
+                    <span class="v110-pill emerald mono" style="font-size:11px" data-zh="跨机委派">Cross-Host</span>
+                  </div>
+                  <div class="v110-mini-topo-canvas">
+                    <svg class="v110-topo-svg" viewBox="0 0 260 245" fill="none" xmlns="http://www.w3.org/2000/svg">
+                      <rect x="97" y="6" width="66" height="26" rx="13" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.4" />
+                      <text x="130" y="23" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">User</text>
+                      <line x1="130" y1="36" x2="130" y2="58" stroke="var(--fg-sub)" stroke-width="1.8" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+
+                      <rect x="104" y="64" width="52" height="46" rx="13" fill="var(--emerald-soft)" stroke="var(--emerald)" stroke-width="2" />
+                      <use href="#ico-codex" x="116" y="73" width="28" height="28" />
+                      <text x="166" y="91" text-anchor="start" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Codex</text>
+
+                      <line x1="104" y1="112" x2="62" y2="148" stroke="var(--fg)" stroke-width="1.8" marker-start="url(#arr-sub)" marker-end="url(#arr-sub)" />
+                      <line x1="130" y1="116" x2="130" y2="178" stroke="var(--fg)" stroke-width="1.8" marker-start="url(#arr-sub)" marker-end="url(#arr-sub)" />
+                      <line x1="156" y1="112" x2="198" y2="148" stroke="var(--blue)" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+
+                      <rect x="20" y="150" width="44" height="44" rx="12" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.8" />
+                      <use href="#ico-claude" x="30" y="160" width="24" height="24" />
+                      <text x="42" y="209" text-anchor="middle" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Claude</text>
+
+                      <rect x="108" y="184" width="44" height="44" rx="12" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.8" />
+                      <use href="#ico-gemini" x="118" y="194" width="24" height="24" />
+                      <text x="130" y="241" text-anchor="middle" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Gemini</text>
+
+                      <rect x="196" y="150" width="44" height="44" rx="12" fill="var(--blue-soft)" stroke="var(--blue)" stroke-width="2.2" />
+                      <use href="#ico-ssh" x="206" y="160" width="24" height="24" />
+                      <text x="218" y="209" text-anchor="middle" fill="var(--blue)" font-size="10.5" font-weight="850">SSH</text>
+                    </svg>
+                  </div>
+                </div>
+
+                <div class="v110-mini-topo-card" style="border-color:var(--primary-border)">
+                  <div class="v110-mini-topo-head">
+                    <span class="accent-text">Team</span>
+                    <span class="v110-pill primary mono" style="font-size:11px">Worktree + SSH</span>
+                  </div>
+                  <div class="v110-mini-topo-canvas">
+                    <svg class="v110-topo-svg" viewBox="0 0 260 245" fill="none" xmlns="http://www.w3.org/2000/svg">
+                      <rect x="97" y="6" width="66" height="26" rx="13" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.4" />
+                      <text x="130" y="23" text-anchor="middle" fill="var(--fg-sub)" font-size="11.5" font-weight="750">User</text>
+                      <line x1="130" y1="36" x2="130" y2="56" stroke="var(--fg-sub)" stroke-width="1.7" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+                      <path d="M 100 28 Q 48 52 44 118" fill="none" stroke="var(--fg-sub)" stroke-width="1.5" stroke-dasharray="3.5 2.5" marker-start="url(#arr-muted)" marker-end="url(#arr-muted)" />
+                      <path d="M 160 28 Q 212 52 216 118" fill="none" stroke="var(--blue)" stroke-width="1.5" stroke-dasharray="3.5 2.5" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+
+                      <line x1="108" y1="90" x2="66" y2="128" stroke="var(--primary)" stroke-width="1.8" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                      <line x1="152" y1="90" x2="194" y2="128" stroke="var(--blue)" stroke-width="1.8" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+                      <line x1="66" y1="162" x2="108" y2="200" stroke="var(--primary)" stroke-width="1.8" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                      <line x1="194" y1="162" x2="152" y2="200" stroke="var(--blue)" stroke-width="1.8" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+                      <line x1="130" y1="104" x2="130" y2="188" stroke="var(--primary)" stroke-width="1.8" marker-start="url(#arr-team)" marker-end="url(#arr-team)" />
+                      <line x1="74" y1="145" x2="186" y2="145" stroke="var(--blue)" stroke-width="1.8" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+
+                      <rect x="108" y="60" width="44" height="42" rx="11" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="2.1" />
+                      <use href="#ico-codex" x="117" y="68" width="26" height="26" />
+                      <text x="160" y="84" text-anchor="start" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Codex</text>
+
+                      <rect x="22" y="124" width="44" height="42" rx="11" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.9" />
+                      <use href="#ico-claude" x="32" y="133" width="24" height="24" />
+                      <text x="44" y="180" text-anchor="middle" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Claude</text>
+
+                      <rect x="194" y="124" width="44" height="42" rx="11" fill="var(--blue-soft)" stroke="var(--blue)" stroke-width="2.2" />
+                      <use href="#ico-ssh" x="204" y="133" width="24" height="24" />
+                      <text x="216" y="180" text-anchor="middle" fill="var(--blue)" font-size="10.5" font-weight="850">SSH</text>
+
+                      <rect x="108" y="194" width="44" height="42" rx="11" fill="var(--surface)" stroke="var(--primary)" stroke-width="1.9" />
+                      <use href="#ico-gemini" x="118" y="203" width="24" height="24" />
+                      <text x="160" y="219" text-anchor="start" fill="var(--fg-sub)" font-size="10.5" font-weight="750">Gemini</text>
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <div class="v110-mention-bar">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="v110-pill primary mono" data-zh="@ 调度">@ Route</span>
+                  <span data-zh="<span class=&quot;v110-mention-token&quot;>@claude</span> 写后端接口"><span class="v110-mention-token">@claude</span> API</span>
+                  <span style="color:var(--muted)">·</span>
+                  <span data-zh="<span class=&quot;v110-mention-token&quot;>@gemini</span> 改前端表单"><span class="v110-mention-token">@gemini</span> UI</span>
+                  <span style="color:var(--muted)">·</span>
+                  <span data-zh="<span class=&quot;v110-mention-token ssh&quot;>@ssh</span> 远端 GPU 跑回归"><span class="v110-mention-token ssh">@ssh</span> GPU tests</span>
+                </div>
+                <span class="mono" style="font-size:11.5px;color:var(--muted);flex-shrink:0" data-zh="群聊直达唤醒">Group Routing</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.1.0 Slide 4: Why Integrate VS Code -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:20px">
+            <h2 class="slide-title" data-zh="只看不能改 <span style=&quot;color:var(--muted);font-weight:400;margin:0 8px&quot;>vs</span> <span class=&quot;accent-text&quot;>右侧联动 VS Code</span>">View Only <span style="color:var(--muted);font-weight:400;margin:0 8px">vs</span> <span class="accent-text">Live VS Code Panel</span></h2>
+          </div>
+
+          <div class="v110-split-stage">
+            <div class="v110-split-col-left">
+              <div class="v110-col-header">
+                <span class="v110-col-title" data-zh="Antigravity 2.0 / Codex 桌面端">Antigravity 2.0 / Codex Desktop</span>
+                <span class="v110-pill red" data-zh="只读查看">Read-Only</span>
+              </div>
+
+              <div class="v110-mock-frame">
+                <div class="v110-app-split">
+                  <div class="v110-app-subpane">
+                    <span class="mono" style="font-size:11px;color:var(--muted);font-weight:750">CHAT</span>
+                    <div style="height:26px;border-radius:8px;background:var(--surface-2)"></div>
+                    <div style="height:44px;border-radius:8px;background:var(--surface-2)"></div>
+                    <div style="margin-top:auto;height:28px;border-radius:8px;border:1px solid var(--border)"></div>
+                  </div>
+
+                  <div class="v110-app-subpane">
+                    <div class="v110-readonly-banner">
+                      <span>🔒 Files Changed (Diff)</span>
+                      <span class="mono">READ-ONLY</span>
+                    </div>
+                    <div class="v110-diff-line v110-diff-del mono">- const port = 3000</div>
+                    <div class="v110-diff-line v110-diff-add mono">+ const port = 48731</div>
+                    <div style="margin-top:auto;display:flex;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">
+                      <span data-zh="✕ 无完整目录树">✕ No full tree</span>
+                      <span>·</span>
+                      <span data-zh="✕ 不能直接手改">✕ No inline edit</span>
+                      <span>·</span>
+                      <span data-zh="✕ 无 Notebook">✕ No Notebook</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="v110-jumpout-box">
+                  <span data-zh="想自己改代码 / 跑终端？">Need to edit code or run terminal?</span>
+                  <span class="mono" data-zh="↗ 切去外部独立 VS Code">↗ Jump to external VS Code</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="v110-split-divider">
+              <div class="v110-vs-badge mono">VS</div>
+            </div>
+
+            <div class="v110-split-col-right">
+              <div class="v110-col-header">
+                <span class="v110-col-title accent-text">Pigu v1.1.0</span>
+                <span class="v110-pill primary" data-zh="右侧原生联动">Native Side Panel</span>
+              </div>
+
+              <div class="v110-mock-frame pigu-ide">
+                <div class="v110-app-split">
+                  <div class="v110-app-subpane">
+                    <span class="mono" style="font-size:11px;color:var(--primary);font-weight:800">CHAT</span>
+                    <div style="height:28px;border-radius:8px;background:var(--primary-soft);border:1px solid var(--primary-border)"></div>
+                    <div style="padding:7px 8px;border-radius:8px;background:var(--surface-2);font-size:11px;color:var(--primary);font-weight:750;text-align:center" data-zh="⇄ AI 双向联动">
+                      ⇄ 2-Way AI Sync
+                    </div>
+                    <div style="margin-top:auto;height:28px;border-radius:8px;border:1px solid var(--border)"></div>
+                  </div>
+
+                  <div class="v110-app-subpane" style="border-color:var(--primary-border)">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                      <div style="display:flex;gap:5px">
+                        <span class="v110-pill primary mono" style="padding:2px 8px;font-size:10.5px" data-zh="VS Code · 本机">VS Code · Local</span>
+                        <span class="v110-pill blue mono" style="padding:2px 8px;font-size:10.5px">SSH</span>
+                      </div>
+                      <span class="mono" style="font-size:10.5px;color:var(--muted)" data-zh="↗ 独立弹窗">↗ Popout</span>
+                    </div>
+
+                    <div class="v110-vsc-live-grid">
+                      <div class="v110-vsc-editor-col">
+                        <div class="v110-vsc-code-box mono">
+                          <div style="color:var(--muted);font-size:10px" data-zh="app.ts · 可直接编辑">app.ts · live editable</div>
+                          <div><span style="color:var(--blue)">export</span> function run() {</div>
+                          <div>&nbsp;&nbsp;return <span style="color:var(--primary)">"live"</span></div>
+                          <div>}</div>
+                        </div>
+                        <div class="v110-vsc-term-box mono">$ bun test &nbsp;✓ 108</div>
+                      </div>
+
+                      <div class="v110-vsc-tree-box mono">
+                        <div style="font-weight:800;color:var(--fg)">FILES</div>
+                        <div>▾ src</div>
+                        <div style="color:var(--primary)">&nbsp;app.ts</div>
+                        <div>&nbsp;demo.ipynb</div>
+                        <div>&nbsp;server.ts</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="v110-tag-row-3">
+                  <div class="v110-mini-stat-pill" data-zh="项目文件树">Project File Tree</div>
+                  <div class="v110-mini-stat-pill" data-zh="文件 / Notebook 编辑">Code &amp; Notebooks</div>
+                  <div class="v110-mini-stat-pill" data-zh="集成终端">Integrated Terminal</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.1.0 Slide 5: 5-Way Comparison Table (Fact-Checked Dec 2026) -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:20px">
+            <h2 class="slide-title" data-zh="五大产品，<span class=&quot;accent-text&quot;>同台对比。</span>">Five Tools, <span class="accent-text">Side by Side.</span></h2>
+          </div>
+
+          <div class="v110-table-wrap">
+            <table class="v110-cmp-table">
+              <thead>
+                <tr>
+                  <th data-zh="核心维度">Dimension</th>
+                  <th class="col-pigu-head">Pigu v1.1.0</th>
+                  <th class="col-orch-head">ORCH</th>
+                  <th>T3 Code</th>
+                  <th>Agents Anywhere</th>
+                  <th>Alma</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td data-zh="多智能体协同">Multi-Agent</td>
+                  <td class="col-pigu" data-zh="✓ SubAgent + Team 群聊">✓ SubAgent + Team Chat</td>
+                  <td class="cell-partial" data-zh="△ CLI 队列 / Worktree">△ CLI Queue / Worktree</td>
+                  <td class="cell-partial" data-zh="△ 子代理（无 Team 群聊）">△ Subagents (No Team)</td>
+                  <td class="cell-no" data-zh="✕ 单会话管理">✕ Single-Session Mgmt</td>
+                  <td class="cell-partial" data-zh="△ 依赖 CLI 原生">△ Native CLI Only</td>
+                </tr>
+                <tr>
+                  <td data-zh="跨设备 SSH 协同">Cross-Device SSH</td>
+                  <td class="col-pigu" data-zh="✓ 跨机委派 + 86MB 自装">✓ Cross-Host + 86MB Auto</td>
+                  <td class="cell-no" data-zh="✕ 仅本机 Worktree">✕ Local Worktree Only</td>
+                  <td class="cell-yes-muted" data-zh="✓ SSH / 跨机委派">✓ SSH / Cross-Host</td>
+                  <td class="cell-partial" data-zh="△ 需 Connector + 后端">△ Connector + Backend</td>
+                  <td class="cell-no" data-zh="✕ 本机 / LAN 中继">✕ Local / LAN Relay</td>
+                </tr>
+                <tr>
+                  <td data-zh="右侧联动 VS Code">Embedded VS Code</td>
+                  <td class="col-pigu" data-zh="✓ 本机/SSH 联动 + 双向控">✓ Local/SSH + 2-Way AI</td>
+                  <td class="cell-no" data-zh="✕ 纯终端无编辑器">✕ Terminal Only</td>
+                  <td class="cell-no" data-zh="✕ 仅 Diff / 跳外部 IDE">✕ Diff / External IDE</td>
+                  <td class="cell-partial" data-zh="△ 轻量文件与终端查看">△ Light File &amp; Term View</td>
+                  <td class="cell-no" data-zh="✕ 无内嵌 IDE">✕ No Embedded IDE</td>
+                </tr>
+                <tr>
+                  <td data-zh="引擎与云端混排">Engines &amp; Cloud</td>
+                  <td class="col-pigu" data-zh="✓ 内置引擎 + 9 CLI + 云端 API">✓ Core + 9 CLIs + API</td>
+                  <td class="cell-partial" data-zh="△ 仅外部 CLI 适配">△ External CLIs Only</td>
+                  <td class="cell-partial" data-zh="△ 仅外部 CLI（含 ACP）">△ Ext. CLIs (w/ ACP)</td>
+                  <td class="cell-partial" data-zh="△ 仅 3 款外部 CLI">△ 3 External CLIs Only</td>
+                  <td class="cell-yes-muted" data-zh="✓ 云端 API + 外部 CLI">✓ Cloud API + Ext. CLIs</td>
+                </tr>
+                <tr>
+                  <td data-zh="手机远程 &amp; 共享">Mobile &amp; Sharing</td>
+                  <td class="col-pigu" data-zh="✓ 5 大 IM 免装 + 群共享">✓ 5 IMs Zero-App + Groups</td>
+                  <td class="cell-no" data-zh="✕ 无移动端">✕ No Mobile</td>
+                  <td class="cell-partial" data-zh="△ 需装独立 App / Web">△ Separate App / Web</td>
+                  <td class="cell-partial" data-zh="△ 需装独立 App / Web">△ Separate App / Web</td>
+                  <td class="cell-partial" data-zh="△ 需装独立 App（LAN）">△ Separate App (LAN)</td>
+                </tr>
+                <tr>
+                  <td data-zh="开源与内置核心">Open Source Core</td>
+                  <td class="col-pigu" data-zh="✓ MIT + 内置核心引擎">✓ MIT + Built-in Core</td>
+                  <td class="cell-yes-muted" data-zh="✓ MIT（无内置引擎）">✓ MIT (No Core)</td>
+                  <td class="cell-yes-muted" data-zh="✓ MIT（无内置引擎）">✓ MIT (No Core)</td>
+                  <td class="cell-yes-muted" data-zh="✓ Apache-2.0（无内置）">✓ Apache-2.0 (No Core)</td>
+                  <td class="cell-no" data-zh="✕ 闭源应用">✕ Closed Source</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- v1.1.0 Slide 6: Official Website & GitHub Repo Showcase -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:24px">
+            <h2 class="slide-title" data-zh="开源共建，<span class=&quot;accent-text&quot;>即刻探索。</span>">Open Source, <span class="accent-text">Explore Now.</span></h2>
+          </div>
+
+          <div class="v110-web-grid">
+            <a class="v110-browser-card" href="https://antarcticlu.github.io/pigu/" target="_blank" rel="noopener">
+              <div class="v110-browser-chrome">
+                <div class="v110-traffic-dots">
+                  <span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span>
+                </div>
+                <div class="v110-url-bar mono">antarcticlu.github.io/pigu</div>
+              </div>
+
+              <div class="v110-browser-preview" style="align-items:center;justify-content:center;text-align:center;gap:14px">
+                <div style="width:62px;height:62px;border-radius:18px;background:var(--surface);border:1.5px solid var(--primary-border);display:inline-flex;align-items:center;justify-content:center;color:var(--primary)">
+                  <svg width="28" height="34" viewBox="0 0 80 100" fill="none">
+                    <path opacity="0.25" d="M60 50H20V30H60V50Z" fill="currentColor" />
+                    <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="currentColor" />
+                  </svg>
+                </div>
+                <svg height="36" viewBox="0 0 114 42" fill="none" style="color:var(--fg)">
+                  <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="currentColor" />
+                  <path d="M6 30H18V12H6V30ZM24 36H6V42H0V6H24V36Z" fill="currentColor" />
+                  <path opacity="0.22" d="M48 30H36V18H48V30Z" fill="currentColor" />
+                  <path d="M48 6H36V0H48V6ZM48 36H36V12H48V36Z" fill="currentColor" />
+                  <path opacity="0.22" d="M78 24H66V18H78V24Z" fill="currentColor" />
+                  <path d="M78 12H66V24H78V12ZM84 42H60V36H78V30H60V6H84V42Z" fill="currentColor" />
+                  <path opacity="0.22" d="M108 30H96V18H108V30Z" fill="currentColor" />
+                  <path d="M96 6V30H108V6H114V36H90V6H96Z" fill="currentColor" />
+                </svg>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+                  <span class="v110-pill primary mono">RELEASE v1.1.0</span>
+                  <span class="v110-pill" data-zh="1:1 交互式教程">1:1 Interactive Guide</span>
+                </div>
+              </div>
+
+              <div class="v110-browser-footer">
+                <div>
+                  <div style="font-size:17px;font-weight:820" data-zh="Pigu 官方网站">Pigu Official Website</div>
+                  <div class="mono" style="font-size:12px;color:var(--muted)">https://antarcticlu.github.io/pigu/</div>
+                </div>
+                <span class="v110-pill primary" data-zh="访问官网 ↗">Visit Site ↗</span>
+              </div>
+            </a>
+
+            <a class="v110-browser-card" href="https://github.com/AntarcticLu/pigu" target="_blank" rel="noopener">
+              <div class="v110-browser-chrome">
+                <div class="v110-traffic-dots">
+                  <span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span>
+                </div>
+                <div class="v110-url-bar mono">github.com/AntarcticLu/pigu</div>
+              </div>
+
+              <div class="v110-browser-preview">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                  <div style="display:flex;align-items:center;gap:10px">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+                    </svg>
+                    <span class="mono" style="font-size:16px;font-weight:820">AntarcticLu / pigu</span>
+                  </div>
+                  <span class="v110-pill emerald mono">MIT</span>
+                </div>
+
+                <div class="v110-repo-file-list mono">
+                  <div class="v110-repo-file-row">
+                    <span>📁 packages/core</span>
+                    <span style="color:var(--muted)">Swarm · SubAgent · MCP</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📁 packages/gui-plugins</span>
+                    <span style="color:var(--muted)">VS Code · SSH · Team UI</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📁 packages/app</span>
+                    <span style="color:var(--muted)">Desktop Workspace</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📄 CHANGELOG.md</span>
+                    <span class="accent-text">v1.1.0</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="v110-browser-footer">
+                <div>
+                  <div style="font-size:17px;font-weight:820" data-zh="GitHub 开源仓库">GitHub Repository</div>
+                  <div class="mono" style="font-size:12px;color:var(--muted)">https://github.com/AntarcticLu/pigu</div>
+                </div>
+                <span class="v110-pill primary" data-zh="Star &amp; 源码 ↗">Star &amp; Source ↗</span>
+              </div>
+            </a>
+          </div>
+        </section>
+      </div>
+
+      <!-- ========================================================
+           DECK A: v1.0.0 LAUNCH KEYNOTE ARCHIVE (8 SLIDES)
+           ======================================================== -->
+      <div class="ppt-deck h-track" data-deck="v1.0.0" hidden>
         <!-- v1.0.0 Slide 1 -->
         <section class="ppt-slide active" style="text-align:center">
           <div class="hero-emblem">

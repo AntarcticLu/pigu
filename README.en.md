@@ -36,26 +36,26 @@
 
 ## 01 · Core Capabilities
 
+- **Multi-Agent Collaboration (`Agent / SubAgent / Team`)**: Switch seamlessly right from the composer—**SubAgent** hub-and-spoke delegation across mixed models and remote SSH hosts (with conversational `.opencode/agents/*.md` management and isolated sub-contexts), and **Team** full-mesh group chat (`Leader + Worker`) with direct `@member` routing, isolated local Git Worktrees with diff merge, and cross-device SSH workers.
+- **Native Multi-Device Embedded VS Code (with 2-Way AI Sync & Files Browser)**: Edit local and remote SSH workspaces directly in the side panel without jumping out to a separate IDE—minimal single-editor focus when docked, adaptive right file tree + bottom terminal when popped out to another display, native `.ipynb` Notebook support, simultaneous Local + SSH side-by-side tabs (scoped tokens & `0600` isolation), 2-way AI editor/terminal awareness (strictly isolated from SubAgent/Team workers), plus a built-in project **Files** browser whenever VS Code isn't running.
 - **Unify 9+ Local Coding CLIs**: Zero-config discovery and real-time 2-way sync across `Claude Code`, `OpenAI Codex`, `Antigravity`, `OpenCode`, `DeepSeek Harness`, `Gemini CLI`, `Cursor`, `Copilot`, and `Aider`.
 - **Lossless Mid-Session Relay**: Switch freely between local CLI agents and cloud APIs (OpenAI, Anthropic, Gemini, DeepSeek, or custom endpoints) inside the same thread, with native `/compact`, `/review`, `/init`, and `/goal` passthrough.
 - **Zero-App Mobile IM Control**: Connect **Feishu (Lark), WeChat, DingTalk, WeCom, and QQ** with no public IP or port forwarding. Full 3-hop `Phone ⇄ Local Pigu ⇄ Remote SSH` control, high-speed file delivery, group compute sharing, `.access` permissions, and full audit trails.
-- **Live Artifacts Sandbox**: Render `HTML / CSS / JS`, `React (JSX / TSX + Tailwind + Recharts)`, and `SVG` right in the side panel—accessible to both external CLIs and cloud APIs via the built-in `pigu-builtin` MCP bridge.
-- **Visual Dual-Column `.md` Memory**: Toggle and edit Global and Project `.md` rules from the composer drawer, synced automatically to `CLAUDE.md`, `AGENTS.md`, and `.gemini/GEMINI.md`.
+- **Live Artifacts Sandbox & Visual `.md` Memory**: Render `HTML / CSS / JS`, `React (JSX / TSX + Tailwind + Recharts)`, and `SVG` right in the side panel via the built-in `pigu-builtin` MCP bridge; toggle and edit Global and Project `.md` rules synced automatically to `CLAUDE.md`, `AGENTS.md`, and `.gemini/GEMINI.md`.
 - **Zero-Preinstall SSH & 1-Click Hot Upgrade**: Connect to any Linux or GPU compute node (with local binary stream relay for air-gapped networks), inspect per-device versions, and hot-upgrade remote daemons in one click. Built-in 100ms live patch previews and 90s semantic stall recovery eliminate streaming hangs.
 
 ---
 
 ## 02 · Head-to-Head Comparison
 
-| Dimension | **Pigu** | Alma | T3 Code | Agents Anywhere |
-| :--- | :---: | :---: | :---: | :---: |
-| **Mobile with Zero Extra App** | **✓ 5 Daily IMs** | ✕ Custom App | ✕ Custom App | ✕ Custom App |
-| **3-Way High-Speed File Sync** | **✓ Direct to SSH** | ✕ None | ✕ None | ✕ In-app only |
-| **Group Sharing & Audit Trail** | **✓ ACL + Audit** | ✕ 1:1 only | ✕ Personal only | ✕ No group mode |
-| **Open Source & Native Engine** | **✓ MIT + Built-in** | ✕ Proprietary | ✕ External only | ✕ External only |
-| **Mid-Thread Local + Cloud Switch** | **✓ Lossless Relay** | ✕ Split threads | ✕ CLI only | ✕ Single engine |
-| **Shared Sandbox & Visual Memory** | **✓ All Engines** | ✕ Partial | ✕ None | ✕ None |
-| **Blank SSH Auto-Install** | **✓ 86.5 MB Auto** | ✕ 215 MB Manual | ✕ 3-Host Cap | ✕ Heavy Backend |
+| Dimension | **Pigu v1.1.0** | ORCH | T3 Code | Agents Anywhere | Alma |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Multi-Agent** | **✓ SubAgent + Team Chat** | △ CLI Queue / Worktree | △ Subagents (No Team Chat) | ✕ Single-Session Mgmt | △ Native CLI Only |
+| **Cross-Device SSH** | **✓ Cross-Host + 86.5MB Auto** | ✕ Local Worktree Only | ✓ SSH / Cross-Host | △ Connector + Backend | ✕ Local / LAN Relay |
+| **Embedded VS Code** | **✓ Local/SSH + 2-Way AI** | ✕ Terminal Only | ✕ Diff Only / External IDE | △ Light File & Term View | ✕ No Embedded IDE |
+| **Engines & Cloud** | **✓ Core + 9 CLIs + Cloud API** | △ External CLIs Only | △ External CLIs (w/ ACP) | △ 3 External CLIs Only | ✓ Cloud API + Ext. CLIs |
+| **Mobile & Sharing** | **✓ 5 IMs Zero-App + Groups** | ✕ No Mobile | △ Separate App / Web | △ Separate App / Web | △ Separate App (LAN) |
+| **Open Source Core** | **✓ MIT + Built-in Engine** | ✓ MIT (No Core Engine) | ✓ MIT (No Core Engine) | ✓ Apache-2.0 (No Core) | ✕ Closed Source |
 
 > **Ultra-Slim Footprint**: macOS Desktop **243 MB** (vs OpenCode 288 MB / Codex 510 MB), Windows Portable **278 MB**, Linux single-file server **86.5 MB**.
 
