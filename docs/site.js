@@ -1210,7 +1210,7 @@ function initGuideLab() {
     } else if (mode === "latest") {
       sshUpgBtn.textContent = isZh ? "已是最新" : "Up to date"
     } else {
-      sshUpgBtn.textContent = isZh ? "升级至 v1.0.9" : "Upgrade to v1.0.9"
+      sshUpgBtn.textContent = isZh ? "升级至 v1.1.0" : "Upgrade to v1.1.0"
     }
   }
 
@@ -1254,7 +1254,7 @@ function initGuideLab() {
         sshUpgBtn.dataset.mode = "latest"
         syncSshUpgradeText()
         sshUpgBtn.className = "v2-btn ghost hl-target active"
-        if (sshVer) sshVer.textContent = "v1.0.9"
+        if (sshVer) sshVer.textContent = "v1.1.0"
         requestAnimationFrame(drawAllStageArrows)
       }, 800)
     })
