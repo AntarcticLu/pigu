@@ -8,6 +8,7 @@ import { createMemo, onCleanup, type Accessor } from "solid-js"
 import { createStore } from "solid-js/store"
 import { commandPaletteOptions, useCommand, type CommandOption } from "@/shell/commands/command"
 import { useFile } from "@/workspaces/files/model"
+import { isDelegatedSession } from "@/home/sessions/index"
 import type { ServerCtx } from "@/runtime/server/runtime"
 import { useServer } from "@/runtime/server/current"
 import { useLanguage } from "@/runtime/i18n/language"
@@ -279,6 +280,8 @@ export function createServerSessionEntries(props: {
     return sessions.flatMap((session) => {
       if (!!session.time.archived !== !!props.archived) return []
 
+      if (isDelegatedSession(session) && !looksLikeSessionID(search)) return []
+
       const project = projectForSession(session, projects)
 
       return [
@@ -377,7 +380,7 @@ export function createKnownServerSessions(context: Accessor<ServerCtx | undefine
     const merged = new Map([...cached, ...server.data.session.list()].map((session) => [session.id, session] as const))
 
     return server.data.session.apply(
-      [...merged.values()].filter((session) => !session.parentID && !session.time.archived),
+      [...merged.values()].filter((session) => !isDelegatedSession(session) && !session.time.archived),
     )
   }
 }

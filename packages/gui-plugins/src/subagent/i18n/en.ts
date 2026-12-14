@@ -1,5 +1,5 @@
 export default {
-  "tab.title": "Subagent",
+  "tab.title": "SubAgent",
   "divider.main": "Main Agent",
   "divider.subagent": "Subagent",
   "main.name": "Supervisor",
@@ -41,7 +41,7 @@ export default {
   "remove.confirm": "Remove",
   "builtin.exploreTag": "Read-only",
   "builtin.generalTag": "General",
-  "empty.hint": "No subagents yet. Create one via chat with Supervisor, or add a built-in template.",
+  "empty.hint": "Chat with Supervisor on the left to create subagents as needed.",
   "templates.label": "Templates",
   "detail.toggle": "Details",
   "detail.description": "Description",

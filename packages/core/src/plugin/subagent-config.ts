@@ -531,10 +531,39 @@ export const Plugin = define({
           Effect.gen(function* () {
             const targetDir = input.directory ?? location.directory
             const current = readSubagentModelStoreSync(global.config)
-            const next = updateSubagentEnabledStore(current, {
-              ...input,
-              directory: targetDir,
-            })
+            let removedProjectFile = false
+
+            // When removing a project-local custom subagent (.opencode/agents/<id>.md), delete its file cleanly
+            // instead of permanently blacklisting its ID in projectDisabledCustom so recreating it later works.
+            if (!input.enabled && !isBuiltinSubagent(input.agentID) && targetDir) {
+              const agentsDir = path.resolve(targetDir, ".opencode", "agents")
+              const candidate = path.resolve(agentsDir, `${input.agentID.trim()}.md`)
+              const rel = path.relative(agentsDir, candidate)
+
+              if (rel && !rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(candidate)) {
+                const deleted = Option.liftThrowable(() => {
+                  fs.unlinkSync(candidate)
+
+                  return true
+                })()
+
+                if (Option.isSome(deleted)) {
+                  removedProjectFile = true
+                }
+              }
+            }
+
+            const next = removedProjectFile
+              ? updateSubagentEnabledStore(current, {
+                  ...input,
+                  enabled: true,
+                  directory: targetDir,
+                })
+              : updateSubagentEnabledStore(current, {
+                  ...input,
+                  directory: targetDir,
+                })
+
             writeSubagentModelStoreSync(global.config, next)
             yield* ctx.agent.reload()
             const snapshot = yield* buildSnapshot({ directory: targetDir })

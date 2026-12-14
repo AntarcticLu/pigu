@@ -13,6 +13,8 @@ import { Tool } from "../../tool.js"
 import { definition, effectiveName, execute } from "../../tool/runtime.js"
 import { loadActiveMemoriesPromptSync } from "../memory.js"
 import { readSubagentModelStoreSync, resolveEffectiveSubagentTarget } from "../subagent-config.js"
+import { SwarmRuntime } from "../swarm-runtime.js"
+import { SwarmStore } from "../swarm-store.js"
 
 const LEASE_TTL_MS = 6 * 60 * 60 * 1000
 const MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -54,13 +56,17 @@ export function shouldExposeCoreToolToMcp(
     readonly name: string
     readonly options?: Tool.Options
   },
-  options?: { readonly enableSubagent?: boolean },
+  options?: { readonly enableSubagent?: boolean; readonly enableSwarm?: boolean; readonly enableVsCode?: boolean },
 ): boolean {
   const fullName = effectiveName(tool)
 
   if (options?.enableSubagent && fullName === "subagent") return true
 
   const ns = tool.options?.namespace
+
+  if (options?.enableSwarm && ns === "swarm") return true
+
+  if (options?.enableVsCode && ns === "vscode") return true
 
   if (ns === "sandbox" || ns === "memory") return true
 
@@ -137,6 +143,8 @@ export type BridgeLease = {
   readonly stdioCommand: string
   readonly stdioArgs: readonly string[]
   readonly enableSubagent?: boolean
+  readonly enableSwarm?: boolean
+  readonly enableVsCode?: boolean
   readonly availableSubagents?: readonly string[]
   readonly release: () => void
 }
@@ -148,6 +156,8 @@ type ActiveLease = {
   readonly home: string
   readonly expiresAt: number
   readonly enableSubagent?: boolean
+  readonly enableSwarm?: boolean
+  readonly enableVsCode?: boolean
   readonly onToolCall?: (toolName: string) => void
 }
 
@@ -348,6 +358,8 @@ export type BridgeServer = {
     readonly cwd: string
     readonly home: string
     readonly enableSubagent?: boolean
+    readonly enableSwarm?: boolean
+    readonly enableVsCode?: boolean
     readonly onToolCall?: (toolName: string) => void
   }) => Promise<BridgeLease>
   readonly close: () => Promise<void>
@@ -420,7 +432,14 @@ export function createBridgeServer(deps: {
       const subagentAppendix = exposeSubagent ? formatSubagentList(availableSubagents, lease?.cwd) : ""
 
       coreTools.forEach((tool) => {
-        if (!shouldExposeCoreToolToMcp(tool, { enableSubagent: exposeSubagent })) return
+        if (
+          !shouldExposeCoreToolToMcp(tool, {
+            enableSubagent: exposeSubagent,
+            enableSwarm: lease?.enableSwarm,
+            enableVsCode: lease?.enableVsCode,
+          })
+        )
+          return
         const def = definition(tool)
         const mcpName = sanitizeMcpToolName(def.name)
         const description =
@@ -476,6 +495,13 @@ export function createBridgeServer(deps: {
     if (target.kind === "core") {
       const callID = Tool.CallID.make(`call_mcp_${crypto.randomUUID().slice(0, 12)}`)
       const messageID = SessionMessage.ID.make(`msg_mcp_${crypto.randomUUID().slice(0, 12)}`)
+      const summary = SwarmStore.summarizeToolInput(toolName, rawArgs)
+      SwarmRuntime.recordExternalToolActivity(effectiveSessionID, {
+        id: callID,
+        name: toolName,
+        status: "running",
+        ...(summary ? { summary } : {}),
+      })
       const toolContext: Tool.Context = {
         id: callID,
         sessionID: effectiveSessionID,
@@ -501,6 +527,13 @@ export function createBridgeServer(deps: {
         isError: true as const,
         content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }],
       }))
+
+      SwarmRuntime.recordExternalToolActivity(effectiveSessionID, {
+        id: callID,
+        name: toolName,
+        status: outcome.isError ? "error" : "completed",
+        ...(summary ? { summary } : {}),
+      })
 
       return outcome
     }
@@ -775,6 +808,8 @@ export function createBridgeServer(deps: {
         home: input.home,
         expiresAt,
         enableSubagent: input.enableSubagent,
+        enableSwarm: input.enableSwarm,
+        enableVsCode: input.enableVsCode,
         onToolCall: input.onToolCall,
       }
       leases.set(token, lease)
@@ -810,6 +845,8 @@ export function createBridgeServer(deps: {
         stdioCommand: stdio.command,
         stdioArgs: stdio.args,
         enableSubagent: input.enableSubagent,
+        enableSwarm: input.enableSwarm,
+        enableVsCode: input.enableVsCode,
         availableSubagents,
         release,
       }

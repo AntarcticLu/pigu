@@ -11,6 +11,8 @@ export type LinkResolution =
   | { readonly kind: "picker"; readonly query: string }
   /** An HTML file the browser pane can load. */
   | { readonly kind: "browser"; readonly url: string }
+  /** A code, text, markdown, or notebook file routed to an active embedded VS Code editor. */
+  | { readonly kind: "vscode"; readonly path: string; readonly selection?: LineRange }
   | { readonly kind: "file"; readonly path: string; readonly selection?: LineRange }
 
 /**
@@ -107,6 +109,7 @@ export type LinkOpenEffect =
     }
   | { readonly type: "open-picker"; readonly query: string; readonly background: boolean }
   | { readonly type: "open-browser"; readonly url: string }
+  | { readonly type: "open-vscode"; readonly path: string; readonly selection?: LineRange }
   | { readonly type: "toast-failed"; readonly path: string; readonly error?: string }
   | { readonly type: "toast-timeout"; readonly path: string }
 
@@ -208,6 +211,9 @@ function resolved(state: Extract<LinkOpenState, { status: "resolving" }>, resolu
     return finish(state, [{ type: "open-picker", query: resolution.query, background: state.background }])
 
   if (resolution.kind === "browser") return finish(state, [{ type: "open-browser", url: resolution.url }])
+
+  if (resolution.kind === "vscode")
+    return finish(state, [{ type: "open-vscode", path: resolution.path, selection: resolution.selection }])
 
   return {
     state: {

@@ -109,10 +109,12 @@ export function createNewSessionComposerAdapter(props: {
       mode: collaborationMode,
       locked: () => false,
       select: (next) => {
-        if (next !== "single" && next !== "subagent") return
+        if (next !== "single" && next !== "subagent" && next !== "swarm") return
         tabs.updateDraft(props.draftID, { collaborationMode: next })
 
         if (next === "subagent") void command.trigger("subagent.open")
+
+        if (next === "swarm") void command.trigger("swarm.open")
       },
     },
     working: () => false,
@@ -188,7 +190,7 @@ export function createNewSessionComposerAdapter(props: {
                     location: { directory: effect.directory },
                     metadata: { [Subagent.COLLABORATION_MODE_METADATA_KEY]: selectedMode },
                     permissions:
-                      selectedMode === "single"
+                      selectedMode === "single" || selectedMode === "swarm"
                         ? [{ action: "subagent", resource: "*", effect: "deny" as const }]
                         : undefined,
                   })

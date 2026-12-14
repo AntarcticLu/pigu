@@ -98,6 +98,8 @@ export type ComposerSession = {
   admitted: (messageID: string) => boolean
   // Moves the run's blocking work to the background once a steer is admitted; undefined for another session.
   background?: () => { move: () => Promise<void> } | undefined
+  // Optional custom group-chat post transport (used by Swarm mode to route @mentions without touching raw session inbox directly).
+  post?: (text: string) => Promise<void>
 }
 
 export type ComposerCollaboration = {
@@ -105,6 +107,7 @@ export type ComposerCollaboration = {
   locked: Accessor<boolean>
   select?: (mode: Subagent.CollaborationMode) => void
   openPanel?: () => void
+  mentions?: Accessor<readonly string[]>
 }
 
 type ComposerAdapterBase = {

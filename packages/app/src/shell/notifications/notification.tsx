@@ -4,6 +4,7 @@ import { isSessionNotFoundError, type SessionInfo } from "@opencode/client/promi
 import type { ServerSDK } from "@/runtime/server/client"
 import type { Data } from "@opencode/client/solid"
 import { usePlatform } from "@/runtime/platform/platform"
+import { isDelegatedSession } from "@/home/sessions/index"
 import { useLanguage } from "@/runtime/i18n/language"
 import { projectSettingsKey, useSettings } from "@/settings/model"
 import { Persist, persisted, removePersisted } from "@/runtime/persistence/storage"
@@ -248,7 +249,7 @@ export function createServerNotificationState(input: {
       .list()
       .filter(
         (session) =>
-          !session.parentID && session.time.archived === undefined && session.location.directory === directory,
+          !isDelegatedSession(session) && session.time.archived === undefined && session.location.directory === directory,
       )
 
   const view = (sessionID: string) => {
@@ -281,7 +282,7 @@ export function createServerNotificationState(input: {
 
       if (!session) return
 
-      if (session.parentID) return
+      if (isDelegatedSession(session)) return
 
       const hasOpenTab = sessionIDHasOpenTab(tabs.store, input.key, sessionID)
 
@@ -303,7 +304,7 @@ export function createServerNotificationState(input: {
     void lookup(sessionID).then((session) => {
       if (disposed.value) return
 
-      if (session?.parentID) return
+      if (isDelegatedSession(session)) return
 
       const hasOpenTab = sessionIDHasOpenTab(tabs.store, input.key, sessionID)
 

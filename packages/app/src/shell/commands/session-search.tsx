@@ -1,5 +1,6 @@
 import { useDialog } from "@opencode/ui/context/dialog"
 import { startTransition } from "solid-js"
+import { isDelegatedSession } from "@/home/sessions/index"
 import { useGlobal } from "@/runtime/server/runtime"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
@@ -30,7 +31,7 @@ export function DialogSessionSearch(props: { archived?: boolean }) {
       server: ServerConnection.key(conn),
       archived: props.archived,
       known: props.archived
-        ? () => ctx.data.session.list().filter((session) => !session.parentID)
+        ? () => ctx.data.session.list().filter((session) => !isDelegatedSession(session))
         : createKnownServerSessions(() => ctx),
       apply: ctx.data.session.apply,
       projects: ctx.projects.list,

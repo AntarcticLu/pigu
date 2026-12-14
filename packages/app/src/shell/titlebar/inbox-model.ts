@@ -11,7 +11,7 @@ import { useLayout } from "@/shell/state/layout"
 import { useTabs } from "@/shell/tabs/tabs"
 import { sessionBusy, sessionRequests, type SessionRequests } from "@/shell/layout/project-avatar-state"
 import { pathKey } from "@/workspaces/path-key"
-import { parseHomeSessionIndex } from "@/home/sessions/index"
+import { isDelegatedSession, parseHomeSessionIndex } from "@/home/sessions/index"
 import { sessionFormRequest, sessionPermissionRequest, sessionTreeIDs } from "@/session/requests/session-request-tree"
 import { notifySessionTabsRemoved } from "./session-events"
 import { errorMessage } from "@/shell/layout/helpers"
@@ -187,7 +187,7 @@ export function createSessionInbox(options: { archived?: boolean } = {}) {
         )
 
         return data.session
-          .apply([...sessions.values()].filter((session) => !session.parentID))
+          .apply([...sessions.values()].filter((session) => !isDelegatedSession(session)))
           .map((session): InboxEntry => {
             const project = projectSettingsKey(item.ctx.sdk.scope, session.projectID)
             const requests = sessionRequests(item.ctx, session.id, true, settings.permissions.autoApproves(project))

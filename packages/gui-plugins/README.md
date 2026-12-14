@@ -711,6 +711,8 @@ export const builtins = compose({
   goal,
   sandbox,
   subagent,
+  swarm,
+  vscode: { ...vscode, mainEntry: () => import("./vscode/main") },
 })
 ```
 
@@ -738,6 +740,8 @@ export const builtins = compose({
   goal: { ...goal, windowEntry: eager(goalRenderer) },
   sandbox: { ...sandbox, windowEntry: eager(sandboxRenderer) },
   subagent: { ...subagent, windowEntry: eager(subagentRenderer) },
+  swarm: { ...swarm, windowEntry: eager(swarmRenderer) },
+  vscode: { ...vscode, windowEntry: eager(vscodeRenderer) },
 })
 ```
 

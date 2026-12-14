@@ -608,7 +608,9 @@ export const Plugin = {
         if (!tool) return
         const session = yield* sessions.get(event.sessionID).pipe(Effect.option)
 
-        if (Option.isSome(session) && Subagent.readCollaborationMode(session.value.metadata) === "single") {
+        const mode = Option.isSome(session) ? Subagent.readCollaborationMode(session.value.metadata) : undefined
+
+        if (mode === "single" || mode === "swarm") {
           delete event.tools[name]
 
           return

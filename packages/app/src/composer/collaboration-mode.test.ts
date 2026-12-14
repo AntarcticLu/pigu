@@ -28,6 +28,20 @@ describe("collaboration mode helpers", () => {
 
     expect(
       resolveSessionCollaborationMode({
+        metadata: { [Subagent.COLLABORATION_MODE_METADATA_KEY]: "swarm" },
+        hasChildren: false,
+      }),
+    ).toBe("swarm")
+
+    expect(
+      resolveSessionCollaborationMode({
+        metadata: { [Subagent.COLLABORATION_MODE_METADATA_KEY]: "swarm" },
+        hasChildren: true,
+      }),
+    ).toBe("swarm")
+
+    expect(
+      resolveSessionCollaborationMode({
         metadata: undefined,
         hasChildren: true,
       }),

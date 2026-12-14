@@ -92,12 +92,16 @@ describe("Home session index", () => {
     expect(ids(result)).toEqual(ids(live))
   })
 
-  test("keeps only visible roots", () => {
+  test("keeps only visible roots and excludes remote delegated SubAgent/Team sessions", () => {
     expect(
       parseHomeSessionIndex([
         session("root"),
         session("child", { parentID: "root" }),
         session("archived", { time: { created: 1, updated: 1, archived: 2 } }),
+        session("remote-subagent", { metadata: { piguRemoteSubagent: true } }),
+        session("remote-team", { metadata: { piguRemoteTeamWorker: true } }),
+        session("ext-subagent", { title: "<subagent_role_instructions>\nYou are explore" }),
+        session("ext-team", { title: "<pigu_team_remote_role>\nYou are worker linux-ops" }),
       ]).map((item) => item.id),
     ).toEqual(["root"])
   })

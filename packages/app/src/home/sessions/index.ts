@@ -50,9 +50,41 @@ export async function loadHomeSessionIndex(
   }
 }
 
+const DELEGATED_PROMPT_PREFIXES = [
+  "<subagent_role_instructions>",
+  "<pigu_team_remote_role>",
+  "<pigu_swarm_role>",
+  "<swarm_board_updates>",
+]
+
+export function isDelegatedRemoteSession(
+  session: Pick<SessionInfo, "title" | "metadata"> | undefined,
+): boolean {
+  if (!session) return false
+  const metadata = session.metadata
+
+  if (metadata?.piguRemoteSubagent === true || metadata?.piguRemoteTeamWorker === true) return true
+
+  // External CLI transcript indexers (e.g. Claude Code / Codex) can surface remote delegated runs
+  // whose first prompt begins with Pigu's internal SubAgent/Team role wrapper tags.
+  const trimmed = session.title?.trim()
+
+  if (trimmed && DELEGATED_PROMPT_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true
+
+  return false
+}
+
+export function isDelegatedSession(
+  session: Pick<SessionInfo, "parentID" | "title" | "metadata"> | undefined,
+): boolean {
+  if (!session) return false
+
+  return Boolean(session.parentID) || isDelegatedRemoteSession(session)
+}
+
 // Keep this filter for locally known sessions merged into the fetched index.
 export function parseHomeSessionIndex(sessions: SessionInfo[]) {
-  return sessions.filter((session) => !session.parentID && typeof session.time.archived !== "number")
+  return sessions.filter((session) => !isDelegatedSession(session) && typeof session.time.archived !== "number")
 }
 
 export function mergeHomeSessionIndex(fetched: SessionInfo[], known: SessionInfo[]) {

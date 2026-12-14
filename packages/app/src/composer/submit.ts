@@ -447,7 +447,7 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
 
 function dispatchPrompt(input: ComposerSubmitInput, session: ComposerSession, value: ComposerSubmission): PromptSend {
   // A steer appears in the timeline before the composer clears; queued prompts appear in the queue on admission.
-  if (value.delivery === "steer")
+  if (value.delivery === "steer" && !session.post)
     session.handoff.set({
       message: handoffMessage(value),
       selection: {
@@ -459,7 +459,7 @@ function dispatchPrompt(input: ComposerSubmitInput, session: ComposerSession, va
         },
       },
     })
-  const optimisticBusy = !input.adapter.working()
+  const optimisticBusy = !input.adapter.working() && !session.post
 
   const background = value.delivery === "steer" && !optimisticBusy ? session.background?.() : undefined
 
@@ -659,6 +659,23 @@ async function sendPrompt(
   track: ModelSelection["trackSessionCommit"] | undefined,
 ) {
   const request = await buildSubmissionRequest(session, value)
+
+  if (session.post) {
+    const attached = request.files
+      .map((file) => file.name || file.uri)
+      .filter((name): name is string => Boolean(name))
+    const text = request.text.trim()
+    const combined =
+      attached.length > 0
+        ? [text, `[Attached: ${attached.join(", ")}]`].filter(Boolean).join("\n")
+        : text
+
+    if (combined) {
+      await session.post(combined)
+    }
+
+    return
+  }
 
   // Switching agent or model reconfigures the session immediately, and with it
   // the remainder of a running turn. A steer targets that turn, so its

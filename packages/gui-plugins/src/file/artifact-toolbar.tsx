@@ -135,6 +135,16 @@ export function ArtifactToolbar(props: {
                     </Menu.Item>
                   )}
                 </Show>
+                <Show when={apps.canOpenInVsCodePanel(path())}>
+                  <Menu.Item
+                    onSelect={() => {
+                      setStore("open", false)
+                      apps.openInVsCodePanel(path())
+                    }}
+                  >
+                    {ctx.t("open.editInVsCodePanel")}
+                  </Menu.Item>
+                </Show>
                 <Show when={apps.canOpen()}>
                   <Menu.Item onSelect={() => apps.openPath("finder", path(), true)} disabled={apps.opening()}>
                     {ctx.t("view.reveal", { app: apps.options()[0].label })}

@@ -184,27 +184,35 @@ const setup: Plugin.Setup<typeof SandboxDefinition> = (ctx) => {
 
   ctx.add(
     Command,
-    (): Command => ({
-      id: "open",
-      title: ctx.t("tab.title"),
-      group: ctx.t("command.category.view"),
-      bind: mac ? "ctrl+meta+s" : "ctrl+alt+s",
-      editable: true,
-      enabled: !!ctx.sessions.current(),
-      run: () => {
-        const session = ctx.sessions.current()
-        if (!session) return
-        const latest = itemsOf(session).at(-1)
-        openSandboxTab(session, latest?.id ?? EMPTY_TAB_ID)
-      },
-    }),
+    (): Command => {
+      const session = ctx.sessions.current()
+      const latest = session ? itemsOf(session).at(-1) : undefined
+
+      return {
+        id: "open",
+        title: ctx.t("tab.title"),
+        group: ctx.t("command.category.view"),
+        bind: mac ? "ctrl+meta+s" : "ctrl+alt+s",
+        editable: true,
+        enabled: Boolean(latest),
+        run: () => {
+          if (session && latest) openSandboxTab(session, latest.id)
+        },
+      }
+    },
   )
 
   ctx.add(
     MenuItem,
     (): MenuItem | undefined => {
       const session = ctx.sessions.current()
+
       if (!session) return undefined
+
+      const latest = itemsOf(session).at(-1)
+
+      if (!latest) return undefined
+
       return {
         menu: "session.panel",
         id: "open",
@@ -212,10 +220,7 @@ const setup: Plugin.Setup<typeof SandboxDefinition> = (ctx) => {
         icon: "flask",
         keybind: `${ctx.id}.open`,
         order: 18,
-        run: () => {
-          const latest = itemsOf(session).at(-1)
-          openSandboxTab(session, latest?.id ?? EMPTY_TAB_ID)
-        },
+        run: () => openSandboxTab(session, latest.id),
       }
     },
   )

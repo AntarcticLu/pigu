@@ -1,5 +1,6 @@
 import type { Permission } from "@opencode/schema/permission"
 import { Subagent } from "@opencode/schema/subagent"
+import { AppIcon } from "@opencode/ui/app-icon"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
@@ -12,11 +13,10 @@ import { showToast } from "@opencode/ui/toast"
 import { createMemo, createSignal, For, Match, Show, Switch, type Accessor } from "solid-js"
 import { createKeyed, usePlugin, type MountedSession, type ServerRef, type SessionScreen } from "@opencode/plugin/gui"
 import { builtinContext } from "@opencode/plugin/gui/builtin"
+import { VsCode } from "../vscode/contract"
 import type SubagentPluginDefinition from "./index"
 
 const SUPERVISOR_NODE_ID = "__supervisor__"
-
-const ADD_NODE_ID = "__add__"
 
 const DEFAULT_VARIANT_VALUE = "__default__"
 
@@ -248,6 +248,7 @@ export default function SubagentPanelView(props: {
 }) {
   const ctx = usePlugin<typeof SubagentPluginDefinition>()
   const builtin = builtinContext(ctx)
+  const vscode = ctx.use(VsCode)
   const dialog = useDialog()
   const [savingAgent, setSavingAgent] = createSignal<string | undefined>(undefined)
   const [selectedRawID, setSelectedRawID] = createSignal<string | undefined>(undefined)
@@ -448,7 +449,6 @@ export default function SubagentPanelView(props: {
 
   const roles = createMemo(() => props.snapshot()?.roles ?? [])
   const activeRoles = createMemo(() => roles().filter((role) => role.enabled))
-  const inactiveRoles = createMemo(() => roles().filter((role) => !role.enabled))
 
   createKeyed(
     () =>
@@ -492,11 +492,11 @@ export default function SubagentPanelView(props: {
   const selectedID = createMemo(() => {
     const raw = selectedRawID()
 
-    if (raw === SUPERVISOR_NODE_ID || raw === ADD_NODE_ID) return raw
+    if (raw === SUPERVISOR_NODE_ID) return raw
 
     if (raw && activeRoles().some((role) => role.id === raw)) return raw
 
-    return activeRoles()[0]?.id ?? ADD_NODE_ID
+    return activeRoles()[0]?.id ?? SUPERVISOR_NODE_ID
   })
 
   const selectedRole = createMemo(() => activeRoles().find((role) => role.id === selectedID()))
@@ -504,14 +504,6 @@ export default function SubagentPanelView(props: {
   const selectNode = (id: string) => {
     if (selectedID() !== id) setDetailsOpen(false)
     setSelectedRawID(id)
-  }
-
-  const templateChipTag = (role: Subagent.Role) => {
-    if (role.id === "explore") return ctx.t("builtin.exploreTag")
-
-    if (role.id === "general") return ctx.t("builtin.generalTag")
-
-    return role.readOnly ? ctx.t("roles.readonly") : ctx.t("roles.custom")
   }
 
   const roleCardModelLabel = (role: Subagent.Role) => {
@@ -706,10 +698,6 @@ export default function SubagentPanelView(props: {
     showToast({ variant: "default", title: toastTitle })
   }
 
-  const startCreateViaChat = () => {
-    fillComposerAndFocus(ctx.t("create.prompt"), ctx.t("create.filledToast"))
-  }
-
   const startEditViaChat = (role: Subagent.Role) => {
     const prompt = ctx.t("edit.prompt", { id: role.id, name: role.name })
     fillComposerAndFocus(prompt, ctx.t("edit.filledToast"))
@@ -845,28 +833,13 @@ export default function SubagentPanelView(props: {
               )
             }}
           </For>
-
-          {/* "+" Add Block (same geometry, centered) */}
-          <button
-            type="button"
-            data-action="subagent-select-add"
-            data-selected={selectedID() === ADD_NODE_ID ? "true" : "false"}
-            onClick={() => selectNode(ADD_NODE_ID)}
-            class="flex h-[80px] w-[152px] flex-col items-center justify-center gap-1 rounded-xl border border-dashed bg-v2-background-bg-layer-01/50 p-2.5 text-center transition-all hover:border-v2-border-border-hover hover:bg-v2-background-bg-layer-01"
-            classList={{
-              "border-v2-text-text-accent bg-v2-background-bg-layer-01 ring-1 ring-v2-text-text-accent/25":
-                selectedID() === ADD_NODE_ID,
-              "border-v2-border-border-base": selectedID() !== ADD_NODE_ID,
-            }}
-          >
-            <span class="flex size-5 items-center justify-center rounded-full bg-v2-background-bg-layer-02 text-v2-text-text-accent">
-              <Icon name="plus" size="small" />
-            </span>
-            <span class="truncate text-[11px] font-medium text-v2-text-text-muted">
-              {activeRoles().length === 0 ? ctx.t("canvas.addFirst") : ctx.t("canvas.addNode")}
-            </span>
-          </button>
         </div>
+
+        <Show when={activeRoles().length === 0}>
+          <p class="max-w-[300px] text-center text-[11.5px] leading-4 text-v2-text-text-faint">
+            {ctx.t("empty.hint")}
+          </p>
+        </Show>
       </div>
 
       {/* Solid Horizontal Divider + Frameless Selected-Node Inspector */}
@@ -898,61 +871,6 @@ export default function SubagentPanelView(props: {
                   onChange={(next) => props.screen.composer.setVariant(next || undefined)}
                 />
               </div>
-            </div>
-          </Match>
-
-          {/* Inspector: Add / Create Subagent Selected */}
-          <Match when={selectedID() === ADD_NODE_ID}>
-            <div data-component="subagent-add-card" class="flex flex-col gap-3">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[14px] font-medium leading-5 text-v2-text-text-base">{ctx.t("add.title")}</span>
-                <span class="text-[11px] text-v2-text-text-faint">.opencode/agents/</span>
-              </div>
-
-              <Show when={activeRoles().length === 0}>
-                <p class="text-[12px] leading-5 text-v2-text-text-muted">{ctx.t("empty.hint")}</p>
-              </Show>
-
-              <button
-                type="button"
-                data-action="subagent-create-via-chat"
-                onClick={startCreateViaChat}
-                class="group flex w-full items-center justify-between gap-2.5 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 px-3 py-2.5 text-start transition-colors hover:border-v2-text-text-accent/60 hover:bg-v2-background-bg-layer-02"
-              >
-                <div class="flex min-w-0 items-center gap-2.5">
-                  <span class="flex size-7 shrink-0 items-center justify-center rounded-md bg-v2-background-bg-layer-02 text-v2-text-text-accent">
-                    <Icon name="plus" size="small" />
-                  </span>
-                  <div class="flex min-w-0 flex-col gap-0.5">
-                    <span class="truncate text-[12px] font-medium text-v2-text-text-base">{ctx.t("create.title")}</span>
-                    <span class="truncate text-[11px] text-v2-text-text-muted">{ctx.t("create.subtitle")}</span>
-                  </div>
-                </div>
-                <span class="shrink-0 text-[11px] font-medium text-v2-text-text-accent">{ctx.t("create.cta")}</span>
-              </button>
-
-              <Show when={inactiveRoles().length > 0}>
-                <div class="flex flex-col gap-2 pt-1">
-                  <span class="text-[11px] text-v2-text-text-muted">{ctx.t("templates.label")}</span>
-                  <div class="flex flex-wrap gap-1.5">
-                    <For each={inactiveRoles()}>
-                      {(role) => (
-                        <button
-                          type="button"
-                          data-action={`subagent-add-template-${role.id}`}
-                          disabled={savingAgent() === role.id}
-                          onClick={() => void updateRoleEnabled(role.id, true)}
-                          class="flex items-center gap-1.5 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 px-2.5 py-1.5 text-[11px] text-v2-text-text-base transition-colors hover:border-v2-border-border-hover hover:bg-v2-background-bg-layer-02 disabled:opacity-50"
-                        >
-                          <Icon name="plus" size="small" class="text-v2-text-text-accent" />
-                          <span class="font-medium">{role.name}</span>
-                          <span class="text-[10px] text-v2-text-text-faint">{templateChipTag(role)}</span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </div>
-              </Show>
             </div>
           </Match>
 
@@ -1271,6 +1189,48 @@ export default function SubagentPanelView(props: {
                             </Menu.Content>
                           </Menu.Portal>
                         </Menu>
+                      </Show>
+
+                      <Show
+                        when={
+                          target()?.serverKey.startsWith("ssh:") && targetOnline() && vscode().status === "active"
+                        }
+                      >
+                        <Button
+                          type="button"
+                          data-action={`subagent-open-vscode-${role().id}`}
+                          variant="ghost-muted"
+                          size="normal"
+                          style={{ height: "28px" }}
+                          class="gap-1.5 ![font-weight:440]"
+                          onClick={() => {
+                            const currentTarget = target()
+                            const live = vscode()
+
+                            if (!currentTarget || live.status !== "active") return
+
+                            const preferredRemoteProject =
+                              remoteProjects().find(
+                                (item) =>
+                                  !item.canonical.startsWith("/tmp") && !item.canonical.startsWith("/private/tmp"),
+                              )?.canonical ?? remoteProjects()[0]?.canonical
+
+                            const dir =
+                              currentTarget.directory?.trim() ||
+                              preferredRemoteProject ||
+                              targetServer()?.data.location.default()?.directory ||
+                              "~"
+
+                            live.value.openWorkspace(props.session, {
+                              serverKey: currentTarget.serverKey,
+                              serverName: targetHostLabel(currentTarget),
+                              directory: dir,
+                            })
+                          }}
+                        >
+                          <AppIcon id="vscode" class="size-3.5 shrink-0" />
+                          <span>VS Code</span>
+                        </Button>
                       </Show>
                     </div>
                   </Show>

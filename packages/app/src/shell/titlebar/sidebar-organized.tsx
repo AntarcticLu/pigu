@@ -13,6 +13,7 @@ import { Menu } from "@opencode/ui/menu"
 import { prefersReducedMotion } from "@opencode/ui/motion"
 import { ScrollView } from "@opencode/ui/scroll-view"
 import { displayName } from "@opencode/ui/project-avatar"
+import { isDelegatedRemoteSession } from "@/home/sessions/index"
 import { homeSessionsQuery } from "@/home/sessions/queries"
 import { createProjectActions } from "@/home/projects/actions"
 import { addProjects } from "@/home/projects/add"
@@ -161,7 +162,14 @@ export function SidebarOrganized(props: {
       onCleanup(
         ctx.data.listen(({ details: event }) => {
           const targetID = sidebarActivitySessionID(event)
-          const updated = activity.update(server, event, targetID ? ctx.data.session.root(targetID) : undefined)
+          const resolvedRootID = targetID ? ctx.data.session.root(targetID) : undefined
+          const knownRoot = resolvedRootID ? ctx.data.session.get(resolvedRootID) : undefined
+
+          // Delegated remote SSH SubAgent/Team worker sessions are owned by the local parent session;
+          // do not bump activity or auto-expand their remote host project in the sidebar.
+          if (isDelegatedRemoteSession(knownRoot)) return
+
+          const updated = activity.update(server, event, resolvedRootID)
 
           if (!updated) return
           const rootID = ctx.data.session.root(updated.sessionID)
@@ -175,7 +183,7 @@ export function SidebarOrganized(props: {
           // so the completed/waiting session is immediately visible at the top of the sidebar.
           if (isSidebarCompletionOrAttentionEvent(event)) {
             const known = ctx.data.session.get(rootID)
-            const proj = known ? ctx.projects.forSession(known) : undefined
+            const proj = known && !isDelegatedRemoteSession(known) ? ctx.projects.forSession(known) : undefined
 
             if (proj) {
               setState("expanded", `${server}:${proj.id}`, true)

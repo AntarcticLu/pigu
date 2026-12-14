@@ -90,12 +90,12 @@ export function CollaborationModeIcon(props: { mode: Subagent.CollaborationMode;
   )
 }
 
-function modeLabel(language: ReturnType<typeof useLanguage>, mode: Subagent.CollaborationMode) {
-  if (mode === "subagent") return language.tr("Subagent 模式", "Subagent Mode")
+function modeLabel(mode: Subagent.CollaborationMode) {
+  if (mode === "subagent") return "SubAgent"
 
-  if (mode === "swarm") return language.tr("Swarm 蜂群模式", "Swarm Mode")
+  if (mode === "swarm") return "Team"
 
-  return language.tr("单模型模式", "Single Model Mode")
+  return "Agent"
 }
 
 export function ComposerCollaborationControl(props: { collaboration?: ComposerCollaboration }) {
@@ -109,21 +109,26 @@ export function ComposerCollaborationControl(props: { collaboration?: ComposerCo
         const isMulti = () => mode() !== "single"
 
         const tooltipText = () => {
-          const title = modeLabel(language, mode())
+          const title = modeLabel(mode())
 
           if (!locked()) {
-            return language.tr(`${title}（点击切换协作模式）`, `${title} (click to switch collaboration mode)`)
+            return language.tr(`${title}（点击切换）`, `${title} (click to switch)`)
           }
 
-          if (mode() === "subagent" && collab().openPanel) {
-            return language.tr(
-              `${title}（当前对话已锁定，不可切换；点击打开右侧子代理面板）`,
-              `${title} (locked for this session; click to open Subagents panel)`,
-            )
+          if ((mode() === "subagent" || mode() === "swarm") && collab().openPanel) {
+            return mode() === "swarm"
+              ? language.tr(
+                  `${title}（当前对话已锁定，不可切换；点击打开右侧 Team 面板）`,
+                  `${title} (locked for this session; click to open Team panel)`,
+                )
+              : language.tr(
+                  `${title}（当前对话已锁定，不可切换；点击打开右侧 SubAgent 面板）`,
+                  `${title} (locked for this session; click to open SubAgent panel)`,
+                )
           }
 
           return language.tr(
-            `${title}（当前对话已开始，不可切换模式）`,
+            `${title}（当前对话已开始，不可切换）`,
             `${title} (locked once conversation has started)`,
           )
         }
@@ -149,7 +154,7 @@ export function ComposerCollaborationControl(props: { collaboration?: ComposerCo
                   aria-disabled={!isMulti() || !collab().openPanel}
                   onMouseDown={(event: MouseEvent) => event.preventDefault()}
                   onClick={() => {
-                    if (mode() === "subagent") collab().openPanel?.()
+                    if (mode() === "subagent" || mode() === "swarm") collab().openPanel?.()
                   }}
                   icon={<CollaborationModeIcon mode={mode()} />}
                 />
@@ -182,7 +187,7 @@ export function ComposerCollaborationControl(props: { collaboration?: ComposerCo
                         <CollaborationModeIcon mode="single" />
                       </span>
                       <span class="flex-1 truncate text-[12px] font-medium text-v2-text-text-base">
-                        {language.tr("单模型模式", "Single Model")}
+                        Agent
                       </span>
                       <Show when={mode() === "single"}>
                         <Icon name="check" size="small" class="shrink-0 text-v2-text-text-accent" />
@@ -199,7 +204,7 @@ export function ComposerCollaborationControl(props: { collaboration?: ComposerCo
                         <CollaborationModeIcon mode="subagent" />
                       </span>
                       <span class="flex-1 truncate text-[12px] font-medium text-v2-text-text-base">
-                        {language.tr("Subagent 模式", "Subagent Mode")}
+                        SubAgent
                       </span>
                       <Show when={mode() === "subagent"}>
                         <Icon name="check" size="small" class="shrink-0 text-v2-text-text-accent" />
@@ -208,15 +213,19 @@ export function ComposerCollaborationControl(props: { collaboration?: ComposerCo
 
                     <Menu.Item
                       data-action="collaboration-option-swarm"
-                      disabled
-                      class="!gap-2 !px-2.5 opacity-55"
+                      closeOnSelect
+                      onSelect={() => collab().select?.("swarm")}
+                      class="!gap-2 !px-2.5"
                     >
-                      <span class="flex size-4 shrink-0 items-center justify-center text-v2-icon-icon-muted">
+                      <span class="flex size-4 shrink-0 items-center justify-center text-v2-text-text-accent">
                         <CollaborationModeIcon mode="swarm" />
                       </span>
-                      <span class="flex-1 truncate text-[12px] font-medium text-v2-text-text-muted">
-                        {language.tr("Swarm 蜂群模式", "Swarm Mode")}
+                      <span class="flex-1 truncate text-[12px] font-medium text-v2-text-text-base">
+                        Team
                       </span>
+                      <Show when={mode() === "swarm"}>
+                        <Icon name="check" size="small" class="shrink-0 text-v2-text-text-accent" />
+                      </Show>
                     </Menu.Item>
                   </Menu.Content>
                 </Menu.Portal>

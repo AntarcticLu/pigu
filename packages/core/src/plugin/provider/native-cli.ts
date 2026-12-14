@@ -20,6 +20,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Global } from "@opencode/util/global"
 import { Subagent } from "@opencode/schema/subagent"
+import { Swarm } from "@opencode/schema/swarm"
 import { Effect, Option, Schema, Stream } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
@@ -31,6 +32,8 @@ import { Tool } from "../../tool.js"
 import type { PluginInternal } from "../internal.js"
 import { loadActiveMemoriesPromptSync } from "../memory.js"
 import { isReadOnlySubagentPermissions } from "../subagent-config.js"
+import { SwarmRuntime } from "../swarm-runtime.js"
+import { VsCodeBridgeClient } from "../vscode-bridge-client.js"
 import {
   createBridgeServer,
   ensureAgyMcpConfig,
@@ -83,6 +86,7 @@ const HEADER_COLLABORATION_MODE = "x-pigu-collaboration-mode"
 const HEADER_SUBAGENT_PARENT_ID = "x-pigu-subagent-parent-id"
 const HEADER_SUBAGENT_READONLY = "x-pigu-subagent-readonly"
 const HEADER_SUBAGENT_SYSTEM = "x-pigu-subagent-system"
+const HEADER_SWARM_SYSTEM = "x-pigu-swarm-system"
 
 const EngineRecordSchema = Schema.Struct({
   sessionId: Schema.optional(Schema.String),
@@ -129,6 +133,9 @@ const SessionMetadataSchema = Schema.Struct({
   source: Schema.optional(Schema.String),
   externalID: Schema.optional(Schema.String),
   filePath: Schema.optional(Schema.String),
+  piguRemoteSubagent: Schema.optional(Schema.Boolean),
+  piguRemoteTeamWorker: Schema.optional(Schema.Boolean),
+  [Swarm.SWARM_ROLE_METADATA_KEY]: Schema.optional(Schema.String),
 })
 const decodeSessionMetadata = Schema.decodeUnknownOption(Schema.fromJsonString(SessionMetadataSchema))
 const decodeJsonUnknown = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
@@ -1259,8 +1266,26 @@ function readCodexLastStepUsageFromFile(filePath: string): Omit<StepUsageAccumul
   return parseCodexLastStepUsageLines(aligned)
 }
 
-function createStreamEmitter(controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>, modelId: string) {
+function createStreamEmitter(
+  controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+  modelId: string,
+  sessionID?: string,
+) {
   const responseId = `resp_${crypto.randomUUID()}`
+  let nativeToolSeq = 0
+  const recordTool = (name: string, summary?: string) => {
+    if (!sessionID) return
+
+    // Pigu MCP bridge tools already record themselves with rich input summaries.
+    if (name.startsWith("pigu/") || name.startsWith("mcp__pigu__")) return
+    nativeToolSeq += 1
+    SwarmRuntime.recordExternalToolActivity(sessionID, {
+      id: `${responseId}:tool:${nativeToolSeq}`,
+      name,
+      status: "completed",
+      ...(summary ? { summary } : {}),
+    })
+  }
   let reasoningSegment = 0
   let textSegment = 0
   let currentReasoningId = `${responseId}:reasoning:0`
@@ -1367,6 +1392,7 @@ function createStreamEmitter(controller: ReadableStreamDefaultController<Languag
     openReasoning,
     pushReasoning,
     pushText,
+    recordTool,
     finish,
   }
 }
@@ -1696,6 +1722,7 @@ async function runStreamJsonProcess(input: {
 
           if (part.type === "tool_use" && typeof part.name === "string") {
             input.emitter.pushReasoning(`\n[${input.engineLabel} 原生工具: ${part.name}]\n`)
+            input.emitter.recordTool(part.name)
 
             return
           }
@@ -1965,6 +1992,7 @@ async function runCodexProcess(input: {
 
         if (item.type === "command_execution" && typeof item.command === "string") {
           input.emitter.pushReasoning(`\n[codex 原生命令: ${item.command}]\n`)
+          input.emitter.recordTool("shell", item.command)
         }
 
         if (item.type === "mcp_tool_call") {
@@ -1972,6 +2000,7 @@ async function runCodexProcess(input: {
             .filter((part): part is string => typeof part === "string" && part.length > 0)
             .join("/")
           input.emitter.pushReasoning(`\n[codex 原生工具: ${mcpName || "mcp"}]\n`)
+          input.emitter.recordTool(mcpName || "mcp")
         }
 
         return
@@ -1993,6 +2022,7 @@ async function runCodexProcess(input: {
                 .join(", ")
             : ""
           input.emitter.pushReasoning(files ? `\n[codex 原生文件变更: ${files}]\n` : "\n[codex 原生文件变更]\n")
+          input.emitter.recordTool("edit", files || undefined)
 
           return
         }
@@ -3433,11 +3463,22 @@ export class LocalLanguageModel implements LanguageModelV3 {
         () => "",
       )
     })()
+    const swarmSystem = (() => {
+      const encoded = headers[HEADER_SWARM_SYSTEM]
+
+      if (!encoded) return ""
+
+      return Option.getOrElse(
+        Option.liftThrowable(() => Buffer.from(encoded, "base64").toString("utf8").trim())(),
+        () => "",
+      )
+    })()
+    const isSwarmSession = collaborationMode === "swarm" || Boolean(swarmSystem)
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
-        const emitter = createStreamEmitter(controller, this.modelId)
+        const emitter = createStreamEmitter(controller, this.modelId, sessionID)
 
         const execute = async () => {
           const home = process.env.OPENCODE_TEST_HOME || os.homedir()
@@ -3603,14 +3644,32 @@ export class LocalLanguageModel implements LanguageModelV3 {
             return formatted.length > 8000 ? formatted.slice(-8000) : formatted
           })()
 
-          const promptUserTurn = buildPromptWithAttachments(userText, attachments)
-          const subagentPrefix =
+          const isDelegatedChild =
+            isSubagentChild ||
+            parsedMetadata?.piguRemoteSubagent === true ||
+            parsedMetadata?.piguRemoteTeamWorker === true ||
+            parsedMetadata?.[Swarm.SWARM_ROLE_METADATA_KEY] === "worker"
+
+          const vscodeContextBlock = !isDelegatedChild
+            ? await VsCodeBridgeClient.fetchVsCodeState(cwd, { timeoutMs: 400 })
+                .then((res) =>
+                  res?.active && res.state
+                    ? `<vscode_editor_context>\n${VsCodeBridgeClient.formatVsCodeContext(res.state, cwd)}\n</vscode_editor_context>\n\n`
+                    : "",
+                )
+                .catch(() => "")
+            : ""
+
+          const promptUserTurn = `${vscodeContextBlock}${buildPromptWithAttachments(userText, attachments)}`
+          const rolePrefix =
             isSubagentChild && subagentSystem && priorTurns.length === 0
               ? `<subagent_role_instructions>\n${subagentSystem}\n</subagent_role_instructions>\n\n`
-              : ""
+              : isSwarmSession && swarmSystem && !canResume
+                ? `${swarmSystem}\n\n`
+                : ""
           const finalPrompt = contextFileToRead
             ? [
-                ...(subagentPrefix ? [subagentPrefix.trimEnd(), ""] : []),
+                ...(rolePrefix ? [rolePrefix.trimEnd(), ""] : []),
                 "<conversation_context>",
                 `以下是此前由其他模型或会话产生的对话上下文（完整记录位于 ${contextFileToRead}）：`,
                 inlineContext,
@@ -3618,7 +3677,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
                 "",
                 promptUserTurn,
               ].join("\n")
-            : `${subagentPrefix}${promptUserTurn}`
+            : `${rolePrefix}${promptUserTurn}`
 
           const subagentExtraFlags = isSubagentChild
             ? [
@@ -3641,6 +3700,8 @@ export class LocalLanguageModel implements LanguageModelV3 {
                     cwd,
                     home,
                     enableSubagent: collaborationMode === "subagent",
+                    enableSwarm: isSwarmSession,
+                    enableVsCode: !isDelegatedChild && Boolean(VsCodeBridgeClient.readBridgeConfig()),
                     onToolCall: (toolName) => {
                       emitter.pushReasoning(`\n[Pigu 内置 MCP: ${toolName}]\n`)
                     },
@@ -5241,12 +5302,35 @@ export const NativeCliProviderPlugin = define({
             }
 
             const isRemoteSubagent = session.value.metadata?.piguRemoteSubagent === true
+            const isRemoteTeamWorker = session.value.metadata?.piguRemoteTeamWorker === true
             const remoteParentID =
               typeof session.value.metadata?.piguRemoteParentSessionID === "string"
                 ? session.value.metadata.piguRemoteParentSessionID
                 : undefined
 
-            if (session.value.parentID || isRemoteSubagent) {
+            const isSwarmSession =
+              !isRemoteTeamWorker &&
+              (mode === "swarm" || typeof session.value.metadata?.[Swarm.SWARM_ROOT_SESSION_METADATA_KEY] === "string")
+
+            if (isSwarmSession) {
+              event.headers[HEADER_COLLABORATION_MODE] = "swarm"
+
+              if (Option.isSome(globalOpt)) {
+                const swarmPrompt = SwarmRuntime.buildPromptForSessionInfoSync({
+                  dataDir: globalOpt.value.data,
+                  sessionID: event.sessionID,
+                  directory: session.value.location.directory,
+                  parentID: session.value.parentID,
+                  metadata: session.value.metadata,
+                })
+
+                if (swarmPrompt) {
+                  event.headers[HEADER_SWARM_SYSTEM] = Buffer.from(swarmPrompt, "utf8").toString("base64")
+                }
+              }
+            }
+
+            if (!isSwarmSession && (session.value.parentID || isRemoteSubagent)) {
               event.headers[HEADER_SUBAGENT_PARENT_ID] = session.value.parentID ?? remoteParentID ?? "remote"
 
               const resolvedAgent = Option.isSome(agentServiceOpt)

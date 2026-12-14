@@ -105,6 +105,16 @@ export function SessionFileBrowserTab(props: {
     { equals: (previous, next) => previous.input === next.input && previous.request === next.request },
   )
 
+  const selectFile = (path: string) => {
+    if (!props.mobile && !props.state.opened()) props.state.toggle()
+    props.onSelect(path)
+  }
+
+  const selectFilePermanent = (path: string) => {
+    if (!props.mobile && !props.state.opened()) props.state.toggle()
+    props.onSelectPermanent(path)
+  }
+
   const onFilterKeyDown = (event: KeyboardEvent & { currentTarget: HTMLInputElement }) => {
     if (event.key === "Escape" && query()) {
       event.preventDefault()
@@ -116,7 +126,7 @@ export function SessionFileBrowserTab(props: {
     if (!query()) return
     applyFileListKeyDown(event, files(), highlighted(), {
       onHighlight: setExplicitHighlight,
-      onSelect: props.onSelectPermanent,
+      onSelect: selectFilePermanent,
     })
   }
 
@@ -161,8 +171,8 @@ export function SessionFileBrowserTab(props: {
                 active={props.active}
                 kinds={props.kinds}
                 draggable={!props.mobile}
-                onFileClick={(node) => props.onSelect(node.path)}
-                onFileDoubleClick={(node) => props.onSelectPermanent(node.path)}
+                onFileClick={(node) => selectFile(node.path)}
+                onFileDoubleClick={(node) => selectFilePermanent(node.path)}
               />
             }
           >
@@ -195,9 +205,9 @@ export function SessionFileBrowserTab(props: {
                   highlighted={highlighted()}
                   onFileClick={(path) => {
                     setExplicitHighlight(path)
-                    props.onSelect(path)
+                    selectFile(path)
                   }}
-                  onFileDoubleClick={props.onSelectPermanent}
+                  onFileDoubleClick={selectFilePermanent}
                 />
               </Show>
             </Show>
@@ -255,7 +265,7 @@ function SessionFileViews(props: {
               <SessionFilePanelV2Empty>
                 <div class="flex flex-col items-center gap-2 text-center text-text-weak">
                   <Icon name="file-tree" size="large" class="mb-2" />
-                  <div class="text-[13px] font-medium leading-[13px] text-text-strong">{ctx.t("command.open")}</div>
+                  <div class="text-[13px] font-medium leading-[13px] text-text-strong">{ctx.t("browser.title")}</div>
                   <div class="h-5 text-13-regular leading-5">{ctx.t("selectToOpen")}</div>
                 </div>
               </SessionFilePanelV2Empty>

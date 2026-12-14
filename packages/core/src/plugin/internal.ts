@@ -89,6 +89,7 @@ import { ScheduleTools } from "../tool/plugin/schedule.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
+import { SwarmTools } from "../tool/plugin/swarm.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
@@ -105,6 +106,8 @@ import { GoalPlugin } from "./goal.js"
 import { MemoryPlugin } from "./memory.js"
 import { SandboxPlugin } from "./sandbox.js"
 import { SubagentConfigPlugin } from "./subagent-config.js"
+import { SwarmPlugin } from "./swarm.js"
+import { VsCodePlugin } from "./vscode.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -278,6 +281,7 @@ const pre = [
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
+  SwarmTools.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,
@@ -291,7 +295,9 @@ const post = [
   ConfigReferencePlugin.Plugin,
   ConfigAgentPlugin.Plugin,
   SubagentConfigPlugin.Plugin,
+  SwarmPlugin.Plugin,
   BrowserPlugin,
+  VsCodePlugin.Plugin,
   ConfigCommandPlugin.Plugin,
   ConfigCompactionPlugin.Plugin,
   ConfigFormatterPlugin.Plugin,

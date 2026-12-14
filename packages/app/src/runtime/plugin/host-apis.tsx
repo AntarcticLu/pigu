@@ -690,10 +690,15 @@ export function createPluginAttachment(apis: HostApis) {
     })
   })
 
-  const shellTab = (session: SessionRef) =>
-    session.id
-      ? findSessionTab(tabs.store, ServerConnection.Key.make(session.server.id), session.id)
-      : tabs.store.find((tab) => tabKey(tab) === session.tab)
+  const shellTab = (session: SessionRef) => {
+    if (session.id) return tabs.sessionTab(ServerConnection.Key.make(session.server.id), session.id)
+    const preview = tabs.preview()
+
+    return (
+      tabs.store.find((tab) => tabKey(tab) === session.tab) ??
+      (preview && tabKey(preview) === session.tab ? preview : undefined)
+    )
+  }
 
   const sideOpened = (session: SessionRef) => !!tabs.region(shellTab(session), "side")
 
@@ -1113,7 +1118,7 @@ export function createPluginAttachment(apis: HostApis) {
     // SAFETY: a plugin names a page it contributed through `SettingsPage`, which settings lists as a plugin tab.
     settings: (page) => surface.open(page as Parameters<typeof surface.open>[0]),
     layout: {
-      ready: layout.ready,
+      ready: () => layout.ready() && tabs.regionsReady(),
       open,
       close,
       toggle,

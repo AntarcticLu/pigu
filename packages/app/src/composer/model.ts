@@ -264,17 +264,24 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         end: 0,
       },
     })),
-    ...(adapter.collaboration && adapter.collaboration.mode() !== "subagent"
-      ? []
-      : adapter
-          .controls()
-          .agents.available.filter((agent) => !agent.hidden && agent.mode !== "primary")
-          .map((agent) => ({
-            id: `agent:${agent.name}`,
-            kind: "agent" as const,
-            label: `@${agent.name}`,
-            mention: { type: "agent" as const, name: agent.name, content: `@${agent.name}`, start: 0, end: 0 },
-          }))),
+    ...(adapter.collaboration?.mode() === "swarm"
+      ? (adapter.collaboration.mentions?.() ?? []).map((name) => ({
+          id: `agent:${name}`,
+          kind: "agent" as const,
+          label: `@${name}`,
+          mention: { type: "agent" as const, name, content: `@${name}`, start: 0, end: 0 },
+        }))
+      : adapter.collaboration && adapter.collaboration.mode() !== "subagent"
+        ? []
+        : adapter
+            .controls()
+            .agents.available.filter((agent) => !agent.hidden && agent.mode !== "primary")
+            .map((agent) => ({
+              id: `agent:${agent.name}`,
+              kind: "agent" as const,
+              label: `@${agent.name}`,
+              mention: { type: "agent" as const, name: agent.name, content: `@${agent.name}`, start: 0, end: 0 },
+            }))),
     ...recent().map((path) => ({
       id: `file:${path}`,
       kind: "file" as const,

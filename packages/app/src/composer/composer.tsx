@@ -64,7 +64,8 @@ export function Composer(props: {
         class={props.class}
         modelControlsVisible={
           (!props.model.model.loading || !!props.model.model.preview) &&
-          props.model.collaboration?.mode() !== "subagent"
+          props.model.collaboration?.mode() !== "subagent" &&
+          props.model.collaboration?.mode() !== "swarm"
         }
         attachKeybind={command.keybindParts("file.attach")}
         attachShortcut={command.keybind("file.attach")}

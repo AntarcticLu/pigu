@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-import { Ipc } from "@opencode/plugin/gui"
+import { Ipc, Registry } from "@opencode/plugin/gui"
 
 export const SshConfig = Schema.Struct({ id: Schema.String, target: Schema.String, name: Schema.String })
 
@@ -102,3 +102,22 @@ export const Ssh = Ipc.define({
     },
   },
 })
+
+export interface SshLiveConnection {
+  readonly id: string
+  readonly name: string
+  readonly target: string
+  readonly host: string
+  readonly sshBinary: string
+  readonly sshArgs: readonly string[]
+  readonly controlPath?: string
+  readonly askpassEnv?: Readonly<Record<string, string | undefined>>
+}
+
+export interface SshRuntimeService {
+  resolveConnection(id: string): SshLiveConnection | undefined
+  listSaved(): readonly SshConfig[]
+}
+
+/** Main-process registry exposing active SSH connections (ControlPath + askpass env) for sibling desktop plugins. */
+export const SshRuntime = Registry.define<SshRuntimeService>("ssh.runtime")

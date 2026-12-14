@@ -62,6 +62,7 @@ const setup: Plugin.Setup<typeof SubagentPluginDefinition> = (ctx) => {
 
   createKeyed(
     () => {
+      if (!ctx.layout.ready()) return undefined
       const session = ctx.sessions.current()
 
       if (!session) return undefined

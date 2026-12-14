@@ -1,5 +1,5 @@
 export default {
-  "tab.title": "Subagent",
+  "tab.title": "SubAgent",
   "divider.main": "Main Agent",
   "divider.subagent": "Subagent",
   "main.name": "Supervisor",
@@ -41,7 +41,7 @@ export default {
   "remove.confirm": "移除",
   "builtin.exploreTag": "只读",
   "builtin.generalTag": "通用",
-  "empty.hint": "当前项目暂未添加 Subagent，可通过对话创建，或添加内置模板。",
+  "empty.hint": "在左侧直接与 Supervisor 对话即可按需创建 SubAgent。",
   "templates.label": "内置模板",
   "detail.toggle": "详情",
   "detail.description": "描述",

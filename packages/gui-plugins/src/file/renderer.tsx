@@ -74,6 +74,7 @@ import tabStyles from "./tabs.css?inline"
 import { onIdle, BuiltinPanel, BuiltinSlot, type BuiltinPanelTab } from "@opencode/plugin/gui/builtin"
 import { Browser } from "@opencode/plugin/gui/browser"
 import { Changes } from "@opencode/plugin/gui/review"
+import { VsCode } from "../vscode/contract"
 
 const OPEN = "open"
 
@@ -172,6 +173,20 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
     if (!screen) return
 
+    const editor = shared.vscode()
+
+    if (
+      !options?.background &&
+      editor.status === "active" &&
+      editor.value.active(session) &&
+      editor.value.canOpen(session, path)
+    ) {
+      editor.value.openFile(session, { path })
+      dispatchPicker({ type: "file.opened", sessionKey: session.key })
+
+      return
+    }
+
     // Not batched: the mobile tab strip must register the new tab before it leaves the browser, or Kobalte falls back
     // to the first tab and reselects it.
     layout.open(key(screen.file, path), session, options)
@@ -193,15 +208,12 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
     shared.reveal.run(session.key, path)
   }
 
-  // Reuses the selected launcher; otherwise wide screens add another one beside the open tabs, so several can stay
-  // open. Narrow screens never store a launcher, so they keep the one.
+  // Reuses an open Files browser tab when present; otherwise opens one (narrow screens keep the single `open` slot).
   const openPicker = (session: MountedSession, query: string, options?: OpenOptions & { another?: boolean }) => {
-    const selected = options?.another
-      ? undefined
-      : layout.stored(session).find((id) => isLauncher(id) && active(session, id))
+    const existing = options?.another ? undefined : layout.stored(session).find((id) => isLauncher(id))
 
     const narrow = layout.narrow()
-    const tab = selected ?? (narrow ? OPEN : `${OPEN}:${uuid()}`)
+    const tab = existing ?? (narrow ? OPEN : `${OPEN}:${uuid()}`)
 
     batch(() => {
       // Before the tab opens, so selecting the launcher keeps the focus request for its filter input.
@@ -213,16 +225,17 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
         background: Boolean(options?.background),
       })
 
-      if (selected || narrow) layout.open(`file:${tab}`, session, { tab: "preview", background: options?.background })
+      if (existing || narrow) layout.open(`file:${tab}`, session, { tab: "preview", background: options?.background })
       else layout.open(`file:${tab}`, session, { tab: "select" })
 
-      if (!options?.background && narrow && !layout.side.opened(session)) layout.side.toggle(session)
+      if (!options?.background && !layout.side.opened(session)) layout.side.toggle(session)
     })
   }
 
   const shared: FileShared = {
     changes: ctx.use(Changes),
     browser: ctx.use(Browser),
+    vscode: ctx.use(VsCode),
     filter: {
       get: (session) => pickerFilterText(machines.picker, session),
       set: (session, value) => dispatchPicker({ type: "filter.changed", sessionKey: session, text: value }),
@@ -310,12 +323,12 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
   const launcher = (id: string): BuiltinPanelTab => ({
     id,
     get title() {
-      return ctx.t("command.open")
+      return ctx.t("browser.tab")
     },
     label: () => (
       <div class="flex items-center gap-1.5">
         <Icon name="file-tree" size="small" />
-        <span>{ctx.t("command.open")}</span>
+        <span>{ctx.t("browser.tab")}</span>
       </div>
     ),
     draggable: false,
@@ -440,20 +453,20 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
     }),
   )
 
-  // A new tab always offers another launcher, however many are open.
+  // Project file directory browser near the top of the right-panel menu.
   ctx.add(
     MenuItem,
     (): MenuItem => ({
       menu: "session.panel",
       id: "open",
-      title: ctx.t("command.open"),
+      title: ctx.t("browser.tab"),
       icon: "file-tree",
       keybind: "file.browse",
-      order: 30,
+      order: 12,
       run: () => {
         const session = sessions.current()
 
-        if (session) openPicker(session, "", { another: true })
+        if (session) openPicker(session, "")
       },
     }),
   )
@@ -808,6 +821,35 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
       return
     }
 
+    if (effect.type === "open-vscode") {
+      const editor = shared.vscode()
+
+      if (editor.status === "active") {
+        editor.value.openFile(routed, {
+          path: effect.path,
+          line: effect.selection?.start,
+          endLine: effect.selection?.end,
+        })
+      }
+
+      return
+    }
+
+    if (!effect.background) {
+      const editor = shared.vscode()
+
+      if (editor.status === "active" && editor.value.active(routed) && editor.value.canOpen(routed, effect.path)) {
+        editor.value.openFile(routed, {
+          path: effect.path,
+          line: effect.selection?.start,
+          endLine: effect.selection?.end,
+        })
+        dispatchPicker({ type: "file.opened", sessionKey: routed.key })
+
+        return
+      }
+    }
+
     batch(() => {
       applySelection(routed, screen.file, effect.path, effect.selection)
       layout.open(key(screen.file, effect.path), routed, { background: effect.background })
@@ -832,23 +874,45 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
     // Absolute paths, links written relative to a document, and agent previews name one exact file.
     if (isAbsoluteLink(parsed.path) || link.base !== undefined || link.background)
-      return fileOrPage(screen, direct, parsed.selection)
+      return fileOrPage(screen, direct, parsed.selection, { background: link.background, verified: false })
 
     const target = await findFileLink({ files: screen.file, path: parsed.path, signal })
 
     if (target?.kind === "picker") return { kind: "picker", query: target.query }
 
-    // With no match, the literal path still covers files the search index skips, such as an ignored `.env`.
-    return fileOrPage(screen, target?.path ?? direct, parsed.selection)
+    // With no match, the literal path still covers files the search index skips, such as an ignored `.env`,
+    // so run the sync existence check (`verified: false`) before routing into VS Code.
+    return fileOrPage(screen, target?.path ?? direct, parsed.selection, {
+      background: link.background,
+      verified: Boolean(target),
+    })
   }
 
-  // The browser pane shows HTML it can load. While it is pending or off, the file opens as a tab instead.
-  const fileOrPage = (screen: SessionScreen, path: string, selection: LineRange | undefined): LinkResolution => {
+  // The browser pane shows HTML it can load; an already-open VS Code editor handles code, text, markdown, and
+  // notebooks directly instead of duplicating read-only file tabs.
+  const fileOrPage = (
+    screen: SessionScreen,
+    path: string,
+    selection: LineRange | undefined,
+    options?: { readonly background?: boolean; readonly verified?: boolean },
+  ): LinkResolution => {
     const pane = shared.browser()
     const routed = sessions.current()
 
     if (routed && artifactKind(path) === "html" && pane.status === "active" && pane.value.canOpen(routed, path))
       return { kind: "browser", url: workspaceFileUrl(screen.file.root, path) }
+
+    const editor = shared.vscode()
+
+    if (
+      !options?.background &&
+      options?.verified &&
+      routed &&
+      editor.status === "active" &&
+      editor.value.active(routed) &&
+      editor.value.canOpen(routed, path)
+    )
+      return { kind: "vscode", path, selection }
 
     return { kind: "file", path, selection }
   }

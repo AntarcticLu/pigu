@@ -2,6 +2,7 @@ import { createContext, useContext, type Accessor } from "solid-js"
 import type { Browser } from "@opencode/plugin/gui/browser"
 import type { Changes } from "@opencode/plugin/gui/review"
 import type { LineRange, Live, MountedSession, OpenOptions } from "@opencode/plugin/gui"
+import type { VsCodeService } from "../vscode/contract"
 import type { OpenApp } from "./apps"
 import type { PickerView } from "./picker-machine"
 
@@ -15,6 +16,7 @@ export interface OpenRequest {
 export interface FileShared {
   readonly changes: Accessor<Live<Changes>>
   readonly browser: Accessor<Live<Browser>>
+  readonly vscode: Accessor<Live<VsCodeService>>
   /** The file browser's per-session filter state and its filter input's focus request. */
   readonly filter: {
     get(session: string): string

@@ -188,6 +188,20 @@ describe("transitionLinkOpen", () => {
       { type: "abort", attempt: 1 },
       { type: "open-browser", url: "file:///a.html" },
     ])
+    expect(
+      replay([
+        click,
+        {
+          type: "link.resolved",
+          attempt: 1,
+          route: here,
+          resolution: { kind: "vscode", path: "hello.py", selection: { start: 10, end: 15 } },
+        },
+      ]).effects,
+    ).toEqual([
+      { type: "abort", attempt: 1 },
+      { type: "open-vscode", path: "hello.py", selection: { start: 10, end: 15 } },
+    ])
   })
 
   test("a rejected import, search or reread reports its error only where the user still is", () => {

@@ -6,6 +6,7 @@ import { createEffect, createMemo, on, type Accessor } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Option, Predicate, Schema } from "effect"
 import { notifySessionTabsRemoved } from "@/shell/titlebar/session-events"
+import { isDelegatedSession } from "@/home/sessions/index"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useSettings } from "@/settings/model"
@@ -266,7 +267,7 @@ export function createTimelineController(input: { session: TimelineSessionSource
     const session = data.session.get(id)
 
     if (!session) return false
-    const sessions = data.session.list().filter((item) => !item.parentID && !item.time?.archived)
+    const sessions = data.session.list().filter((item) => !isDelegatedSession(item) && !item.time?.archived)
     const index = sessions.findIndex((item) => item.id === id)
     const next = index === -1 ? undefined : (sessions[index + 1] ?? sessions[index - 1])
     const removed = sessionTreeIDs(data.session.list(), id)

@@ -19,7 +19,7 @@ import {
 } from "effect"
 import { HttpClient } from "effect/http"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import type { SshConfig, SshHttp, SshStart, SshState, SshUpdateInfo } from "./contract"
+import type { SshConfig, SshHttp, SshLiveConnection, SshStart, SshState, SshUpdateInfo } from "./contract"
 import { createAskpass } from "./askpass"
 import { bootstrap, probeLatestGitHubReleaseLocal, probeRemoteLatestRelease } from "./bootstrap"
 import { cleanReleaseSemver, compareReleaseSemver } from "@opencode/util/semver"
@@ -54,6 +54,7 @@ export const createSshController = Effect.fn("Ssh.controller")(function* (input:
   const current = { machine: createSshMainState(input.configs) }
   // Handles by attempt, for stopping and answering them only.
   const connections = new Map<number, { readonly id: string; readonly fiber: Fiber.Fiber<void> }>()
+  const liveConnections = new Map<string, { readonly attempt: number; readonly connection: SshLiveConnection }>()
   const responders = new Map<number, (prompt: string, value: string) => Effect.Effect<void>>()
   const timers = new Map<number, Fiber.Fiber<void>>()
   const waiters = new Map<number, Deferred.Deferred<SshHttp | null>>()
@@ -191,6 +192,36 @@ export const createSshController = Effect.fn("Ssh.controller")(function* (input:
     responders.set(attempt, askpass.respond)
     yield* Effect.addFinalizer(() => Effect.sync(() => responders.delete(attempt)))
 
+    const liveEntry: SshLiveConnection =
+      process.platform !== "win32"
+        ? {
+            id,
+            name: config.name,
+            target: config.target,
+            host: target.host,
+            sshBinary: sshExecutable(),
+            sshArgs: sshArgs(target),
+            controlPath: control,
+            askpassEnv: askpass.env,
+          }
+        : {
+            id,
+            name: config.name,
+            target: config.target,
+            host: target.host,
+            sshBinary: sshExecutable(),
+            sshArgs: sshArgs(target),
+            askpassEnv: askpass.env,
+          }
+
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (liveConnections.get(id)?.attempt === attempt) {
+          liveConnections.delete(id)
+        }
+      }),
+    )
+
     yield* Effect.gen(function* () {
       const resolved = yield* exec({ args: [...sshArgs(target), "-G", target.host], timeout: 10_000 }).pipe(
         Effect.orElseSucceed(() => ""),
@@ -263,6 +294,7 @@ export const createSshController = Effect.fn("Ssh.controller")(function* (input:
         ),
         Effect.raceFirst(closed),
       )
+      liveConnections.set(id, { attempt, connection: liveEntry })
       yield* dispatch({ type: "attempt.ready", id, attempt, http })
       // The tunnel closing fails the attempt, which the machine reads as a ready server that dropped.
       yield* closed
@@ -365,6 +397,8 @@ export const createSshController = Effect.fn("Ssh.controller")(function* (input:
       }
     }),
     detach: (owner: number) => dispatch({ type: "window.detached", owner }),
+    resolveConnection: (id: string) => liveConnections.get(id)?.connection,
+    listSaved: () => current.machine.servers.map((server) => server.config),
     close,
   }
 })

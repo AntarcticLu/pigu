@@ -17,6 +17,8 @@ import { createStore } from "solid-js/store"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
 import type { BackgroundTask, MountedSession, SessionScreen } from "@opencode/plugin/gui"
 import { MessageTimeline } from "@/session/timeline/message-timeline"
+import { resolveSessionCollaborationMode } from "@/composer/collaboration-mode"
+import { SwarmGroupChat } from "@/session/swarm-chat"
 import { ComposerDropzone } from "@/composer/dropzone"
 import { useSettings } from "@/settings/model"
 import type { SessionModel } from "@/session/model"
@@ -49,6 +51,7 @@ import { SessionHeaderDrag, windowDragEnabled } from "./header/drag-area"
 import { setMobileHeaderPickerSlot } from "@/shell/mobile-header-slot"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServer } from "@/runtime/server/current"
+import { useTabs } from "@/shell/tabs/tabs"
 import { reviewGlyphFill, SessionReviewToggle } from "./header/session-header-actions"
 import { createTimelineCache } from "./timeline/cache"
 import { createPanelMotion, holdLandingWidth, panelOpacity, setPanelResizing } from "@/shell/panel-motion"
@@ -83,6 +86,7 @@ function SessionScreenContent(props: {
   const attachment = usePluginAttachment()
   const settings = useSettings()
   const server = useServer()
+  const tabs = useTabs()
   const isDesktop = session.isDesktop
   const bottomMobileTabs = () => settings.general.mobileTitlebarPosition() === "bottom"
   const sidebar = createPanelSidebar()
@@ -386,6 +390,22 @@ function SessionScreenContent(props: {
     </Show>
   )
 
+  const isSwarmGroupSession = createMemo(() => {
+    const info = session.data.info()
+
+    if (!info) {
+      const id = session.identity.params.id
+
+      if (!id) return false
+
+      return tabs.pendingSession(server.key, id)?.draft.collaborationMode === "swarm"
+    }
+
+    if (info.parentID) return false
+
+    return resolveSessionCollaborationMode({ metadata: info.metadata, hasChildren: false }) === "swarm"
+  })
+
   const sessionPanelContent = () => (
     <>
       <ComposerDropzone
@@ -460,6 +480,17 @@ function SessionScreenContent(props: {
               />
             )}
           </Match>
+          <Match when={session.identity.params.id && isSwarmGroupSession()}>
+            <SwarmGroupChat
+              sessionID={session.identity.sessionID}
+              directory={() => session.data.info()?.location.directory}
+              title={() => session.data.info()?.title}
+              hideHeader={!isDesktop()}
+              reserveReviewToggle={isDesktop() && !sideVisible()}
+              bottomInset={timeline.inset()}
+              registerHeaderGap={registerHeaderGap}
+            />
+          </Match>
           <Match when={session.identity.params.id}>
             <Show when={!messagesReady() || !timelineArmed()}>
               <div class="flex h-full min-h-0 flex-col">
@@ -506,7 +537,7 @@ function SessionScreenContent(props: {
               onPointerDown={hideTimelineScrollbar}
               onClick={hideTimelineScrollbar}
             >
-              <Show when={messagesReady()}>
+              <Show when={messagesReady() && !isSwarmGroupSession()}>
                 <TimelineSearchBar controller={timelineSearch} />
               </Show>
               <SessionReviewToggle

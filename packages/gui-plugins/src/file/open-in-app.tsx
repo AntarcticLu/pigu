@@ -184,6 +184,21 @@ export function useOpenInApp(input: { session: MountedSession; path: () => strin
       .catch((err) => showRequestError(ctx, err))
   }
 
+  const canOpenInVsCodePanel = (target = input.path()) => {
+    if (!target) return false
+    const editor = shared.vscode()
+
+    return editor.status === "active" && editor.value.canOpen(input.session, target)
+  }
+
+  const openInVsCodePanel = (target = input.path()) => {
+    if (!target) return
+    const editor = shared.vscode()
+
+    if (editor.status !== "active" || !editor.value.canOpen(input.session, target)) return
+    editor.value.openFile(input.session, { path: target })
+  }
+
   return {
     canOpen,
     opening,
@@ -194,6 +209,8 @@ export function useOpenInApp(input: { session: MountedSession; path: () => strin
     openPath,
     selectApp,
     copyPath,
+    canOpenInVsCodePanel,
+    openInVsCodePanel,
   }
 }
 
@@ -281,6 +298,7 @@ export function OpenInAppMenuItemsV2(props: {
   reveal?: boolean
   selection?: boolean
   copyPath?: boolean
+  editInVsCode?: boolean
   close?: () => void
 }) {
   const ctx = usePlugin()
@@ -288,58 +306,76 @@ export function OpenInAppMenuItemsV2(props: {
 
   return (
     <>
-      <Menu.Group>
-        <Menu.GroupLabel>{ctx.t("open.in")}</Menu.GroupLabel>
-        <Show
-          when={props.selection !== false}
-          fallback={
-            <For each={props.state.options()}>
-              {(option) => (
-                <Menu.Item
-                  disabled={props.state.opening()}
-                  onSelect={() => {
-                    props.state.selectApp(option.id)
-                    props.close?.()
-                    props.state.openPath(option.id, path(), props.reveal)
-                  }}
-                >
-                  <AppIcon id={option.icon} />
-                  {option.label}
-                </Menu.Item>
-              )}
-            </For>
-          }
+      <Show when={props.editInVsCode && props.state.canOpenInVsCodePanel(path())}>
+        <Menu.Item
+          onSelect={() => {
+            props.close?.()
+            props.state.openInVsCodePanel(path())
+          }}
         >
-          <Menu.RadioGroup
-            value={props.state.current().id}
-            onChange={(value) => {
-              const option = props.state.options().find((item) => item.id === value)
-
-              if (option) props.state.selectApp(option.id)
-            }}
-          >
-            <For each={props.state.options()}>
-              {(option) => (
-                <Menu.RadioItem
-                  value={option.id}
-                  closeOnSelect
-                  disabled={props.state.opening()}
-                  onSelect={() => {
-                    props.state.selectApp(option.id)
-                    props.close?.()
-                    props.state.openPath(option.id, path(), props.reveal)
-                  }}
-                >
-                  <AppIcon id={option.icon} />
-                  {option.label}
-                </Menu.RadioItem>
-              )}
-            </For>
-          </Menu.RadioGroup>
+          <AppIcon id="vscode" class="size-3.5 shrink-0" />
+          {ctx.t("open.editInVsCodePanel")}
+        </Menu.Item>
+        <Show when={props.state.canOpen() || props.copyPath !== false}>
+          <Menu.Separator />
         </Show>
-      </Menu.Group>
+      </Show>
+      <Show when={props.state.canOpen()}>
+        <Menu.Group>
+          <Menu.GroupLabel>{ctx.t("open.in")}</Menu.GroupLabel>
+          <Show
+            when={props.selection !== false}
+            fallback={
+              <For each={props.state.options()}>
+                {(option) => (
+                  <Menu.Item
+                    disabled={props.state.opening()}
+                    onSelect={() => {
+                      props.state.selectApp(option.id)
+                      props.close?.()
+                      props.state.openPath(option.id, path(), props.reveal)
+                    }}
+                  >
+                    <AppIcon id={option.icon} />
+                    {option.label}
+                  </Menu.Item>
+                )}
+              </For>
+            }
+          >
+            <Menu.RadioGroup
+              value={props.state.current().id}
+              onChange={(value) => {
+                const option = props.state.options().find((item) => item.id === value)
+
+                if (option) props.state.selectApp(option.id)
+              }}
+            >
+              <For each={props.state.options()}>
+                {(option) => (
+                  <Menu.RadioItem
+                    value={option.id}
+                    closeOnSelect
+                    disabled={props.state.opening()}
+                    onSelect={() => {
+                      props.state.selectApp(option.id)
+                      props.close?.()
+                      props.state.openPath(option.id, path(), props.reveal)
+                    }}
+                  >
+                    <AppIcon id={option.icon} />
+                    {option.label}
+                  </Menu.RadioItem>
+                )}
+              </For>
+            </Menu.RadioGroup>
+          </Show>
+        </Menu.Group>
+      </Show>
       <Show when={props.copyPath !== false}>
-        <Menu.Separator />
+        <Show when={props.state.canOpen()}>
+          <Menu.Separator />
+        </Show>
         <Menu.Item
           onSelect={() => {
             props.close?.()
@@ -383,58 +419,56 @@ export function OpenInAppContextMenuV2(
   }
 
   return (
-    <Show when={state.canOpen()} fallback={props.children}>
-      <Menu.Context
-        modal={false}
-        onOpenChange={(next) => {
-          setOpen(next)
+    <Menu.Context
+      modal={false}
+      onOpenChange={(next) => {
+        setOpen(next)
 
-          if (!next) clearHover()
+        if (!next) clearHover()
+      }}
+    >
+      <Menu.Context.Trigger
+        as="div"
+        class="h-full w-full flex flex-col min-h-0 flex-1"
+        classList={{ "min-w-max": !props.fit, "min-w-0": props.fit }}
+        data-slot="file-tree-v2-context-trigger"
+        data-context-menu-open={open() ? "" : undefined}
+        on:contextmenu={{
+          capture: true,
+          handleEvent(event: MouseEvent) {
+            clearHover()
+            const next = props.resolvePath(event)
+
+            if (!next) {
+              closeMenu()
+              event.preventDefault()
+              event.stopPropagation()
+
+              return
+            }
+
+            for (const target of event.composedPath()) {
+              if (
+                target instanceof HTMLElement &&
+                (target.dataset.type === "item" || target.dataset.slot === "file-tree-v2-row")
+              ) {
+                hoveredRow = target
+                target.dataset.itemContextHover = "true"
+                break
+              }
+            }
+
+            setPath(next)
+          },
         }}
       >
-        <Menu.Context.Trigger
-          as="div"
-          class="h-full w-full flex flex-col min-h-0 flex-1"
-          classList={{ "min-w-max": !props.fit, "min-w-0": props.fit }}
-          data-slot="file-tree-v2-context-trigger"
-          data-context-menu-open={open() ? "" : undefined}
-          on:contextmenu={{
-            capture: true,
-            handleEvent(event: MouseEvent) {
-              clearHover()
-              const next = props.resolvePath(event)
-
-              if (!next) {
-                closeMenu()
-                event.preventDefault()
-                event.stopPropagation()
-
-                return
-              }
-
-              for (const target of event.composedPath()) {
-                if (
-                  target instanceof HTMLElement &&
-                  (target.dataset.type === "item" || target.dataset.slot === "file-tree-v2-row")
-                ) {
-                  hoveredRow = target
-                  target.dataset.itemContextHover = "true"
-                  break
-                }
-              }
-
-              setPath(next)
-            },
-          }}
-        >
-          {props.children}
-        </Menu.Context.Trigger>
-        <Menu.Context.Portal>
-          <Menu.Context.Content class="open-in-app-v2-menu">
-            <OpenInAppMenuItemsV2 state={state} path={path} reveal selection={false} close={closeMenu} />
-          </Menu.Context.Content>
-        </Menu.Context.Portal>
-      </Menu.Context>
-    </Show>
+        {props.children}
+      </Menu.Context.Trigger>
+      <Menu.Context.Portal>
+        <Menu.Context.Content class="open-in-app-v2-menu">
+          <OpenInAppMenuItemsV2 state={state} path={path} reveal selection={false} editInVsCode close={closeMenu} />
+        </Menu.Context.Content>
+      </Menu.Context.Portal>
+    </Menu.Context>
   )
 }

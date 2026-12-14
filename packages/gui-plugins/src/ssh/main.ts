@@ -4,7 +4,7 @@ import { FetchHttpClient } from "effect/http"
 import { builtinMainContext } from "@opencode/plugin/gui/builtin"
 import type { Plugin } from "@opencode/plugin/gui/main"
 import { SshFailure } from "./command"
-import { Ssh, SshConfig } from "./contract"
+import { Ssh, SshConfig, SshRuntime } from "./contract"
 import { createSshController } from "./controller"
 
 const setup: Plugin.MainSetup = async (ctx) => {
@@ -59,6 +59,11 @@ const setup: Plugin.MainSetup = async (ctx) => {
     forget: (input) => runtime.runPromise(controller.forget(input.id).pipe(Effect.orDie)),
     checkUpdate: (input) => runtime.runPromise(controller.checkUpdate(input.id, input.currentVersion)),
     setTargetVersion: (input) => runtime.runPromise(controller.setTargetVersion(input.id, input.version)),
+  })
+
+  ctx.add(SshRuntime, {
+    resolveConnection: controller.resolveConnection,
+    listSaved: controller.listSaved,
   })
 
   function push() {
