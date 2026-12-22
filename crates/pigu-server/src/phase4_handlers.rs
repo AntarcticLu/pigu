@@ -2,7 +2,6 @@
 //! Integrations, Credentials, Usage Limits, References, Session Diff/Command/Skill/Move, Media, and Pairing.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,7 +102,7 @@ pub async fn config_shells() -> HandlerResult<impl IntoResponse> {
             ("sh", "/bin/sh"),
             ("fish", "/opt/homebrew/bin/fish"),
         ] {
-            if Path::new(path).exists() {
+            if std::path::Path::new(path).exists() {
                 shells.push(json!({ "path": path, "name": name, "acceptable": true }));
             }
         }

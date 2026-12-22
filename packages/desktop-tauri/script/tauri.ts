@@ -6,7 +6,12 @@ const packageRoot = path.resolve(import.meta.dirname, "..")
 const manifestPath = path.join(packageRoot, "src-tauri", "Cargo.toml")
 const fastCacheRoot = resolveFastCacheRoot()
 const fastTargetDir = process.env.CARGO_TARGET_DIR || path.join(fastCacheRoot, "pigu-tauri-target")
-const fastDistDir = path.join(fastCacheRoot, "pigu-tauri-dist")
+// On Windows, `tauri_utils::config::FrontendDist` is `#[serde(untagged)]` with `Url(Url)` before
+// `Directory(PathBuf)`, so an absolute drive path like `C:\...` parses as URL scheme `c:` and
+// silently skips embedding all frontend assets! Always keep Windows `frontendDist` relative.
+const fastDistDir =
+  process.platform === "win32" ? path.join(packageRoot, "dist") : path.join(fastCacheRoot, "pigu-tauri-dist")
+const tauriFrontendDist = process.platform === "win32" ? "../dist" : fastDistDir
 const cargoBin = path.join(os.homedir(), ".cargo", "bin")
 
 mkdirSync(fastCacheRoot, { recursive: true })
@@ -89,7 +94,7 @@ if (mode === "build:fast") {
   const filtered = extra.filter((arg) => arg !== "--web")
   stageFastDist(rebuildWeb)
   const config = JSON.stringify({
-    build: { beforeBuildCommand: "", frontendDist: fastDistDir },
+    build: { beforeBuildCommand: "", frontendDist: tauriFrontendDist },
   })
   const bundleMacosBin = path.join(
     fastTargetDir,
@@ -161,7 +166,7 @@ if (mode === "pack:macos") {
     rustTarget?.startsWith("x86_64") ? "x64" : rustTarget?.startsWith("aarch64") ? "arm64" : process.arch === "x64" ? "x64" : "arm64"
   const repoRoot = path.resolve(packageRoot, "..", "..")
   const config = JSON.stringify({
-    build: { beforeBuildCommand: "", frontendDist: fastDistDir },
+    build: { beforeBuildCommand: "", frontendDist: tauriFrontendDist },
   })
 
   // 1. Build pure-Rust Tauri v2 Pigu.app (with embedded pigu-server)
@@ -214,7 +219,7 @@ if (mode === "pack:windows") {
   stageFastDist(true)
   const repoRoot = path.resolve(packageRoot, "..", "..")
   const config = JSON.stringify({
-    build: { beforeBuildCommand: "", frontendDist: fastDistDir },
+    build: { beforeBuildCommand: "", frontendDist: tauriFrontendDist },
   })
   const buildProc = Bun.spawnSync(
     ["cargo", "build", "--manifest-path", manifestPath, "--release", "--features", "release-compress,tauri/custom-protocol"],
@@ -277,7 +282,7 @@ if (mode === "pack:windows") {
 if (mode === "build:release") {
   stageFastDist(true)
   const config = JSON.stringify({
-    build: { beforeBuildCommand: "", frontendDist: fastDistDir },
+    build: { beforeBuildCommand: "", frontendDist: tauriFrontendDist },
   })
   run(["bunx", "tauri", "build", "--config", config, "--features", "release-compress", ...extra])
   process.exit(0)
