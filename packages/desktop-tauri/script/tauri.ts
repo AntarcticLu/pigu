@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -44,6 +44,28 @@ function stageFastDist(rebuildWeb: boolean) {
       stderr: "inherit",
     })
     if (proc.exitCode !== 0) process.exit(proc.exitCode)
+  }
+}
+
+function verifyDistinctBinaries(desktopBin: string, cliBin: string) {
+  const desktopSize = statSync(desktopBin).size
+  const cliSize = statSync(cliBin).size
+
+  if (desktopSize < 20 * 1024 * 1024) {
+    console.error(`Desktop binary looks unexpectedly small (${desktopSize} bytes): ${desktopBin}`)
+    process.exit(1)
+  }
+
+  if (cliSize < 5 * 1024 * 1024) {
+    console.error(`CLI binary looks unexpectedly small (${cliSize} bytes): ${cliBin}`)
+    process.exit(1)
+  }
+
+  if (desktopSize === cliSize) {
+    console.error(
+      `Desktop binary and CLI binary have identical byte size (${desktopSize}); possible case-insensitive collision!`,
+    )
+    process.exit(1)
   }
 }
 
@@ -181,6 +203,7 @@ if (mode === "pack:macos") {
     run(["ln", "-sf", "pigu", path.join(resourcesDir, "opencode-cli")], repoRoot)
     run(["ln", "-sf", "../Pigu.app/Contents/Resources/pigu", path.join(binDir, "pigu")], repoRoot)
     run(["ln", "-sf", "pigu", path.join(binDir, "opencode")], repoRoot)
+    verifyDistinctBinaries(path.join(stagedApp, "Contents", "MacOS", "Pigu"), path.join(resourcesDir, "pigu"))
   }
 
   console.log(`Staged pure-Rust macOS bundle: ${stageDir}`)
@@ -205,9 +228,6 @@ if (mode === "pack:windows") {
   )
   if (buildProc.exitCode !== 0) process.exit(buildProc.exitCode)
 
-  // Build pure-Rust standalone `pigu.exe` CLI (replaces legacy 186 MB Bun opencode-cli.exe)
-  run(["cargo", "build", "--manifest-path", path.join(repoRoot, "Cargo.toml"), "--release", "-p", "pigu-cli"], repoRoot)
-
   const stageDir = path.join(repoRoot, "dist", "desktop-tauri", "windows-x64")
   const resourcesDir = path.join(stageDir, "resources")
   const binDir = path.join(stageDir, "bin")
@@ -215,20 +235,32 @@ if (mode === "pack:windows") {
   mkdirSync(resourcesDir, { recursive: true })
   mkdirSync(binDir, { recursive: true })
 
+  // Stage desktop `Pigu.exe` BEFORE building `pigu-cli`: Windows NTFS is case-insensitive, so
+  // compiling `pigu.exe` into the same `CARGO_TARGET_DIR/release/` directory overwrites `Pigu.exe`.
   const releaseExe = existsSync(path.join(fastTargetDir, "release", "Pigu.exe"))
     ? path.join(fastTargetDir, "release", "Pigu.exe")
     : path.join(fastTargetDir, "release", "pigu-desktop-tauri.exe")
+
   if (!existsSync(releaseExe)) {
     console.error(`Expected release executable not found: ${releaseExe}`)
     process.exit(1)
   }
-  copyFileSync(releaseExe, path.join(stageDir, "Pigu.exe"))
+
+  const stagedDesktopExe = path.join(stageDir, "Pigu.exe")
+  copyFileSync(releaseExe, stagedDesktopExe)
+
+  // Build pure-Rust standalone `pigu.exe` CLI (replaces legacy 186 MB Bun opencode-cli.exe)
+  run(["cargo", "build", "--manifest-path", path.join(repoRoot, "Cargo.toml"), "--release", "-p", "pigu-cli"], repoRoot)
 
   const rustCliExe = process.env.PIGU_CLI_BIN || path.join(fastTargetDir, "release", "pigu.exe")
+  const stagedCliExe = path.join(resourcesDir, "pigu.exe")
+
   if (existsSync(rustCliExe)) {
-    copyFileSync(rustCliExe, path.join(resourcesDir, "pigu.exe"))
+    copyFileSync(rustCliExe, stagedCliExe)
+    verifyDistinctBinaries(stagedDesktopExe, stagedCliExe)
   } else {
-    console.warn("Warning: pure-Rust pigu.exe CLI not found; staged portable dir without bundled CLI.")
+    console.error(`Expected pure-Rust CLI executable not found: ${rustCliExe}`)
+    process.exit(1)
   }
 
   const cmdShim = '@echo off\r\n"%~dp0..\\resources\\pigu.exe" %*\r\nexit /b %ERRORLEVEL%\r\n'
