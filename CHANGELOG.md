@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.2.0 (2026-12-22)
+
+### 🦀 全面纯 Rust 化重构（Tauri v2 桌面壳 + 纯 Rust 后端引擎与 CLI）与工业级流式网络容错
+
+- **🚀 桌面壳全面从 Electron 迁移至 Rust + Tauri v2，体积与冷启动双双跃升**：
+  - 彻底移除 Electron 运行时与外部 Bun Sidecar，将纯 Rust 后端引擎（`pigu-server`）静态内嵌进桌面主进程，并随包附带纯 Rust 单文件 `pigu` CLI（仅 ~11 MB，稳态冷启动 ~40 ms）；macOS 安装包压缩体积降至 ~38 MB，Windows 便携包大幅瘦身。
+  - 原生实现窗口控制、系统通知、文件选择器、SSH 隧道与 Askpass 认证、Windows WSL 发行版管理、本机与远程多设备内嵌 VS Code（含独立弹窗与 AI 双向桥接）及 macOS / Windows 跨平台原生麦克风录音输入。
+  - 完整兼容 v1.1.0 老版本客户端平滑升级（保持 `Pigu.app/Contents/MacOS/Pigu`、`Contents/Resources/opencode-cli` 与 Windows `Pigu.exe` 升级校验路径），自动只读迁移旧版 `~/.local/share/opencode` 与 `~/.config/opencode/mobile-robots.json`（飞书 / QQ / 微信机器人配置无缝继承）。
+- **⚙️ 10-Crate 纯 Rust 后端引擎与 `pigu` CLI 全能力落地**：
+  - 完整重写并交付 `pigu-schema`、`pigu-db`、`pigu-pty`、`pigu-providers`、`pigu-tools`、`pigu-core`、`pigu-swarm`、`pigu-mobile`、`pigu-server`、`pigu-cli` 全栈 Rust 后端，所有数据与服务彻底品牌化为 `pigu`。
+  - 原生支持 9 大模型厂商协议（OpenAI Chat / Responses、Anthropic、Gemini 及各大兼容端点）、4 大原生 CLI 引擎（Antigravity、Claude Code、Codex、DSH）与外部历史会话自动发现同步；原生提供文件/Git/PTY 终端、MCP 客户端、可视化 `.md` 长期记忆、Skills、Artifacts 沙盒、SubAgent / Team 多智能体编排与 Worktree 隔离合并、飞书/QQ/微信三端机器人以及 `pigu service` 后台守护管理。
+- **🛡️ 工业级网络流式容错与断连自愈（对齐 Codex / Claude Code / OpenCode）**：
+  - 显式收紧 LLM HTTP 连接池空闲回收（15s）与 TCP Keepalive（15s），从根源避免长耗时 Shell 任务后复用半开连接引发的 `ECONNRESET` 断流。
+  - 升级为最多 5 次带 ±20% 随机 Jitter 的指数退避重试（超时类单独限 3 次），严格尊重 `Retry-After` / `retry-after-ms` / `x-should-retry` 响应头，并对账单/额度硬封顶型 429 快速失败；采用**分层提示策略**（前 2 次 ≤ 3s 瞬断完全静默消除红框闪烁，第 3 次起或长等待温和提示并在重试发出时自动清除）。
+  - 为四大云协议统一加上 180s SSE 读流空闲超时（支持 `PIGU_STREAM_IDLE_TIMEOUT_SECS` 调节）防止中转站假死转圈；支持流中途断开时完整保留已输出内容并自动注入续写提示无缝续接（单轮最多 2 次）。
+- **✨ 极简对话框与体验打磨**：
+  - 将记忆、技能与引导等辅助入口收纳至输入框左下角 `+` 菜单，界面更干净聚焦；统一 SubAgent / Team 模式标识与交互体验。
+
+---
+
 ## v1.1.0 (2026-12-14)
 
 ### ✨ Team 多智能体协同群聊、内嵌多设备 VS Code（含 SSH 远程与 AI 双向联动）与项目文件浏览器

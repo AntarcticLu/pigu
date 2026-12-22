@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-APP=opencode
-SOURCE_APP=opencode
+APP=pigu
+SOURCE_APP=pigu
 
 MUTED='\033[0;2m'
 RED='\033[0;31m'
@@ -66,8 +66,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-INSTALL_DIR=$HOME/.opencode/bin
-mkdir -p "$INSTALL_DIR"
+INSTALL_DIR=$HOME/.pigu/bin
+LEGACY_INSTALL_DIR=$HOME/.opencode/bin
+mkdir -p "$INSTALL_DIR" "$LEGACY_INSTALL_DIR"
 
 # If --binary is provided, skip all download/detection logic
 if [ -n "$binary_path" ]; then
@@ -313,12 +314,16 @@ download_and_install() {
         installed_binary="$APP.exe"
     fi
     local staged_binary="$INSTALL_DIR/.${installed_binary}.tmp.$$"
-    if [ "$os" = "darwin" ] && [ -f "$tmp_dir/Pigu.app/Contents/Resources/opencode-cli" ]; then
+    if [ "$os" = "darwin" ] && [ -f "$tmp_dir/Pigu.app/Contents/Resources/pigu" ]; then
+        cp -f "$tmp_dir/Pigu.app/Contents/Resources/pigu" "$staged_binary"
+    elif [ "$os" = "darwin" ] && [ -f "$tmp_dir/Pigu.app/Contents/Resources/opencode-cli" ]; then
         cp -f "$tmp_dir/Pigu.app/Contents/Resources/opencode-cli" "$staged_binary"
-    elif [ -f "$tmp_dir/package/bin/$binary_name" ]; then
-        cp -fL "$tmp_dir/package/bin/$binary_name" "$staged_binary"
     elif [ -f "$tmp_dir/bin/$binary_name" ]; then
         cp -fL "$tmp_dir/bin/$binary_name" "$staged_binary"
+    elif [ -f "$tmp_dir/bin/opencode" ]; then
+        cp -fL "$tmp_dir/bin/opencode" "$staged_binary"
+    elif [ -f "$tmp_dir/package/bin/$binary_name" ]; then
+        cp -fL "$tmp_dir/package/bin/$binary_name" "$staged_binary"
     elif [ -f "$tmp_dir/$binary_name" ]; then
         cp -fL "$tmp_dir/$binary_name" "$staged_binary"
     elif [ -f "$tmp_dir/pigu" ]; then
@@ -370,28 +375,16 @@ install_legacy_shim() {
     fi
     rm -f "$INSTALL_DIR/opencode2" "$INSTALL_DIR/opencode2.exe" "$INSTALL_DIR/opencode2.cmd"
     if [[ "$shim_os" == "windows" ]]; then
-        cp -f "$INSTALL_DIR/opencode.exe" "$INSTALL_DIR/pigu.exe" 2>/dev/null || true
-        cat > "$INSTALL_DIR/opencode2.cmd" <<'EOF'
-@echo off
-"%~dp0opencode.exe" %*
-exit /b %errorlevel%
-EOF
+        cp -f "$INSTALL_DIR/pigu.exe" "$LEGACY_INSTALL_DIR/pigu.exe" 2>/dev/null || true
+        cp -f "$INSTALL_DIR/pigu.exe" "$LEGACY_INSTALL_DIR/opencode.exe" 2>/dev/null || true
         return
     fi
-    rm -f "$INSTALL_DIR/pigu" 2>/dev/null || true
-    ln -sf "$INSTALL_DIR/opencode" "$INSTALL_DIR/pigu" 2>/dev/null || cp -f "$INSTALL_DIR/opencode" "$INSTALL_DIR/pigu"
-    chmod 755 "$INSTALL_DIR/pigu" 2>/dev/null || true
-    mkdir -p "$HOME/.local/bin" "$HOME/.pigu/bin" 2>/dev/null || true
-    rm -f "$HOME/.local/bin/pigu" 2>/dev/null || true
-    ln -sf "$INSTALL_DIR/opencode" "$HOME/.local/bin/pigu" 2>/dev/null || cp -f "$INSTALL_DIR/opencode" "$HOME/.local/bin/pigu" 2>/dev/null || true
-    rm -f "$HOME/.pigu/bin/pigu" 2>/dev/null || true
-    printf '#!/bin/sh\nexec "%s" "$@"\n' "$INSTALL_DIR/opencode" > "$HOME/.pigu/bin/pigu" 2>/dev/null || cp -f "$INSTALL_DIR/opencode" "$HOME/.pigu/bin/pigu" 2>/dev/null || true
-    chmod 755 "$HOME/.pigu/bin/pigu" 2>/dev/null || true
-    cat > "$INSTALL_DIR/opencode2" <<'EOF'
-#!/bin/sh
-exec "$(dirname "$0")/opencode" "$@"
-EOF
-    chmod 755 "$INSTALL_DIR/opencode2"
+    mkdir -p "$HOME/.local/bin" "$LEGACY_INSTALL_DIR" 2>/dev/null || true
+    rm -f "$HOME/.local/bin/pigu" "$LEGACY_INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/opencode" 2>/dev/null || true
+    ln -sf "$INSTALL_DIR/pigu" "$HOME/.local/bin/pigu" 2>/dev/null || cp -f "$INSTALL_DIR/pigu" "$HOME/.local/bin/pigu"
+    ln -sf "$INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/pigu" 2>/dev/null || cp -f "$INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/pigu"
+    ln -sf "$INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/opencode" 2>/dev/null || cp -f "$INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/opencode"
+    chmod 755 "$HOME/.local/bin/pigu" "$LEGACY_INSTALL_DIR/pigu" "$LEGACY_INSTALL_DIR/opencode" 2>/dev/null || true
 }
 
 if [ -n "$binary_path" ]; then

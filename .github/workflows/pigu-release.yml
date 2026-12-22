@@ -1,4 +1,4 @@
-name: Pigu Release
+name: Pigu Release (Pure Rust + Tauri v2)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -17,48 +17,30 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build macOS (arm64 + x64)
+    name: Build macOS Pure Rust (arm64 + x64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - name: Install dependencies
+      - name: Install frontend dependencies
         run: bun install --os=darwin --cpu=*
-      - name: Build & Assemble macOS Archives (arm64 + x64)
-        env:
-          OPENCODE_CHANNEL: prod
-          BUN_COMPILE_RELEASE: bun-v1.4.4
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & Assemble macOS Pure-Rust Archives (arm64 + x64)
         run: |
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          export OPENCODE_VERSION="${RAW_TAG#v}"
+          set -euo pipefail
           ROOT_DIR="$PWD"
-
-          build_target() {
-            local target="$1"
-            local cli_target="$2"
-            echo "=== Building macOS ${target} (cli: ${cli_target}) ==="
-            rm -rf "$ROOT_DIR/release-stage" "$ROOT_DIR/dist/desktop" "$ROOT_DIR/packages/desktop/dist"
-
-            export OPENCODE_TARGET="$cli_target"
-            (cd "$ROOT_DIR/packages/cli" && bun run script/build.ts --skip-web-ui)
-
-            export OPENCODE_TARGET="$target"
-            (cd "$ROOT_DIR/packages/desktop" && bun run build && bun run pack)
-
-            mkdir -p "$ROOT_DIR/release-stage/bin"
-            tar -xf "$ROOT_DIR"/dist/desktop/opencode-desktop-mac-*.app.tar -C "$ROOT_DIR/release-stage"
-            local app_bundle
-            app_bundle=$(cd "$ROOT_DIR/release-stage" && ls -d *.app | head -n 1)
-            ln -sf "../${app_bundle}/Contents/Resources/opencode-cli" "$ROOT_DIR/release-stage/bin/opencode"
-            ln -sf opencode "$ROOT_DIR/release-stage/bin/pigu"
-            GZIP=-9 tar -czf "$ROOT_DIR/pigu-${target}.tar.gz" -C "$ROOT_DIR/release-stage" .
-          }
-
-          build_target "darwin-arm64" "darwin-arm64"
-          build_target "darwin-x64" "darwin-x64-baseline"
+          for pair in "darwin-arm64:aarch64-apple-darwin" "darwin-x64:x86_64-apple-darwin"; do
+            target="${pair%%:*}"
+            rust_triple="${pair##*:}"
+            echo "=== Building macOS ${target} (${rust_triple}) ==="
+            (cd "$ROOT_DIR/packages/desktop-tauri" && bun run pack:macos -- --target "$rust_triple")
+            GZIP=-9 tar -czf "$ROOT_DIR/pigu-${target}.tar.gz" -C "$ROOT_DIR/dist/desktop-tauri/${target}" .
+            ls -lh "$ROOT_DIR/pigu-${target}.tar.gz"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: pigu-darwin-arm64
@@ -69,94 +51,58 @@ jobs:
           path: pigu-darwin-x64.tar.gz
 
   build-linux:
-    name: Build Linux (${{ matrix.target }})
-    runs-on: ubuntu-24.04
+    name: Build Linux Pure-Rust CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
-            cli_target: linux-x64-baseline
+            runner: ubuntu-24.04
           - target: linux-arm64
-            cli_target: linux-arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-      - name: Install dependencies
-        run: bun install
-      - name: Build CLI
-        env:
-          OPENCODE_CHANNEL: prod
-          OPENCODE_TARGET: ${{ matrix.cli_target }}
-          BUN_COMPILE_RELEASE: bun-v1.4.4
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          export OPENCODE_VERSION="${RAW_TAG#v}"
-          cd packages/cli
-          bun run script/build.ts --skip-web-ui
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build pure-Rust pigu CLI
+        run: cargo build --release -p pigu-cli
       - name: Assemble Linux Release Archive
         run: |
+          set -euo pipefail
           mkdir -p release-stage/bin
-          cp packages/cli/dist/cli-${{ matrix.cli_target }}/bin/opencode release-stage/bin/opencode
-          chmod 755 release-stage/bin/opencode
-          ln -sf opencode release-stage/bin/pigu
+          cp target/release/pigu release-stage/bin/pigu
+          chmod 755 release-stage/bin/pigu
+          ln -sf pigu release-stage/bin/opencode
           GZIP=-9 tar -czf pigu-${{ matrix.target }}.tar.gz -C release-stage .
+          ls -lh pigu-${{ matrix.target }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: pigu-${{ matrix.target }}
           path: pigu-${{ matrix.target }}.tar.gz
 
   build-windows:
-    name: Build Windows (windows-x64.zip)
+    name: Build Windows Pure Rust (windows-x64.zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - name: Install dependencies
+      - name: Install frontend dependencies
         run: bun install
-      - name: Build CLI
+      - name: Build & Stage Pure-Rust Tauri Desktop + CLI
         shell: bash
-        env:
-          OPENCODE_CHANNEL: prod
-          OPENCODE_TARGET: windows-x64-baseline
-          BUN_COMPILE_RELEASE: bun-v1.4.4
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          export OPENCODE_VERSION="${RAW_TAG#v}"
-          cd packages/cli
-          bun run script/build.ts --skip-web-ui
-      - name: Build & Pack Desktop (Unpacked Portable Dir)
-        shell: bash
-        env:
-          OPENCODE_CHANNEL: prod
-          OPENCODE_TARGET: windows-x64
-        run: |
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          export OPENCODE_VERSION="${RAW_TAG#v}"
-          cd packages/desktop
-          bun run build
-          bun run pack
+          set -euo pipefail
+          (cd packages/desktop-tauri && bun run pack:windows)
       - name: Create Windows Portable ZIP
         shell: pwsh
         run: |
-          $binDir = Join-Path $PWD "dist/desktop/app/bin"
+          $stageDir = Join-Path $PWD "dist/desktop-tauri/windows-x64"
           $zipPath = Join-Path $PWD "pigu-windows-x64.zip"
-          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $cmdShim = "@echo off`r`n`"%~dp0..\resources\opencode-cli.exe`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-          $shShim = "#!/bin/sh`nbasedir=`$(CDPATH= cd -- `"`$(dirname -- `"`$0`")`" && pwd)`nexec `"`$basedir/../resources/opencode-cli.exe`" `"`$@`"`n"
-          [System.IO.File]::WriteAllText((Join-Path $binDir "pigu.cmd"), $cmdShim, $utf8NoBom)
-          [System.IO.File]::WriteAllText((Join-Path $binDir "opencode.cmd"), $cmdShim, $utf8NoBom)
-          [System.IO.File]::WriteAllText((Join-Path $binDir "pigu"), $shShim, $utf8NoBom)
-          [System.IO.File]::WriteAllText((Join-Path $binDir "opencode"), $shShim, $utf8NoBom)
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
-            Push-Location "dist/desktop/app"
+            Push-Location $stageDir
             try {
               7z a -tzip -mx=9 $zipPath *
               if ($LASTEXITCODE -ne 0) { throw "7z exited with code $LASTEXITCODE" }
@@ -164,16 +110,13 @@ jobs:
               Pop-Location
             }
           } else {
-            Compress-Archive -Path "dist/desktop/app/*" -DestinationPath $zipPath -Force
+            Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
           }
+          Get-Item $zipPath | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: pigu-windows-x64
           path: pigu-windows-x64.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: microsoft-store-appx-x64
-          path: dist/desktop/pigu-windows-store-x64.appx
 
   publish-release:
     name: Publish Clean GitHub Release
