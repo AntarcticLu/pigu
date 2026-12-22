@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pigu — Multi-Agent AI Coding Workbench</title>
-  <meta name="description" content="Pigu v1.1.0: Multi-Agent (Agent / SubAgent / Team) across local models and remote SSH servers, native side-panel VS Code with 2-way AI control, 9+ CLI engines, and zero-app mobile IM control." />
+  <title>Pigu — Pure Rust AI Coding Workbench</title>
+  <meta name="description" content="Pigu v1.2.0: Pure Rust + Tauri v2 AI coding workbench — 8× smaller (55 MB macOS app, 36.1 MB Windows portable ZIP, 4.7 MB Linux SSH CLI), zero feature loss, Multi-Agent (SubAgent &amp; Team), embedded VS Code, 9+ engines, and zero-app mobile IM control." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -90,12 +90,13 @@
         <span class="topbar-sep" aria-hidden="true"></span>
 
         <div class="ghost-tabs" role="tablist" aria-label="PPT Version Switcher" data-zh-aria="选择发布会 PPT 版本">
-          <button type="button" class="ghost-tab active mono" data-switch-deck="v1.1.0">v1.1.0</button>
+          <button type="button" class="ghost-tab active mono" data-switch-deck="v1.2.0">v1.2.0</button>
+          <button type="button" class="ghost-tab mono" data-switch-deck="v1.1.0">v1.1.0</button>
           <button type="button" class="ghost-tab mono" data-switch-deck="v1.0.0">v1.0.0</button>
           <button type="button" class="ghost-tab mono" data-switch-deck="v0.0.1">v0.0.1</button>
         </div>
 
-        <span id="ppt-counter" class="top-meta mono">01 / 06</span>
+        <span id="ppt-counter" class="top-meta mono">01 / 04</span>
         <button type="button" id="teleprompter-btn" class="ghost-action" data-zh="提词器 (S)">Notes (S)</button>
       </div>
 
@@ -136,9 +137,426 @@
     <main id="ppt-viewport" class="h-viewport">
 
       <!-- ========================================================
-           DECK 0: v1.1.0 MULTI-AGENT LAUNCH KEYNOTE (6 SLIDES)
+           DECK 0: v1.2.0 PURE RUST LAUNCH KEYNOTE (4 SLIDES)
            ======================================================== -->
-      <div class="ppt-deck h-track" data-deck="v1.1.0">
+      <div class="ppt-deck h-track" data-deck="v1.2.0">
+        <!-- v1.2.0 Slide 1: Ultra-Minimal Pure Rust Cover -->
+        <section class="ppt-slide active" style="text-align:center">
+          <div class="v110-cover-stage">
+            <div class="v110-cover-graph-wrap" aria-hidden="true">
+              <svg class="v110-cover-graph-svg" viewBox="0 0 640 244" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <radialGradient id="v120RustGlow" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.38" />
+                    <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+                  </radialGradient>
+                </defs>
+
+                <!-- Ambient Core Halo -->
+                <circle class="v110-graph-halo" cx="320" cy="122" r="96" fill="url(#v120RustGlow)" />
+
+                <!-- Precision Rust Gear Ring -->
+                <g class="v120-gear-ring" stroke="var(--primary)" stroke-opacity="0.32" stroke-width="1.6">
+                  <circle cx="320" cy="122" r="64" stroke-dasharray="10 7" />
+                  <circle cx="320" cy="122" r="78" stroke-opacity="0.16" stroke-dasharray="3 9" />
+                </g>
+
+                <!-- Structural Spoke Lines -->
+                <g stroke="var(--primary)" stroke-opacity="0.48" stroke-width="2">
+                  <line x1="256" y1="122" x2="128" y2="66" />
+                  <line x1="256" y1="122" x2="128" y2="178" />
+                  <line x1="384" y1="122" x2="512" y2="66" />
+                  <line x1="384" y1="122" x2="512" y2="178" />
+                </g>
+
+                <g stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4 5">
+                  <line x1="128" y1="66" x2="128" y2="178" />
+                  <line x1="512" y1="66" x2="512" y2="178" />
+                  <line x1="128" y1="66" x2="512" y2="66" stroke-opacity="0.45" />
+                  <line x1="128" y1="178" x2="512" y2="178" stroke-opacity="0.45" />
+                </g>
+
+                <!-- Pulse Nodes on Spokes -->
+                <g fill="var(--primary)">
+                  <circle cx="192" cy="94" r="3.2" />
+                  <circle cx="192" cy="150" r="3.2" />
+                  <circle cx="448" cy="94" r="3.2" />
+                  <circle cx="448" cy="150" r="3.2" />
+                </g>
+
+                <!-- Top-Left Node: Tauri v2 Desktop -->
+                <g transform="translate(88, 38)">
+                  <rect width="80" height="56" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <rect x="24" y="13" width="32" height="22" rx="4" fill="none" stroke="var(--primary)" stroke-width="2" />
+                  <line x1="33" y1="41" x2="47" y2="41" stroke="var(--fg-sub)" stroke-width="2" stroke-linecap="round" />
+                </g>
+
+                <!-- Bottom-Left Node: 10 Crates Engine -->
+                <g transform="translate(88, 150)">
+                  <rect width="80" height="56" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <rect x="22" y="14" width="14" height="12" rx="3" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.6" />
+                  <rect x="44" y="14" width="14" height="12" rx="3" fill="var(--primary-soft)" stroke="var(--primary)" stroke-width="1.6" />
+                  <rect x="22" y="31" width="14" height="12" rx="3" fill="var(--surface-2)" stroke="var(--fg-sub)" stroke-width="1.5" />
+                  <rect x="44" y="31" width="14" height="12" rx="3" fill="var(--surface-2)" stroke="var(--fg-sub)" stroke-width="1.5" />
+                </g>
+
+                <!-- Top-Right Node: pigu CLI -->
+                <g transform="translate(472, 38)">
+                  <rect width="80" height="56" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <path d="M26 21l8 7-8 7" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                  <line x1="39" y1="35" x2="54" y2="35" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round" />
+                </g>
+
+                <!-- Bottom-Right Node: Shield / Zero-Flicker Stream -->
+                <g transform="translate(472, 150)">
+                  <rect width="80" height="56" rx="15" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.6" />
+                  <path d="M40 13l14 5.5v9.5c0 8.5-6 14-14 16.5-8-2.5-14-8-14-16.5v-9.5L40 13Z" fill="var(--emerald-soft)" stroke="var(--emerald)" stroke-width="2" stroke-linejoin="round" />
+                  <path d="M34.5 28.5l3.8 3.8 7.5-7.8" stroke="var(--emerald)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                </g>
+
+                <!-- Center Core: Pigu Brand Mark -->
+                <g transform="translate(278, 80)">
+                  <rect width="84" height="84" rx="24" fill="var(--surface)" stroke="var(--primary)" stroke-width="2.2" />
+                  <g transform="translate(27, 22) scale(0.38)">
+                    <path opacity="0.28" d="M60 50H20V30H60V50Z" fill="var(--primary)" />
+                    <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="var(--primary)" />
+                  </g>
+                </g>
+              </svg>
+            </div>
+
+            <h1 class="v110-cover-title">Pure Rust</h1>
+          </div>
+        </section>
+
+        <!-- v1.2.0 Slide 2: 8x Slimdown Comparison -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:20px">
+            <h2 class="slide-title" data-zh="告别 Electron + Bun，<span class=&quot;accent-text&quot;>瘦身 8 倍。</span>">Beyond Electron + Bun, <span class="accent-text">8× Smaller.</span></h2>
+          </div>
+
+          <div class="v120-kpi-grid">
+            <div class="v120-kpi-card featured">
+              <div class="v120-kpi-val accent-text mono">55 MB</div>
+              <div class="v120-kpi-label" data-zh="macOS 本地 Pigu.app">macOS Local Pigu.app</div>
+              <div class="v120-kpi-sub" data-zh="由 420+ MB 直降 · 瘦身约 8 倍">Down from 420+ MB · ~8× smaller</div>
+            </div>
+            <div class="v120-kpi-card">
+              <div class="v120-kpi-val mono">36.1 MB</div>
+              <div class="v120-kpi-label" data-zh="Windows 便携安装包">Windows Portable ZIP</div>
+              <div class="v120-kpi-sub" data-zh="含完整内嵌前端 + 9.6 MB CLI">Embedded UI + 9.6 MB Rust CLI</div>
+            </div>
+            <div class="v120-kpi-card">
+              <div class="v120-kpi-val mono" style="color:var(--blue)">4.7 MB</div>
+              <div class="v120-kpi-label" data-zh="Linux 远程 SSH CLI">Linux Remote SSH CLI</div>
+              <div class="v120-kpi-sub" data-zh="由 86 MB 直降 · 瘦身 18 倍">Down from 86 MB · 18× smaller</div>
+            </div>
+            <div class="v120-kpi-card">
+              <div class="v120-kpi-val mono" style="color:var(--emerald)">40 ms</div>
+              <div class="v120-kpi-label" data-zh="Rust CLI 稳态冷启动">Rust CLI Cold Start</div>
+              <div class="v120-kpi-sub" data-zh="零 Electron · 零 Bun 外部进程">Zero Electron · Zero Bun sidecar</div>
+            </div>
+          </div>
+
+          <div class="v120-bar-panel">
+            <!-- Row 1: macOS Installed -->
+            <div class="v120-bar-row">
+              <div class="v120-bar-name" data-zh="macOS 安装后体积">macOS Installed App</div>
+              <div class="v120-bar-tracks">
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill old" style="width:86%"></div>
+                  <span class="v120-bar-num mono">v1.1.0 · ~420 MB</span>
+                </div>
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill rust" style="width:11.5%"></div>
+                  <span class="v120-bar-num rust mono">v1.2.0 · 55 MB</span>
+                </div>
+              </div>
+              <div class="v120-bar-ratio"><span class="v110-pill primary mono" data-zh="瘦身 ~8×">~8× smaller</span></div>
+            </div>
+
+            <!-- Row 2: macOS Download Archive -->
+            <div class="v120-bar-row">
+              <div class="v120-bar-name" data-zh="macOS 分发安装包">macOS Archive</div>
+              <div class="v120-bar-tracks">
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill old" style="width:74%"></div>
+                  <span class="v120-bar-num mono">v1.1.0 · ~220 MB</span>
+                </div>
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill rust" style="width:13%"></div>
+                  <span class="v120-bar-num rust mono">v1.2.0 · 37.9 MB</span>
+                </div>
+              </div>
+              <div class="v120-bar-ratio"><span class="v110-pill primary mono" data-zh="瘦身 5.8×">5.8× smaller</span></div>
+            </div>
+
+            <!-- Row 3: Windows Portable ZIP -->
+            <div class="v120-bar-row">
+              <div class="v120-bar-name" data-zh="Windows 便携 ZIP">Windows Portable ZIP</div>
+              <div class="v120-bar-tracks">
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill old" style="width:80%"></div>
+                  <span class="v120-bar-num mono">v1.1.0 · ~240 MB</span>
+                </div>
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill rust" style="width:12%"></div>
+                  <span class="v120-bar-num rust mono">v1.2.0 · 36.1 MB</span>
+                </div>
+              </div>
+              <div class="v120-bar-ratio"><span class="v110-pill primary mono" data-zh="瘦身 6.6×">6.6× smaller</span></div>
+            </div>
+
+            <!-- Row 4: Linux SSH CLI -->
+            <div class="v120-bar-row">
+              <div class="v120-bar-name" data-zh="Linux SSH 远端包">Linux SSH CLI</div>
+              <div class="v120-bar-tracks">
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill old" style="width:62%"></div>
+                  <span class="v120-bar-num mono">v1.1.0 · ~86 MB</span>
+                </div>
+                <div class="v120-bar-line">
+                  <div class="v120-bar-fill rust-blue" style="width:4%"></div>
+                  <span class="v120-bar-num blue mono">v1.2.0 · 4.7 MB</span>
+                </div>
+              </div>
+              <div class="v120-bar-ratio"><span class="v110-pill blue mono" data-zh="瘦身 18×">18× smaller</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.2.0 Slide 3: Slimmed Modules, Zero Feature Loss -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:18px">
+            <h2 class="slide-title" data-zh="全模块纯 Rust 瘦身，<span class=&quot;accent-text&quot;>能力零缩水。</span>">All-Module Rust Slimdown, <span class="accent-text">Zero Feature Loss.</span></h2>
+          </div>
+
+          <div class="v120-mod-grid">
+            <!-- Module 1: Desktop Shell -->
+            <div class="v120-mod-card featured">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="桌面壳与系统能力">Desktop Shell &amp; OS</span>
+                <span class="v110-pill primary mono">-200 MB</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old">Electron + Chromium</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new">Tauri v2</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="原生 WebView">Native WebView</span>
+                <span class="v120-mod-tag" data-zh="SSH / WSL 管理">SSH / WSL Manager</span>
+                <span class="v120-mod-tag" data-zh="Mac/Win 原生语音">Mac/Win Native Voice</span>
+                <span class="v120-mod-tag" data-zh="极简 + 菜单">Clean + Menu</span>
+              </div>
+            </div>
+
+            <!-- Module 2: Backend Engine -->
+            <div class="v120-mod-card featured">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="核心对话与流式引擎">Core Chat &amp; Stream</span>
+                <span class="v110-pill primary mono" data-zh="零 Sidecar">Zero Sidecar</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old" data-zh="独立 Bun 进程">Bun Sidecar</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new" data-zh="静态内嵌 Rust">Embedded Rust</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="9 大厂商 + 4 CLI">9 Providers + 4 CLIs</span>
+                <span class="v120-mod-tag" data-zh="15s 连接池保活">15s Pool Keepalive</span>
+                <span class="v120-mod-tag" data-zh="静默重试防红框">Silent Retry Guard</span>
+                <span class="v120-mod-tag" data-zh="半截断流自动续写">Stream Auto-Resume</span>
+              </div>
+            </div>
+
+            <!-- Module 3: Standalone CLI -->
+            <div class="v120-mod-card">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="命令行与远程服务">CLI &amp; Remote Daemon</span>
+                <span class="v110-pill blue mono">86→4.7 MB</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old" data-zh="Bun 单文件">Bun Single-File</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new" data-zh="纯 Rust pigu">Pure Rust pigu</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="40 ms 冷启动">40 ms Cold Start</span>
+                <span class="v120-mod-tag" data-zh="pigu service 守护">pigu service Daemon</span>
+                <span class="v120-mod-tag" data-zh="SSH 节点秒装">Instant SSH Deploy</span>
+              </div>
+            </div>
+
+            <!-- Module 4: Multi-Agent -->
+            <div class="v120-mod-card">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="多智能体编排">Multi-Agent Swarm</span>
+                <span class="v110-pill emerald mono">pigu-swarm</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old" data-zh="TS 编排层">TS Orchestrator</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new" data-zh="原生 Rust 调度">Native Rust Scheduler</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="SubAgent 分治">SubAgent Dispatch</span>
+                <span class="v120-mod-tag" data-zh="Team 群聊 @唤醒">Team Chat @Mention</span>
+                <span class="v120-mod-tag" data-zh="Git Worktree 隔离">Git Worktree Isolation</span>
+              </div>
+            </div>
+
+            <!-- Module 5: Workspace & IDE -->
+            <div class="v120-mod-card">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="工作台与内嵌 IDE">Workspace &amp; IDE</span>
+                <span class="v110-pill purple mono">pigu-tools/pty</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old" data-zh="Node 工具链">Node Tooling</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new" data-zh="Rust 原生工具">Native Rust Tools</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="本机/SSH VS Code">Local/SSH VS Code</span>
+                <span class="v120-mod-tag" data-zh="PTY 终端 / Git">PTY Terminal / Git</span>
+                <span class="v120-mod-tag" data-zh="MCP / 沙盒 / 记忆">MCP / Sandbox / Memory</span>
+              </div>
+            </div>
+
+            <!-- Module 6: Mobile Bots & DB -->
+            <div class="v120-mod-card">
+              <div class="v120-mod-head">
+                <span class="v120-mod-title" data-zh="手机机器人与存储">Mobile Bots &amp; DB</span>
+                <span class="v110-pill amber mono">pigu-mobile/db</span>
+              </div>
+              <div class="v120-mod-shift mono">
+                <span class="v120-mod-old" data-zh="JS 机器人网关">JS Bot Gateway</span>
+                <span class="v120-mod-arrow">→</span>
+                <span class="v120-mod-new" data-zh="Rust 长连 + SQLite">Rust Long-Conn + SQLite</span>
+              </div>
+              <div class="v120-mod-items">
+                <span class="v120-mod-tag" data-zh="飞书 / QQ / 微信">Feishu / QQ / WeChat</span>
+                <span class="v120-mod-tag" data-zh="旧配置零感继承">Zero-Loss Migration</span>
+                <span class="v120-mod-tag" data-zh="v1.1.0 原地升级">v1.1.0 In-Place Upgrade</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="v120-zero-loss-bar">
+            <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="v110-pill emerald" data-zh="✓ 零缩水">✓ Zero Loss</span>
+              <span data-zh="保留 v1.1.0 全部功能并新增工业级断流自愈">All v1.1.0 features preserved + industrial-grade stream self-healing</span>
+            </span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="v110-pill mono">unsafe_code = forbid</span>
+              <span class="v110-pill emerald mono" data-zh="90 / 90 单测全过">90 / 90 Tests Passing</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- v1.2.0 Slide 4: Official Website & GitHub Repo Showcase -->
+        <section class="ppt-slide">
+          <div class="slide-head" style="margin-bottom:24px">
+            <h2 class="slide-title" data-zh="开源共建，<span class=&quot;accent-text&quot;>即刻升级 v1.2.0。</span>">Open Source, <span class="accent-text">Upgrade to v1.2.0.</span></h2>
+          </div>
+
+          <div class="v110-web-grid">
+            <a class="v110-browser-card" href="https://antarcticlu.github.io/pigu/" target="_blank" rel="noopener">
+              <div class="v110-browser-chrome">
+                <div class="v110-traffic-dots">
+                  <span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span>
+                </div>
+                <div class="v110-url-bar mono">antarcticlu.github.io/pigu</div>
+              </div>
+
+              <div class="v110-browser-preview" style="align-items:center;justify-content:center;text-align:center;gap:14px">
+                <div style="width:62px;height:62px;border-radius:18px;background:var(--surface);border:1.5px solid var(--primary-border);display:inline-flex;align-items:center;justify-content:center;color:var(--primary)">
+                  <svg width="28" height="34" viewBox="0 0 80 100" fill="none">
+                    <path opacity="0.25" d="M60 50H20V30H60V50Z" fill="currentColor" />
+                    <path d="M60 20H20V50H60V20ZM80 70H20V100H0V0H80V70Z" fill="currentColor" />
+                  </svg>
+                </div>
+                <svg height="36" viewBox="0 0 114 42" fill="none" style="color:var(--fg)">
+                  <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="currentColor" />
+                  <path d="M6 30H18V12H6V30ZM24 36H6V42H0V6H24V36Z" fill="currentColor" />
+                  <path opacity="0.22" d="M48 30H36V18H48V30Z" fill="currentColor" />
+                  <path d="M48 6H36V0H48V6ZM48 36H36V12H48V36Z" fill="currentColor" />
+                  <path opacity="0.22" d="M78 24H66V18H78V24Z" fill="currentColor" />
+                  <path d="M78 12H66V24H78V12ZM84 42H60V36H78V30H60V6H84V42Z" fill="currentColor" />
+                  <path opacity="0.22" d="M108 30H96V18H108V30Z" fill="currentColor" />
+                  <path d="M96 6V30H108V6H114V36H90V6H96Z" fill="currentColor" />
+                </svg>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+                  <span class="v110-pill primary mono">RELEASE v1.2.0</span>
+                  <span class="v110-pill">Pure Rust · 36-38 MB</span>
+                </div>
+              </div>
+
+              <div class="v110-browser-footer">
+                <div>
+                  <div style="font-size:17px;font-weight:820" data-zh="Pigu 官方网站">Pigu Official Website</div>
+                  <div class="mono" style="font-size:12px;color:var(--muted)">https://antarcticlu.github.io/pigu/</div>
+                </div>
+                <span class="v110-pill primary" data-zh="访问官网 ↗">Visit Site ↗</span>
+              </div>
+            </a>
+
+            <a class="v110-browser-card" href="https://github.com/AntarcticLu/pigu" target="_blank" rel="noopener">
+              <div class="v110-browser-chrome">
+                <div class="v110-traffic-dots">
+                  <span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span><span class="v110-traffic-dot"></span>
+                </div>
+                <div class="v110-url-bar mono">github.com/AntarcticLu/pigu</div>
+              </div>
+
+              <div class="v110-browser-preview">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                  <div style="display:flex;align-items:center;gap:10px">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+                    </svg>
+                    <span class="mono" style="font-size:16px;font-weight:820">AntarcticLu / pigu</span>
+                  </div>
+                  <span class="v110-pill emerald mono">MIT</span>
+                </div>
+
+                <div class="v110-repo-file-list mono">
+                  <div class="v110-repo-file-row">
+                    <span>🦀 crates/</span>
+                    <span style="color:var(--muted)">10-Crate Pure-Rust Engine &amp; CLI</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📁 packages/desktop-tauri</span>
+                    <span style="color:var(--muted)">Tauri v2 · SSH · WSL · VS Code</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📁 packages/app</span>
+                    <span style="color:var(--muted)">SolidJS Workspace UI</span>
+                  </div>
+                  <div class="v110-repo-file-row">
+                    <span>📄 CHANGELOG.md</span>
+                    <span class="accent-text">v1.2.0</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="v110-browser-footer">
+                <div>
+                  <div style="font-size:17px;font-weight:820" data-zh="GitHub 开源仓库">GitHub Repository</div>
+                  <div class="mono" style="font-size:12px;color:var(--muted)">https://github.com/AntarcticLu/pigu</div>
+                </div>
+                <span class="v110-pill primary">Star &amp; Release ↗</span>
+              </div>
+            </a>
+          </div>
+        </section>
+      </div>
+
+      <!-- ========================================================
+           DECK 1: v1.1.0 MULTI-AGENT LAUNCH KEYNOTE ARCHIVE (6 SLIDES)
+           ======================================================== -->
+      <div class="ppt-deck h-track" data-deck="v1.1.0" hidden>
         <!-- v1.1.0 Slide 1: Ultra-Minimal Multi-Agent Cover -->
         <section class="ppt-slide active" style="text-align:center">
           <div class="v110-cover-stage">

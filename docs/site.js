@@ -2,6 +2,12 @@ const RELEASE_BASE = "https://github.com/AntarcticLu/pigu/releases/latest/downlo
 
 const SPEAKER_NOTES = {
   en: {
+    "v1.2.0": [
+      "Slide 1 (Cover): Pigu v1.2.0 centers on one milestone — Pure Rust. Both the desktop shell and the backend engine & CLI are now written in pure Rust, shedding the dual Electron + Bun sidecar runtime overhead.",
+      "Slide 2 (8× Slimdown): Look at the verified release numbers. Moving from Electron + Bun to native system WebView + an embedded pure-Rust engine shrinks the installed macOS Pigu.app from 420+ MB down to 55 MB (~8× smaller). Distribution archives drop to 37.9 MB on macOS and 36.1 MB on Windows, while the Linux SSH CLI shrinks 18× from 86 MB down to 4.7 MB with a 40 ms cold start.",
+      "Slide 3 (All Modules Slimmed, Zero Feature Loss): Shrinking 8× came from rewriting all six core subsystems in native Rust, not cutting features — Tauri v2 desktop shell (-200 MB, SSH/WSL, Mac/Win native voice, clean + menu), static in-process Rust core engine (9 providers + 4 CLIs plus industrial-grade stream self-healing: 15s pool keepalive, silent retry guard, 180s idle timeout, and mid-stream auto-resume), 4.7 MB standalone CLI, native pigu-swarm Multi-Agent & Git worktrees, local/SSH embedded VS Code + PTY/MCP/sandbox/memory, and Rust mobile bot gateways (Feishu/QQ/WeChat) with zero-loss in-place upgrade from v1.1.0. Zero unsafe code and 90/90 tests passing.",
+      "Slide 4 (Closing): Pigu v1.2.0 is live across macOS, Windows, and Linux on GitHub Releases, with one-click in-place upgrades from v1.1.0. Explore the interactive guide on the official website or check out the MIT-licensed Rust codebase on GitHub!",
+    ],
     "v1.1.0": [
       "Slide 1 (Cover): Pigu v1.1.0 centers on one theme — Multi-Agent. With Pigu as the hub, Claude, Codex, Gemini, Antigravity, DeepSeek, and remote SSH compute nodes weave into a single collaborative network.",
       "Slide 2 (Three Modes): Left is today's Agent mode (1-to-1 with a single model). Center is SubAgent mode: User talks only to Main Agent, which dispatches isolated SubAgents that report back without talking to each other. Right is Team mode: a full mesh of Leader and Workers where User can address Leader or directly @mention any Worker in the shared group chat.",
@@ -32,6 +38,12 @@ const SPEAKER_NOTES = {
     ],
   },
   zh: {
+    "v1.2.0": [
+      "第 1 页（封面）：今天 Pigu v1.2.0 正式发布，主题非常纯粹——Pure Rust。我们完成了从桌面壳到后端引擎与 CLI 的全面纯 Rust 化，彻底告别 Electron 与外部 Bun Sidecar 的双运行时包袱。",
+      "第 2 页（瘦身 8 倍实测对比）：直接看结果。过去 v1.1.0 打包了完整 Chromium 和独立 Bun Sidecar，macOS 装完要 420 MB 以上；v1.2.0 切到系统原生 WebView + 静态内嵌纯 Rust 引擎后，本机 Pigu.app 直接降到 55 MB（主程序 44 MB + 独立 CLI 11 MB），直接瘦身约 8 倍！全平台分发包全面进入 30 MB 时代：macOS 37.9 MB、Windows 便携包 36.1 MB；最夸张的是 Linux SSH 远端 CLI，从 86 MB 砍到 4.7 MB（瘦身 18 倍），冷启动只要 40 毫秒，连新服务器几乎秒装秒起。",
+      "第 3 页（哪些模块瘦身了，零缩水）：瘦身 8 倍绝不是靠砍功能换来的，而是把六大核心模块全部用 Rust 原生重写并收拢进单进程——1）桌面壳从 Electron 换成 Tauri v2，省下 200+ MB，保留并补齐 SSH/WSL、Mac/Win 跨平台原生录音和更干净的 + 菜单；2）核心对话引擎告别独立 Bun Sidecar，静态内嵌进主进程，完整保留 9 大厂商 + 4 大原生 CLI，还顺手根治了老版 ECONNRESET 红框闪烁（15s 连接池淘汰与保活、前 2 次静默重试、180s 读流防假死与半截断流自动续写）；3）CLI、SubAgent/Team 多智能体与 Worktree、本机/SSH 多设备内嵌 VS Code 及 MCP/记忆/沙盒、飞书/QQ/微信三端手机机器人全部用 Rust 重铸，全仓 unsafe_code = forbid 且 90 项单测全过，v1.1.0 老用户原地一键升级即可自动继承所有历史会话与机器人配置。",
+      "第 4 页（收尾）：Pigu v1.2.0 全平台纯 Rust 版本现已在 GitHub Releases 正式上线，支持 macOS、Windows 与 Linux，老版客户端在设置页点一下即可原地无缝升级。欢迎访问官网查看教程，或到 GitHub 仓库体验源码、点亮 Star，谢谢大家！",
+    ],
     "v1.1.0": [
       "第 1 页（封面）：今天 Pigu v1.1.0 发布的核心主题只有一个词——Multi-Agent。图中以 Pigu 为中枢，把 Claude、Codex、Gemini、Antigravity、DeepSeek 与远程 SSH 算力机真正织成一张协作网络。",
       "第 2 页（三种模式）：最左边是我们当前熟悉的 Agent 模式：User 直接和单个 Agent 往返；中间是 SubAgent 模式：User 只跟 Main Agent 沟通，由 Main Agent 拆任务分发给多个 SubAgent，子代理各自独立上下文、彼此不通信，只向 Main Agent 汇报；最右边是 Team 模式：不仅 Leader 和所有 Worker 之间网状全互联，User 在共享群聊里既可以吩咐 Leader，也可以用 @ 直接给任意 Worker 下命令。",
@@ -79,7 +91,7 @@ function applyStaticLangDom(lang) {
   document.documentElement.setAttribute("lang", isZh ? "zh-CN" : "en")
 
   if (document.getElementById("ppt-viewport")) {
-    document.title = isZh ? "Pigu — Multi-Agent 多引擎 AI 编程工作台" : "Pigu — Multi-Agent AI Coding Workbench"
+    document.title = isZh ? "Pigu — Pure Rust 多引擎 AI 编程工作台" : "Pigu — Pure Rust AI Coding Workbench"
   } else if (document.getElementById("guide-viewport")) {
     document.title = isZh ? "教程 — Pigu" : "Guide — Pigu"
   }
@@ -470,7 +482,7 @@ function initSlideDeck() {
   const noteVer = document.getElementById("teleprompter-version")
   const noteText = document.getElementById("teleprompter-text")
 
-  let activeDeckName = "v1.1.0"
+  let activeDeckName = "v1.2.0"
   let current = 0
   let showNotes = false
 
@@ -511,13 +523,13 @@ function initSlideDeck() {
     if (nextBtn) {
       if (current === total - 1) {
         nextBtn.textContent =
-          activeDeckName === "v1.1.0"
+          activeDeckName === "v1.2.0"
             ? isZh
               ? "进入上手教程 →"
               : "Open Guide →"
             : isZh
-              ? "回到 v1.1.0 →"
-              : "Back to v1.1.0 →"
+              ? "回到 v1.2.0 →"
+              : "Back to v1.2.0 →"
       } else {
         nextBtn.textContent = isZh ? "下一页 →" : "Next →"
       }
@@ -569,11 +581,11 @@ function initSlideDeck() {
     nextBtn.addEventListener("click", () => {
       const slides = getActiveSlides()
       if (current === slides.length - 1) {
-        if (activeDeckName === "v1.1.0") {
+        if (activeDeckName === "v1.2.0") {
           window.location.href = "guide.html"
           return
         }
-        switchDeck("v1.1.0")
+        switchDeck("v1.2.0")
         return
       }
       goTo(current + 1)
