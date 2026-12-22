@@ -1,0 +1,29 @@
+[package]
+name = "pigu-core"
+description = "Pure Rust Pigu core agent runtime: SSE event bus, permission/form brokers, and explicit single-step session execution engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+globset = { workspace = true }
+pigu-db = { workspace = true }
+pigu-providers = { workspace = true }
+pigu-pty = { workspace = true }
+pigu-schema = { workspace = true }
+pigu-tools = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

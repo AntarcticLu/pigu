@@ -1,0 +1,39 @@
+[package]
+name = "pigu-cli"
+description = "Pure Pigu standalone Rust CLI and headless backend server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pigu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+pigu-core = { workspace = true }
+pigu-db = { workspace = true }
+pigu-mobile = { workspace = true }
+pigu-providers = { workspace = true }
+pigu-pty = { workspace = true }
+pigu-schema = { workspace = true }
+pigu-server = { workspace = true }
+pigu-swarm = { workspace = true }
+pigu-tools = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

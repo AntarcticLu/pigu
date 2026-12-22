@@ -11,6 +11,7 @@ import { Database } from "@opencode/core/database/database"
 import { KVTable } from "@opencode/core/kv/sql"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Project } from "@opencode/core/project"
+import { ProjectTable } from "@opencode/core/project/sql"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionExternal } from "@opencode/core/session/external"
@@ -20,7 +21,7 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
-import { AbsolutePath } from "@opencode/core/schema"
+import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -38,6 +39,7 @@ const it = testEffect(
     LayerNode.group([
       Database.node,
       Bus.node,
+      Project.node,
       SessionProjector.node,
       SessionStore.node,
       Session.node,
@@ -2192,6 +2194,332 @@ describe("SessionExternal rich import, compaction, and lazy backfill", () => {
             expect(Subagent.readCollaborationMode(codexNorm?.metadata)).toBeUndefined()
             expect(Subagent.readCollaborationMode(claudeSub?.metadata)).toBe("subagent")
             expect(Subagent.readCollaborationMode(claudeTask?.metadata)).toBeUndefined()
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "preserves originalCwd when a repo temporarily disappears and restores it even while new transcript lines append",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped("ext-remount-")
+        const home = path.join(tmp.path, "home")
+        const repoDir = path.join(tmp.path, "external-drive", "pigu")
+        const unmountedDir = path.join(tmp.path, "external-drive-offline", "pigu")
+        const agyRoot = path.join(home, ".gemini", "antigravity")
+        const convID = "f1000000-0000-4000-8000-000000000001"
+        const logDir = path.join(agyRoot, "brain", convID, ".system_generated", "logs")
+        const transcriptPath = path.join(logDir, "transcript_full.jsonl")
+        const fallbackDir = path.join(home, ".pigu", "projects", "pigu")
+
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(repoDir, ".git"), { recursive: true })
+          await fs.mkdir(path.dirname(unmountedDir), { recursive: true })
+          await fs.mkdir(logDir, { recursive: true })
+
+          const sqlite = new SqliteDatabase(path.join(agyRoot, "conversation_summaries.db"))
+          sqlite.exec(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT);",
+          )
+          sqlite
+            .prepare(
+              "INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, last_modified_time) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(convID, "External Drive Session", "Preview", JSON.stringify([`file://${repoDir}`]), "2026-12-10T04:00:00Z")
+          sqlite.close()
+
+          await fs.writeFile(
+            transcriptPath,
+            [
+              JSON.stringify({
+                step_index: 1,
+                type: "USER_INPUT",
+                source: "USER_EXPLICIT",
+                created_at: "2026-12-10T04:00:00Z",
+                content: "<USER_REQUEST>\nCheck repo status\n</USER_REQUEST>",
+              }),
+              JSON.stringify({
+                step_index: 2,
+                type: "PLANNER_RESPONSE",
+                source: "MODEL",
+                created_at: "2026-12-10T04:00:02Z",
+                content: "Checked status.",
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          )
+        })
+
+        yield* withTestHome(
+          home,
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const database = yield* Database.Service
+            const expectedID = SessionExternal.makeSessionID("agy", convID)
+
+            const initial = yield* session.list({ limit: 20 })
+            expect(initial.data.find((s) => s.id === expectedID)?.location.directory).toBe(AbsolutePath.make(repoDir))
+
+            // Simulate unplugging the external drive during a sync pass.
+            yield* Effect.promise(() => fs.rename(repoDir, unmountedDir))
+            SessionExternal.resetForTesting()
+            const downgraded = yield* session.list({ limit: 20 })
+            const downgradedSession = downgraded.data.find((s) => s.id === expectedID)
+            expect(downgradedSession?.location.directory).toBe(AbsolutePath.make(fallbackDir))
+            expect(downgradedSession?.metadata?.originalCwd).toBe(repoDir)
+
+            // Re-mount the external drive AND append new transcript entries before syncing.
+            yield* Effect.promise(async () => {
+              await fs.rename(unmountedDir, repoDir)
+              await fs.appendFile(
+                transcriptPath,
+                [
+                  JSON.stringify({
+                    step_index: 3,
+                    type: "USER_INPUT",
+                    source: "USER_EXPLICIT",
+                    created_at: "2026-12-10T04:05:00Z",
+                    content: "<USER_REQUEST>\nFollow up after remount\n</USER_REQUEST>",
+                  }),
+                  JSON.stringify({
+                    step_index: 4,
+                    type: "PLANNER_RESPONSE",
+                    source: "MODEL",
+                    created_at: "2026-12-10T04:05:02Z",
+                    content: "Back on external drive.",
+                  }),
+                ].join("\n") + "\n",
+                "utf8",
+              )
+            })
+
+            SessionExternal.resetForTesting()
+            const restored = yield* session.list({ limit: 20 })
+            const restoredSession = restored.data.find((s) => s.id === expectedID)
+            expect(restoredSession?.location.directory).toBe(AbsolutePath.make(repoDir))
+            expect(restoredSession?.metadata?.originalCwd).toBeUndefined()
+
+            const messages = yield* session.messages({ sessionID: expectedID, order: "asc", limit: 20 })
+            expect(messages.length).toBe(4)
+
+            const fallbackProjects = yield* database.db
+              .select()
+              .from(ProjectTable)
+              .where(eq(ProjectTable.worktree, AbsolutePath.make(fallbackDir)))
+              .all()
+            expect(fallbackProjects.length).toBe(0)
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "recovers legacy fallback sessions that lost originalCwd via summary DB, DSH folder encoding, and unique project match",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped("ext-legacy-recover-")
+        const home = path.join(tmp.path, "home")
+        const repoPigu = path.join(tmp.path, "drive", "pigu")
+        const repoGame = path.join(tmp.path, "drive", "aigame")
+        const fallbackPigu = path.join(home, ".pigu", "projects", "pigu")
+        const fallbackGame = path.join(home, ".pigu", "projects", "aigame")
+        const agyRoot = path.join(home, ".gemini", "antigravity")
+        const agyCliRoot = path.join(home, ".gemini", "antigravity-cli")
+        const convID = "f2000000-0000-4000-8000-000000000002"
+        const orphanConvID = "f2000000-0000-4000-8000-000000000003"
+        const dshSessionID = "session-f2000000-0000-4000-8000-000000000004"
+        const dshEncoded = `--${repoPigu.replace(/^\/+/, "").replaceAll("/", "-")}--`
+        const dshFile = path.join(home, ".dsh", "sessions", dshEncoded, dshSessionID, "session.v4.jsonl.zstd")
+
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(repoPigu, ".git"), { recursive: true })
+          await fs.mkdir(repoGame, { recursive: true })
+          await fs.mkdir(fallbackPigu, { recursive: true })
+          await fs.mkdir(fallbackGame, { recursive: true })
+          await fs.mkdir(agyRoot, { recursive: true })
+          await fs.mkdir(agyCliRoot, { recursive: true })
+          await fs.mkdir(path.dirname(dshFile), { recursive: true })
+
+          // Main AGY summary DB has empty workspace_uris; antigravity-cli summary DB has the real URI.
+          const dbMain = new SqliteDatabase(path.join(agyRoot, "conversation_summaries.db"))
+          dbMain.exec(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT);",
+          )
+          dbMain
+            .prepare(
+              "INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, last_modified_time) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(convID, "CLI Reply OK", "reply ok", "", "2026-12-10T04:00:00Z")
+          dbMain.close()
+
+          const dbCli = new SqliteDatabase(path.join(agyCliRoot, "conversation_summaries.db"))
+          dbCli.exec(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT);",
+          )
+          dbCli
+            .prepare(
+              "INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, last_modified_time) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(convID, "CLI Reply OK", "reply ok", JSON.stringify([`file://${repoPigu}`]), "2026-12-10T04:00:00Z")
+          dbCli.close()
+
+          const dshPayload =
+            [
+              JSON.stringify({ type: "meta", cwd: repoPigu, timestamp: "2026-12-10T04:00:00Z" }),
+              JSON.stringify({ type: "user", content: "Hello from DSH", timestamp: "2026-12-10T04:00:01Z" }),
+            ].join("\n") + "\n"
+          await fs.writeFile(dshFile, zlib.zstdCompressSync(Buffer.from(dshPayload, "utf8")))
+        })
+
+        yield* withTestHome(
+          home,
+          Effect.gen(function* () {
+            const database = yield* Database.Service
+            const session = yield* Session.Service
+
+            // Register distinct real projects and fallback projects in DB (matching real Project.node IDs),
+            // then seed legacy damaged rows (no originalCwd).
+            const repoPiguProjID = Project.ID.make("proj_real_pigu")
+            const repoGameProjID = Project.ID.make("proj_real_aigame")
+            const fbPiguProjID = Project.ID.make("proj_fallback_pigu")
+            const fbGameProjID = Project.ID.make("proj_fallback_aigame")
+            const now = Date.now()
+
+            yield* database.db
+              .insert(ProjectTable)
+              .values([
+                {
+                  id: repoPiguProjID,
+                  worktree: AbsolutePath.make(repoPigu),
+                  vcs: "git",
+                  sandboxes: [],
+                  time_created: now,
+                  time_updated: now,
+                  time_active: now,
+                },
+                {
+                  id: repoGameProjID,
+                  worktree: AbsolutePath.make(repoGame),
+                  sandboxes: [],
+                  time_created: now,
+                  time_updated: now,
+                  time_active: now,
+                },
+                {
+                  id: fbPiguProjID,
+                  worktree: AbsolutePath.make(fallbackPigu),
+                  sandboxes: [],
+                  time_created: now,
+                  time_updated: now,
+                  time_active: now,
+                },
+                {
+                  id: fbGameProjID,
+                  worktree: AbsolutePath.make(fallbackGame),
+                  sandboxes: [],
+                  time_created: now,
+                  time_updated: now,
+                  time_active: now,
+                },
+              ])
+              .run()
+
+            const agyID = SessionExternal.makeSessionID("agy", convID)
+            const dshID = SessionExternal.makeSessionID("deepseek-harness", dshSessionID)
+            const orphanID = SessionExternal.makeSessionID("agy", orphanConvID)
+            const baseFields = {
+              slug: "legacy",
+              path: RelativePath.make(""),
+              version: "1.1.0",
+              agent: Agent.ID.make("build"),
+              model: { providerID: Provider.ID.make("local"), id: Model.ID.make("agy") },
+              cost: 0,
+              tokens_input: 0,
+              tokens_output: 0,
+              tokens_reasoning: 0,
+              tokens_cache_read: 0,
+              tokens_cache_write: 0,
+              time_created: now,
+              time_updated: now,
+              time_idle: now,
+              time_viewed: now,
+              idle_outcome: "succeeded" as const,
+            }
+
+            yield* database.db
+              .insert(SessionTable)
+              .values([
+                {
+                  ...baseFields,
+                  id: agyID,
+                  project_id: fbPiguProjID,
+                  directory: AbsolutePath.make(fallbackPigu),
+                  title: "CLI Reply OK",
+                  metadata: {
+                    source: "agy",
+                    sourceLabel: "AGY",
+                    externalID: convID,
+                    filePath: path.join(agyCliRoot, "brain", convID, ".system_generated", "logs", "transcript_full.jsonl"),
+                    parserVersion: 7,
+                    syncedFileSize: 500,
+                    syncedMtimeMs: now,
+                  },
+                },
+                {
+                  ...baseFields,
+                  id: dshID,
+                  project_id: fbPiguProjID,
+                  directory: AbsolutePath.make(fallbackPigu),
+                  title: "DSH Legacy",
+                  metadata: {
+                    source: "deepseek-harness",
+                    sourceLabel: "DSH",
+                    externalID: dshSessionID,
+                    filePath: dshFile,
+                    parserVersion: 7,
+                    syncedFileSize: 500,
+                    syncedMtimeMs: now,
+                  },
+                },
+                {
+                  ...baseFields,
+                  id: orphanID,
+                  project_id: fbGameProjID,
+                  directory: AbsolutePath.make(fallbackGame),
+                  title: "Orphaned Game Session",
+                  metadata: {
+                    source: "agy",
+                    sourceLabel: "AGY",
+                    externalID: orphanConvID,
+                    filePath: path.join(agyRoot, "brain", orphanConvID, ".system_generated", "logs", "transcript_full.jsonl"),
+                    parserVersion: 7,
+                    syncedFileSize: 500,
+                    syncedMtimeMs: now,
+                  },
+                },
+              ])
+              .run()
+
+            SessionExternal.resetForTesting()
+            const list = yield* session.list({ limit: 30 })
+
+            expect(list.data.find((s) => s.id === agyID)?.location.directory).toBe(AbsolutePath.make(repoPigu))
+            expect(list.data.find((s) => s.id === dshID)?.location.directory).toBe(AbsolutePath.make(repoPigu))
+            expect(list.data.find((s) => s.id === orphanID)?.location.directory).toBe(AbsolutePath.make(repoGame))
+
+            const remainingFallbackPigu = yield* database.db
+              .select()
+              .from(ProjectTable)
+              .where(eq(ProjectTable.id, fbPiguProjID))
+              .all()
+            const remainingFallbackGame = yield* database.db
+              .select()
+              .from(ProjectTable)
+              .where(eq(ProjectTable.id, fbGameProjID))
+              .all()
+            expect(remainingFallbackPigu.length).toBe(0)
+            expect(remainingFallbackGame.length).toBe(0)
           }),
         )
       }),

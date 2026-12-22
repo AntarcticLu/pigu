@@ -1,0 +1,28 @@
+[package]
+name = "pigu-providers"
+description = "Cloud HTTP SSE protocols (OpenAI Chat/Responses, Anthropic, Gemini), multimodal/voice, and 9 Native CLI engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+pigu-schema = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

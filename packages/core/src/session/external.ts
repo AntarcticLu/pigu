@@ -162,14 +162,33 @@ const resolveExistingDir = Effect.fnUntraced(function* (
   return undefined
 })
 
-function ensureFallbackProjectDir(home: string, candidate: string): string {
+function isFallbackProjectDir(dir: string): boolean {
+  return normalizeDirKey(dir).includes("/.pigu/projects/")
+}
+
+function fallbackFolderNameForDir(candidate: string): string {
   const normalized = normalizeCandidatePath(candidate)
   const rawBase = normalized && !isFilesystemContainerRoot(normalized) ? path.basename(normalized) : ""
   const cleanBase = rawBase.replace(/^[._-]+/, "").replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-").trim()
-  const folderName = cleanBase && !/^(temp|tmp|t)$/i.test(cleanBase) ? cleanBase : "历史会话"
-  const dir = path.join(home, ".pigu", "projects", folderName)
+  return cleanBase && !/^(temp|tmp|t)$/i.test(cleanBase) ? cleanBase : "历史会话"
+}
+
+function ensureFallbackProjectDir(home: string, candidate: string): string {
+  const dir = path.join(home, ".pigu", "projects", fallbackFolderNameForDir(candidate))
   nodeFs.mkdirSync(dir, { recursive: true })
   return dir
+}
+
+function resolveDshEncodedFolder(filePath: string): string | undefined {
+  if (!filePath) return undefined
+  const parentDir = path.basename(path.dirname(path.dirname(filePath)))
+  const match = /^--(.+)--$/.exec(parentDir)
+  const inner = match?.[1]?.trim()
+  if (!inner) return undefined
+  const encoded = /^[a-zA-Z]--/.test(inner) ? inner : `-${inner}`
+  const resolved = resolveClaudeProjectFolder(encoded)
+  if (!resolved || !path.isAbsolute(resolved)) return undefined
+  return resolved
 }
 
 function resolveClaudeProjectFolder(encodedParent: string): string {
@@ -716,23 +735,26 @@ interface AgySummaryRow {
   readonly parent_conversation_id: string | null
 }
 
-const scanAgy = Effect.fn("SessionExternal.scanAgy")(function* (
-  fs: FSUtil.Interface,
-  home: string,
-  existing: Set<string>,
-  isBlocked: (sessionID: string, activityTimeMs: number) => boolean,
-) {
-  const seenIDs = new Set<string>(existing)
+interface AgySummaryInfo {
+  readonly title?: string
+  readonly cwd?: string
+  readonly preview?: string
+  readonly updatedAt?: number
+  readonly dbPath: string
+}
+
+interface AgySummaryCatalog {
+  readonly summariesByConvID: Map<string, AgySummaryInfo>
+  readonly subagentConvIDs: Set<string>
+}
+
+const loadAgySummaries = Effect.fnUntraced(function* (home: string) {
   const subagentConvIDs = new Set<string>()
   const agyBaseDirs = [
     path.join(home, ".gemini", "antigravity"),
     path.join(home, ".gemini", "antigravity-cli"),
   ]
-
-  const summariesByConvID = new Map<
-    string,
-    { title?: string; cwd?: string; preview?: string; updatedAt?: number; dbPath: string }
-  >()
+  const summariesByConvID = new Map<string, AgySummaryInfo>()
 
   yield* Effect.tryPromise(async () => {
     for (const baseDir of agyBaseDirs) {
@@ -765,16 +787,58 @@ const scanAgy = Effect.fn("SessionExternal.scanAgy")(function* (
         const firstUri =
           Array.isArray(uris) && typeof uris[0] === "string" ? normalizeCandidatePath(uris[0]) : undefined
         const updatedAt = row.last_modified_time ? parseTime(row.last_modified_time, 0) : 0
+        const prev = summariesByConvID.get(row.conversation_id)
+        const mergedUpdated = Math.max(updatedAt, prev?.updatedAt ?? 0)
         summariesByConvID.set(row.conversation_id, {
-          title: row.title?.trim() || undefined,
-          cwd: firstUri || undefined,
-          preview: row.preview?.trim() || undefined,
-          updatedAt: updatedAt || undefined,
+          title: row.title?.trim() || prev?.title,
+          cwd: firstUri || prev?.cwd,
+          preview: row.preview?.trim() || prev?.preview,
+          updatedAt: mergedUpdated || undefined,
           dbPath,
         })
       }
     }
   }).pipe(Effect.ignoreCause)
+
+  return { summariesByConvID, subagentConvIDs } satisfies AgySummaryCatalog
+})
+
+const loadCodexThreadCwds = Effect.fnUntraced(function* (home: string) {
+  const codexRoot = process.env.CODEX_HOME ? path.resolve(process.env.CODEX_HOME) : path.join(home, ".codex")
+  const cwds = new Map<string, string>()
+
+  yield* Effect.tryPromise(async () => {
+    if (!nodeFs.existsSync(codexRoot)) return
+    const entries = nodeFs.readdirSync(codexRoot).filter((name) => /^state_\d+\.sqlite$/i.test(name))
+    const latestDb = entries.toSorted((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0]
+    if (!latestDb) return
+    const rows = await queryExternalSqliteSafely(path.join(codexRoot, latestDb), true, (db) =>
+      db.query<{ id: string; cwd: string | null }, []>("SELECT id, cwd FROM threads WHERE cwd IS NOT NULL AND cwd != ''").all(),
+    )
+    if (!rows) return
+    for (const row of rows) {
+      if (row.id && row.cwd) cwds.set(row.id, row.cwd)
+    }
+  }).pipe(Effect.ignoreCause)
+
+  return cwds
+})
+
+const scanAgy = Effect.fn("SessionExternal.scanAgy")(function* (
+  fs: FSUtil.Interface,
+  home: string,
+  existing: Set<string>,
+  isBlocked: (sessionID: string, activityTimeMs: number) => boolean,
+  preloaded?: AgySummaryCatalog,
+) {
+  const seenIDs = new Set<string>(existing)
+  const agyBaseDirs = [
+    path.join(home, ".gemini", "antigravity"),
+    path.join(home, ".gemini", "antigravity-cli"),
+  ]
+  const catalog = preloaded ?? (yield* loadAgySummaries(home))
+  const summariesByConvID = catalog.summariesByConvID
+  const subagentConvIDs = catalog.subagentConvIDs
 
   const candidates: Array<{ convID: string; transcriptPath: string; mtime: number }> = []
   for (const baseDir of agyBaseDirs) {
@@ -2100,10 +2164,12 @@ const appendForwardJsonlEntries = Effect.fnUntraced(function* (input: {
   readonly filePath: string
   readonly syncedFileSize: number
   readonly currentUpdated: number
-  readonly currentMetadata: Record<string, unknown>
+  readonly currentMetadata: SessionSchema.Metadata
   readonly model: { readonly id: string; readonly providerID: string } | null
 }) {
-  if (!isIncrementalJsonlPath(input.filePath) || input.syncedFileSize <= 0) return input.currentUpdated
+  if (!isIncrementalJsonlPath(input.filePath) || input.syncedFileSize <= 0) {
+    return { latestTime: input.currentUpdated, metadata: input.currentMetadata }
+  }
 
   const kvRow = yield* input.db
     .select({ key: KVTable.key, value: KVTable.value })
@@ -2118,22 +2184,24 @@ const appendForwardJsonlEntries = Effect.fnUntraced(function* (input: {
   const forward = readJsonlForwardSync(input.filePath, effectiveSyncedSize)
   if (forward.endOffset <= effectiveSyncedSize) {
     if (effectiveSyncedSize > input.syncedFileSize) {
+      const syncedMeta = {
+        ...input.currentMetadata,
+        parserVersion: EXTERNAL_PARSER_VERSION,
+        syncedFileSize: effectiveSyncedSize,
+        syncedMtimeMs: forward.mtimeMs || input.currentUpdated,
+      }
       yield* input.db
         .update(SessionTable)
         .set({
-          metadata: {
-            ...input.currentMetadata,
-            parserVersion: EXTERNAL_PARSER_VERSION,
-            syncedFileSize: effectiveSyncedSize,
-            syncedMtimeMs: forward.mtimeMs || input.currentUpdated,
-          },
+          metadata: syncedMeta,
           time_updated: sql`${SessionTable.time_updated}`,
         })
         .where(eq(SessionTable.id, input.sessionID))
         .run()
         .pipe(Effect.ignoreCause)
+      return { latestTime: input.currentUpdated, metadata: syncedMeta }
     }
-    return input.currentUpdated
+    return { latestTime: input.currentUpdated, metadata: input.currentMetadata }
   }
 
   const rawEntries =
@@ -2247,7 +2315,166 @@ const appendForwardJsonlEntries = Effect.fnUntraced(function* (input: {
     .run()
     .pipe(Effect.ignoreCause)
 
-  return latestTime
+  return { latestTime, metadata: nextMeta }
+})
+
+interface LegacyFallbackRecoveryContext {
+  readonly agySummaries?: AgySummaryCatalog
+  readonly codexCwds: Map<string, string>
+  readonly uniqueProjectByFolder: Map<string, string>
+}
+
+function readJsonFileSafeSync(filePath: string): unknown {
+  if (!filePath || !nodeFs.existsSync(filePath)) return undefined
+  const stat = nodeFs.statSync(filePath, { throwIfNoEntry: false })
+  if (!stat || !stat.isFile() || stat.size > 2_000_000) return undefined
+  const raw = Option.getOrUndefined(Effect.runSync(Effect.try(() => nodeFs.readFileSync(filePath, "utf8")).pipe(Effect.option)))
+  return raw ? Option.getOrUndefined(decodeJson(raw)) : undefined
+}
+
+function inferSourceLegacyCwd(input: {
+  readonly source: SourceApp | undefined
+  readonly externalID: string
+  readonly filePath: string
+  readonly home: string
+  readonly recovery: LegacyFallbackRecoveryContext
+}): string | undefined {
+  if (input.source === "agy") {
+    const summaryCwd = input.externalID ? input.recovery.agySummaries?.summariesByConvID.get(input.externalID)?.cwd : undefined
+    if (summaryCwd) return summaryCwd
+    if (input.filePath.endsWith(".jsonl") && nodeFs.existsSync(input.filePath)) {
+      const header = readJsonlHeaderLinesSync(input.filePath, 25).join("\n")
+      return extractPathsFromText(header, input.home)
+    }
+    return undefined
+  }
+
+  if (input.source === "codex") {
+    const sqliteCwd = input.externalID ? input.recovery.codexCwds.get(input.externalID) : undefined
+    if (sqliteCwd) return sqliteCwd
+    if (input.filePath.endsWith(".jsonl") && nodeFs.existsSync(input.filePath)) {
+      const parsed = parseCodexLines(readJsonlHeaderLinesSync(input.filePath, 15), 0)
+      return parsed.meta.cwd || undefined
+    }
+    return undefined
+  }
+
+  if (input.source === "deepseek-harness") {
+    const fromFolder = resolveDshEncodedFolder(input.filePath)
+    if (fromFolder) return fromFolder
+    if (input.filePath.endsWith(".json")) {
+      const decoded = readJsonFileSafeSync(input.filePath)
+      if (isRecord(decoded) && isRecord(decoded.record)) {
+        const rows = isRecord(decoded.record.rows) ? decoded.record.rows : undefined
+        const workingDirRow = rows && isRecord(rows.workingDirectory) ? rows.workingDirectory : undefined
+        const identity = isRecord(decoded.record.identity) ? decoded.record.identity : undefined
+        const fromRow = asString(workingDirRow?.val)
+        if (fromRow) return fromRow
+        return asString(identity?.cwd)
+      }
+    }
+    if (input.filePath.endsWith(".jsonl") && nodeFs.existsSync(input.filePath)) {
+      const lines = readJsonlHeaderLinesSync(input.filePath, 25)
+      return parseGenericLines(lines, 0).meta.cwd || extractPathsFromText(lines.join("\n"), input.home)
+    }
+    return undefined
+  }
+
+  if (input.source === "claude") {
+    if (input.filePath.endsWith(".jsonl") && nodeFs.existsSync(input.filePath)) {
+      const parsed = parseClaudeLines(readJsonlHeaderLinesSync(input.filePath, 25), 0)
+      if (parsed.meta.cwd) return parsed.meta.cwd
+    }
+    const resolved = input.filePath ? resolveClaudeProjectFolder(path.basename(path.dirname(input.filePath))) : ""
+    return resolved && path.isAbsolute(resolved) ? resolved : undefined
+  }
+
+  if (input.source === "pi") {
+    if (input.filePath && nodeFs.existsSync(input.filePath)) {
+      for (const line of readJsonlHeaderLinesSync(input.filePath, 10)) {
+        const decoded = Option.getOrUndefined(decodeJson(line))
+        if (isRecord(decoded) && decoded.type === "session") {
+          const cwd = asString(decoded.cwd)
+          if (cwd) return cwd
+        }
+      }
+    }
+    return undefined
+  }
+
+  if (input.source === "workbuddy") {
+    const decoded = readJsonFileSafeSync(input.filePath)
+    if (isRecord(decoded) && isRecord(decoded.info)) {
+      return asString(decoded.info.cwd)
+    }
+    return undefined
+  }
+
+  if (input.filePath.endsWith(".jsonl") && nodeFs.existsSync(input.filePath)) {
+    const lines = readJsonlHeaderLinesSync(input.filePath, 25)
+    return parseGenericLines(lines, 0).meta.cwd || extractPathsFromText(lines.join("\n"), input.home)
+  }
+
+  return undefined
+}
+
+function inferLegacyFallbackCwd(input: {
+  readonly source: SourceApp | undefined
+  readonly externalID: string
+  readonly filePath: string
+  readonly fallbackDir: string
+  readonly home: string
+  readonly recovery: LegacyFallbackRecoveryContext
+}): string | undefined {
+  const fromSource = inferSourceLegacyCwd(input)
+  const normalizedSource = fromSource ? normalizeCandidatePath(fromSource) : undefined
+  if (normalizedSource && !isFilesystemContainerRoot(normalizedSource) && !isFallbackProjectDir(normalizedSource)) {
+    return normalizedSource
+  }
+
+  const folderKey = path.basename(input.fallbackDir).toLowerCase()
+  if (!folderKey || folderKey === "历史会话") return undefined
+  return input.recovery.uniqueProjectByFolder.get(folderKey)
+}
+
+const buildLegacyFallbackRecoveryContext = Effect.fnUntraced(function* (input: {
+  readonly db: Database.Interface["db"]
+  readonly fs: FSUtil.Interface
+  readonly home: string
+  readonly deletedProjectDirs: ReadonlySet<string>
+  readonly needAgy: boolean
+  readonly needCodex: boolean
+}) {
+  const agySummaries = input.needAgy ? yield* loadAgySummaries(input.home) : undefined
+  const codexCwds = input.needCodex ? yield* loadCodexThreadCwds(input.home) : new Map<string, string>()
+
+  const projectRows = yield* input.db
+    .select({ worktree: ProjectTable.worktree })
+    .from(ProjectTable)
+    .all()
+    .pipe(Effect.orElseSucceed(() => []))
+
+  const candidatesByFolder = new Map<string, Set<string>>()
+  for (const proj of projectRows) {
+    const dir = String(proj.worktree)
+    if (!dir || isFilesystemContainerRoot(dir) || isFallbackProjectDir(dir)) continue
+    if (input.deletedProjectDirs.has(normalizeDirKey(dir))) continue
+    if (!(yield* input.fs.isDir(dir))) continue
+    const folderKey = fallbackFolderNameForDir(dir).toLowerCase()
+    if (!folderKey || folderKey === "历史会话") continue
+    const bucket = candidatesByFolder.get(folderKey) ?? new Set<string>()
+    bucket.add(dir)
+    candidatesByFolder.set(folderKey, bucket)
+  }
+
+  const uniqueProjectByFolder = new Map<string, string>()
+  for (const [folderKey, dirs] of candidatesByFolder) {
+    if (dirs.size !== 1) continue
+    const only = [...dirs][0]
+    if (only) uniqueProjectByFolder.set(folderKey, only)
+  }
+
+  return { agySummaries, codexCwds, uniqueProjectByFolder } satisfies LegacyFallbackRecoveryContext
 })
 
 const prepareMessagesReadInternal = Effect.fnUntraced(function* (input: {
@@ -2546,6 +2773,30 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     return project
   })
 
+  const legacyRecoveryCandidates = existingRows.filter((row) => {
+    if (!isFallbackProjectDir(row.directory)) return false
+    const meta = isRecord(row.metadata) ? row.metadata : {}
+    return !asString(meta.originalCwd) && meta.originalCwdRecoveryChecked !== true
+  })
+
+  const legacyRecovery =
+    legacyRecoveryCandidates.length > 0
+      ? yield* buildLegacyFallbackRecoveryContext({
+          db: input.db,
+          fs: input.fs,
+          home,
+          deletedProjectDirs,
+          needAgy: legacyRecoveryCandidates.some(
+            (row) => detectSourceFromSessionID(row.id, isRecord(row.metadata) ? row.metadata : {}) === "agy",
+          ),
+          needCodex: legacyRecoveryCandidates.some(
+            (row) => detectSourceFromSessionID(row.id, isRecord(row.metadata) ? row.metadata : {}) === "codex",
+          ),
+        })
+      : undefined
+
+  const migratedFallbackProjectIDs = new Set<Project.ID>()
+
   for (const row of existingRows) {
     const meta = isRecord(row.metadata) ? row.metadata : {}
     const filePath = asString(meta.filePath) ?? ""
@@ -2572,6 +2823,10 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
       upgradableSessionIDs.add(row.id)
     }
 
+    let currentMeta = meta
+    let currentUpdated = row.time_updated
+    let appendedForward = false
+
     if (!canAutoUpgrade) {
       checkedExternalIDs.add(row.id)
       const source = detectSourceFromSessionID(row.id, meta)
@@ -2580,7 +2835,7 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
       if (row.time_suspended === null && source && filePath && isIncrementalJsonlPath(filePath) && syncedSize > 0) {
         const currentStat = nodeFs.statSync(filePath, { throwIfNoEntry: false })
         if (currentStat && currentStat.size > syncedSize) {
-          const updatedTime = yield* appendForwardJsonlEntries({
+          const forwardResult = yield* appendForwardJsonlEntries({
             db: input.db,
             sessionID: row.id,
             source,
@@ -2590,18 +2845,20 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
             currentMetadata: meta,
             model: row.model,
           })
-          recordProjectActivity(row.project_id, updatedTime)
-          continue
+          currentUpdated = forwardResult.latestTime
+          currentMeta = forwardResult.metadata
+          appendedForward = true
         }
       }
     }
 
-    const syncedMtime = typeof meta.syncedMtimeMs === "number" && meta.syncedMtimeMs > 0 ? meta.syncedMtimeMs : 0
+    const syncedMtime =
+      typeof currentMeta.syncedMtimeMs === "number" && currentMeta.syncedMtimeMs > 0 ? currentMeta.syncedMtimeMs : 0
     const knownMtime = mtime > 0 ? mtime : syncedMtime
-    const effectiveUpdated = Math.floor(
-      knownMtime > 0 && row.time_updated > knownMtime + 60_000 ? knownMtime : row.time_updated,
-    )
-    if (effectiveUpdated !== row.time_updated) {
+    const effectiveUpdated = appendedForward
+      ? currentUpdated
+      : Math.floor(knownMtime > 0 && currentUpdated > knownMtime + 60_000 ? knownMtime : currentUpdated)
+    if (!appendedForward && effectiveUpdated !== row.time_updated) {
       yield* input.db
         .update(SessionTable)
         .set({
@@ -2619,7 +2876,7 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
       row.model?.providerID === "native-cli"
 
     if (shouldUpgradeModel) {
-      const matchedSource = detectSourceFromSessionID(row.id, meta)
+      const matchedSource = detectSourceFromSessionID(row.id, currentMeta)
       if (matchedSource) {
         yield* input.db
           .update(SessionTable)
@@ -2630,17 +2887,32 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
       }
     }
 
-    const originalCwd = asString(meta.originalCwd)
-    const isFallbackRow = normalizeDirKey(row.directory).includes("/.pigu/projects/")
-    if (isFallbackRow && originalCwd) {
-      const restoredDir = yield* resolveExistingDir(input.fs, originalCwd, home)
+    const existingOriginalCwd = asString(currentMeta.originalCwd)
+    const isFallbackRow = isFallbackProjectDir(row.directory)
+    const inferredOriginalCwd =
+      isFallbackRow && !existingOriginalCwd && currentMeta.originalCwdRecoveryChecked !== true && legacyRecovery
+        ? inferLegacyFallbackCwd({
+            source: detectSourceFromSessionID(row.id, currentMeta),
+            externalID,
+            filePath,
+            fallbackDir: row.directory,
+            home,
+            recovery: legacyRecovery,
+          })
+        : undefined
+    const candidateOriginalCwd = existingOriginalCwd ?? inferredOriginalCwd
+
+    if (isFallbackRow && candidateOriginalCwd) {
+      const restoredDir = yield* resolveExistingDir(input.fs, candidateOriginalCwd, home)
       if (restoredDir && !deletedProjectDirs.has(normalizeDirKey(restoredDir))) {
         const restoredProject = yield* resolveProjectForDir(restoredDir, effectiveUpdated)
         if (!deletedProjectDirs.has(normalizeDirKey(restoredProject.canonical))) {
           const restoredSubpath = RelativePath.make(
             path.relative(restoredProject.directory, restoredDir).replaceAll("\\", "/"),
           )
-          const cleanedMeta = Object.fromEntries(Object.entries(meta).filter(([key]) => key !== "originalCwd"))
+          const cleanedMeta = Object.fromEntries(
+            Object.entries(currentMeta).filter(([key]) => key !== "originalCwd" && key !== "originalCwdRecoveryChecked"),
+          )
           yield* input.db
             .update(SessionTable)
             .set({
@@ -2653,22 +2925,63 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
             .where(eq(SessionTable.id, row.id))
             .run()
             .pipe(Effect.ignoreCause)
+          migratedFallbackProjectIDs.add(row.project_id)
           recordProjectActivity(restoredProject.id, effectiveUpdated)
           continue
         }
       }
+      if (!existingOriginalCwd) {
+        const persistedMeta = {
+          ...currentMeta,
+          originalCwd: candidateOriginalCwd,
+        }
+        yield* input.db
+          .update(SessionTable)
+          .set({
+            metadata: persistedMeta,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
+          .where(eq(SessionTable.id, row.id))
+          .run()
+          .pipe(Effect.ignoreCause)
+        currentMeta = persistedMeta
+      }
+    }
+
+    if (isFallbackRow && !candidateOriginalCwd && currentMeta.originalCwdRecoveryChecked !== true && legacyRecovery) {
+      const checkedMeta = {
+        ...currentMeta,
+        originalCwdRecoveryChecked: true,
+      }
+      yield* input.db
+        .update(SessionTable)
+        .set({
+          metadata: checkedMeta,
+          time_updated: sql`${SessionTable.time_updated}`,
+        })
+        .where(eq(SessionTable.id, row.id))
+        .run()
+        .pipe(Effect.ignoreCause)
+      currentMeta = checkedMeta
     }
 
     if (isFilesystemContainerRoot(row.directory) || !(yield* input.fs.isDir(row.directory))) {
       const fallbackDir = ensureFallbackProjectDir(home, row.directory)
       const project = yield* resolveProjectForDir(fallbackDir, effectiveUpdated)
       const subpath = RelativePath.make(path.relative(project.directory, fallbackDir).replaceAll("\\", "/"))
+      const preservedOriginalCwd =
+        asString(currentMeta.originalCwd) ??
+        (!isFilesystemContainerRoot(row.directory) && !isFallbackProjectDir(row.directory) ? row.directory : undefined)
+      const fallbackMeta = preservedOriginalCwd
+        ? { ...currentMeta, originalCwd: preservedOriginalCwd }
+        : currentMeta
       yield* input.db
         .update(SessionTable)
         .set({
           project_id: project.id,
           directory: AbsolutePath.make(fallbackDir),
           path: subpath,
+          metadata: fallbackMeta,
           time_updated: effectiveUpdated,
         })
         .where(eq(SessionTable.id, row.id))
@@ -2680,10 +2993,30 @@ const runSyncInternal = Effect.fn("SessionExternal.runSyncInternal")(function* (
     recordProjectActivity(row.project_id, effectiveUpdated)
   }
 
+  for (const fallbackProjectID of migratedFallbackProjectIDs) {
+    const remaining = yield* input.db
+      .select({ cnt: sql<number>`count(*)` })
+      .from(SessionTable)
+      .where(eq(SessionTable.project_id, fallbackProjectID))
+      .get()
+      .pipe(Effect.orElseSucceed(() => ({ cnt: 1 })))
+    if (Number(remaining?.cnt ?? 1) !== 0) continue
+
+    const projRow = yield* input.db
+      .select({ worktree: ProjectTable.worktree })
+      .from(ProjectTable)
+      .where(eq(ProjectTable.id, fallbackProjectID))
+      .get()
+      .pipe(Effect.orElseSucceed(() => undefined))
+    if (!projRow || !isFallbackProjectDir(String(projRow.worktree))) continue
+
+    yield* input.db.delete(ProjectTable).where(eq(ProjectTable.id, fallbackProjectID)).run().pipe(Effect.ignoreCause)
+  }
+
   const [codex, claude, agy, pi, opencode, cursor, grok, dsh, workbuddy] = yield* Effect.all([
     scanCodex(input.fs, home, checkedExternalIDs, isBlocked),
     scanClaude(input.fs, home, checkedExternalIDs, isBlocked),
-    scanAgy(input.fs, home, checkedExternalIDs, isBlocked),
+    scanAgy(input.fs, home, checkedExternalIDs, isBlocked, legacyRecovery?.agySummaries),
     scanPi(input.fs, home, checkedExternalIDs, isBlocked),
     scanOpencode(input.fs, home, checkedExternalIDs, nativeSessionIDs, isBlocked),
     scanGenericJsonlSource({

@@ -1,0 +1,1154 @@
+//! Phase 2 Axum HTTP & SSE handlers: real-time event stream, sessions, inbox, messages,
+//! providers, models, agents, permissions, forms, MCP servers, and voice transcription.
+
+use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use futures_util::Stream;
+use pigu_core::SessionEngine;
+use pigu_db::SessionListFilter;
+use pigu_providers::multimodal::{TranscribeRequest, transcribe_audio};
+use pigu_schema::api::{ApiErrorBody, LocationResponse};
+use pigu_schema::event::{ServerEvent, event_types};
+use pigu_schema::form::{FormCreateInput, FormReplyInput};
+use pigu_schema::mcp::McpAddInput;
+use pigu_schema::permission::{
+    PermissionCreateInput, PermissionReplyInput, PermissionSavedUpdateInput,
+};
+use pigu_schema::provider::ModelRef;
+use pigu_schema::session::{
+    ListCursor, PaginatedResponse, SessionCompactInput, SessionCreateInput,
+    SessionInboxUpdateInput, SessionPromptInput, SessionSyntheticInput, SessionUpdateInput,
+};
+use pigu_schema::voice::{VoiceSessionInput, VoiceTransportInfo};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::error::ApiError;
+use crate::state::PiguServerState;
+
+fn require_engine(state: &PiguServerState) -> Result<&SessionEngine, ApiError> {
+    state.engine().ok_or_else(|| {
+        ApiError::unavailable(
+            "pigu-core",
+            "SessionEngine is unavailable in Phase 1 stateless Strangler-Fig mode",
+        )
+    })
+}
+
+fn resolve_location_directory(
+    state: &PiguServerState,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> String {
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && (k == "location[directory]"
+                    || k == "location%5Bdirectory%5D"
+                    || k == "directory")
+            {
+                let decoded = url::form_urlencoded::parse(format!("x={v}").as_bytes())
+                    .next()
+                    .map(|(_, val)| val.into_owned())
+                    .unwrap_or_default();
+                if !decoded.trim().is_empty() {
+                    return decoded;
+                }
+            }
+        }
+    }
+    if let Some(hdr) = headers
+        .get("x-pigu-directory")
+        .or_else(|| headers.get("x-opencode-directory"))
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return hdr.trim().to_owned();
+    }
+    state.config().default_directory.display().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real-time SSE Event Stream (`GET /api/event`)
+// ---------------------------------------------------------------------------
+
+/// Query parameters for `GET /api/event`.
+#[derive(Debug, Default, Deserialize)]
+pub struct EventSubscribeQuery {
+    /// Optional comma-separated event type filter (e.g. `session.text.delta,permission.asked`).
+    #[serde(default)]
+    pub types: Option<String>,
+}
+
+/// `GET /api/event`: Server-Sent Events stream publishing `server.connected` followed by live events.
+pub async fn event_subscribe(
+    State(state): State<PiguServerState>,
+    Query(query): Query<EventSubscribeQuery>,
+) -> Result<
+    (
+        HeaderMap,
+        Sse<impl Stream<Item = Result<SseEvent, Infallible>>>,
+    ),
+    ApiError,
+> {
+    let engine = require_engine(&state)?;
+    let bus = engine.bus().clone();
+    let allowed: Option<HashSet<String>> = query.types.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+
+    let rx = bus.subscribe();
+    let connected = ServerEvent {
+        id: bus.next_event_id(),
+        event_type: event_types::SERVER_CONNECTED.to_owned(),
+        created: None,
+        location: None,
+        metadata: None,
+        data: json!({}),
+    };
+
+    let stream = sse_event_stream(connected, allowed, rx);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    );
+    Ok((headers, sse))
+}
+
+fn sse_event_stream(
+    initial: ServerEvent,
+    allowed: Option<HashSet<String>>,
+    mut bus_rx: tokio::sync::broadcast::Receiver<ServerEvent>,
+) -> impl Stream<Item = Result<SseEvent, Infallible>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(128);
+    tokio::spawn(async move {
+        if let Ok(json_str) = serde_json::to_string(&initial)
+            && tx
+                .send(Ok(SseEvent::default().data(json_str)))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        loop {
+            match bus_rx.recv().await {
+                Ok(ev) => {
+                    if let Some(filter) = &allowed
+                        && !filter.is_empty()
+                        && !filter.contains(&ev.event_type)
+                    {
+                        continue;
+                    }
+                    if let Ok(json_str) = serde_json::to_string(&ev)
+                        && tx
+                            .send(Ok(SseEvent::default().data(json_str)))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Providers, Models, and Agents (wire-projected for SolidJS desktop client)
+// ---------------------------------------------------------------------------
+
+fn to_wire_provider(p: &pigu_schema::provider::ProviderInfo) -> Value {
+    let activation = if p.available { "enabled" } else { "disabled" };
+    let package = if p.source == "native-cli" {
+        "pigu-native-cli"
+    } else {
+        "pigu-cloud"
+    };
+    json!({
+        "id": p.id,
+        "name": p.name,
+        "integrationID": p.id,
+        "activation": activation,
+        "package": package,
+        "settings": {},
+        "headers": {},
+        "body": {},
+        "available": p.available,
+        "source": p.source,
+    })
+}
+
+fn to_wire_model(m: &pigu_schema::provider::ModelInfo) -> Value {
+    let variants: Vec<Value> = m.variants.iter().map(|v| json!({ "id": v })).collect();
+    let status = match m.status.as_str() {
+        "alpha" | "beta" | "deprecated" | "active" => m.status.as_str(),
+        _ => "active",
+    };
+    json!({
+        "id": m.id,
+        "modelID": m.id,
+        "providerID": m.provider_id,
+        "name": m.name,
+        "type": if m.model_type.is_empty() { "chat" } else { m.model_type.as_str() },
+        "capabilities": {
+            "tools": m.capabilities.toolcall,
+            "input": m.capabilities.input,
+            "output": m.capabilities.output,
+        },
+        "variants": variants,
+        "time": { "released": 0 },
+        "cost": [{
+            "input": m.cost.input,
+            "output": m.cost.output,
+            "cache": {
+                "read": m.cost.cache_read,
+                "write": m.cost.cache_write,
+            }
+        }],
+        "status": status,
+        "enabled": true,
+        "limit": {
+            "context": m.limit.context,
+            "output": m.limit.output,
+        }
+    })
+}
+
+fn to_wire_agent(a: &pigu_schema::provider::AgentInfo) -> Value {
+    let permissions: Vec<Value> = a
+        .permissions
+        .iter()
+        .map(|r| {
+            let effect = match r.decision {
+                pigu_schema::permission::PermissionDecision::Allow => "allow",
+                pigu_schema::permission::PermissionDecision::Deny => "deny",
+                pigu_schema::permission::PermissionDecision::Ask => "ask",
+            };
+            json!({
+                "action": r.action,
+                "resource": r.pattern,
+                "effect": effect,
+            })
+        })
+        .collect();
+    let mut obj = json!({
+        "id": a.id,
+        "name": a.name,
+        "request": { "settings": {}, "headers": {}, "body": {} },
+        "mode": a.mode,
+        "hidden": a.hidden,
+        "permissions": permissions,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(model) = &a.model
+            && let Ok(val) = serde_json::to_value(model)
+        {
+            map.insert("model".to_owned(), val);
+        }
+        if let Some(sys) = &a.prompt {
+            map.insert("system".to_owned(), Value::String(sys.clone()));
+        }
+        if let Some(desc) = &a.description {
+            map.insert("description".to_owned(), Value::String(desc.clone()));
+        }
+        if let Some(steps) = a.steps {
+            map.insert("steps".to_owned(), Value::from(steps));
+        }
+    }
+    obj
+}
+
+/// `GET /api/provider`
+pub async fn provider_list(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let providers: Vec<Value> = engine
+        .providers()
+        .list_providers()
+        .iter()
+        .map(to_wire_provider)
+        .collect();
+    Ok(Json(LocationResponse::new(dir, providers)))
+}
+
+/// `GET /api/provider/{provider_id}`
+pub async fn provider_get(
+    State(state): State<PiguServerState>,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let provider = engine
+        .providers()
+        .get_provider(&provider_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                ApiErrorBody::ProviderNotFoundError {
+                    message: format!("Provider not found: {provider_id}"),
+                    provider_id,
+                },
+            )
+        })?;
+    Ok(Json(LocationResponse::new(
+        dir,
+        to_wire_provider(&provider),
+    )))
+}
+
+/// Query params for `GET /api/model`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ModelListQuery {
+    /// Optional comma-separated model types filter (`chat`, `voice`, etc.).
+    #[serde(default)]
+    pub types: Option<String>,
+}
+
+/// `GET /api/model`
+pub async fn model_list(
+    State(state): State<PiguServerState>,
+    Query(query): Query<ModelListQuery>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let filter: Option<Vec<String>> = query.types.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    let models: Vec<Value> = engine
+        .providers()
+        .list_models(filter.as_deref())
+        .iter()
+        .map(to_wire_model)
+        .collect();
+    Ok(Json(LocationResponse::new(dir, models)))
+}
+
+/// `GET /api/model/default`
+pub async fn model_default(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let default_wire = engine.providers().default_model().and_then(|default_ref| {
+        engine
+            .providers()
+            .list_models(None)
+            .into_iter()
+            .find(|m| m.provider_id == default_ref.provider_id && m.id == default_ref.id)
+            .map(|m| to_wire_model(&m))
+    });
+    Ok(Json(LocationResponse::new(dir, default_wire)))
+}
+
+/// `GET /api/agent`
+pub async fn agent_list(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let agents: Vec<Value> = engine.agents().list().iter().map(to_wire_agent).collect();
+    Ok(Json(LocationResponse::new(dir, agents)))
+}
+
+/// `GET /api/agent/{agent_id}`
+pub async fn agent_get(
+    State(state): State<PiguServerState>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let agent = engine.agents().get(&agent_id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            ApiErrorBody::AgentNotFoundError {
+                message: format!("Agent not found: {agent_id}"),
+                agent_id,
+            },
+        )
+    })?;
+    Ok(Json(LocationResponse::new(dir, to_wire_agent(&agent))))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sessions, Messages, Inbox, and Execution Control
+// ---------------------------------------------------------------------------
+
+/// Query params for `GET /api/session`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionListQuery {
+    /// Optional project filter.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Optional parent session filter (`"null"` means roots only).
+    #[serde(rename = "parentID", default)]
+    pub parent_id: Option<String>,
+    /// Roots-only flag.
+    #[serde(default)]
+    pub roots: Option<bool>,
+    /// Substring title/directory filter.
+    #[serde(default)]
+    pub search: Option<String>,
+    /// Include archived sessions.
+    #[serde(default)]
+    pub archived: Option<bool>,
+    /// Page size.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Numeric offset cursor.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `GET /api/session`
+pub async fn session_list(
+    State(state): State<PiguServerState>,
+    Query(query): Query<SessionListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let offset = query
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let (parent_id, roots_only) = match query.parent_id.as_deref() {
+        Some("null") => (None, true),
+        Some(other) if !other.is_empty() => (Some(other.to_owned()), false),
+        _ => (None, query.roots.unwrap_or(false)),
+    };
+
+    let (items, has_more) = engine.list_sessions(&SessionListFilter {
+        project_id: query.project,
+        parent_id,
+        roots_only,
+        search: query.search,
+        include_archived: query.archived.unwrap_or(false),
+        limit,
+        offset,
+    })?;
+
+    let cursor = Some(ListCursor {
+        previous: (offset > 0).then(|| offset.saturating_sub(limit).to_string()),
+        next: has_more.then(|| offset.saturating_add(limit).to_string()),
+    });
+
+    Ok(Json(PaginatedResponse {
+        data: items,
+        cursor,
+    }))
+}
+
+/// `POST /api/session`
+pub async fn session_create(
+    State(state): State<PiguServerState>,
+    Json(input): Json<SessionCreateInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let info = engine.create_session(&input)?;
+    Ok(Json(json!({ "data": info })))
+}
+
+/// `GET /api/session/active`
+pub async fn session_active(
+    State(state): State<PiguServerState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let active: BTreeMap<String, Value> = engine
+        .active_sessions()
+        .await
+        .into_iter()
+        .map(|sid| (sid, json!({ "type": "running" })))
+        .collect();
+    Ok(Json(json!({ "data": active })))
+}
+
+/// `GET /api/session/{session_id}`
+pub async fn session_get(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let info = engine.get_session(&session_id)?;
+    Ok(Json(json!({ "data": info })))
+}
+
+/// `PATCH /api/session/{session_id}`
+pub async fn session_update(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(patch): Json<SessionUpdateInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.update_session(&session_id, &patch)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/session/{session_id}`
+pub async fn session_remove(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.remove_session(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for `POST /api/session/{session_id}/view`.
+#[derive(Debug, Deserialize)]
+pub struct SessionViewInput {
+    /// Observed idle timestamp (Unix ms).
+    pub idle: i64,
+}
+
+/// `POST /api/session/{session_id}/view`
+pub async fn session_view(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SessionViewInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.mark_viewed(&session_id, body.idle)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for `POST /api/session/{session_id}/agent`.
+#[derive(Debug, Deserialize)]
+pub struct SwitchAgentInput {
+    /// Target agent ID.
+    pub agent: String,
+}
+
+/// `POST /api/session/{session_id}/agent`
+pub async fn session_switch_agent(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SwitchAgentInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.switch_agent(&session_id, &body.agent)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for `POST /api/session/{session_id}/model`.
+#[derive(Debug, Deserialize)]
+pub struct SwitchModelInput {
+    /// Target model reference.
+    pub model: ModelRef,
+}
+
+/// `POST /api/session/{session_id}/model`
+pub async fn session_switch_model(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SwitchModelInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.switch_model(&session_id, &body.model)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/prompt`
+pub async fn session_prompt(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<SessionPromptInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let id = engine.prompt(&session_id, input).await?;
+    Ok(Json(json!({ "data": id })))
+}
+
+/// `POST /api/session/{session_id}/synthetic`
+pub async fn session_synthetic(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<SessionSyntheticInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let id = engine.synthetic(&session_id, input).await?;
+    Ok(Json(json!({ "data": id })))
+}
+
+/// `POST /api/session/{session_id}/compact`
+pub async fn session_compact(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    body: Option<Json<SessionCompactInput>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let input = body.map(|b| b.0).unwrap_or_default();
+    let id = engine.compact(&session_id, input).await?;
+    Ok(Json(json!({ "data": id })))
+}
+
+/// `POST /api/session/{session_id}/interrupt`
+pub async fn session_interrupt(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.interrupt(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/wait`
+pub async fn session_wait(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.wait(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for `POST /api/session/{session_id}/shell`.
+#[derive(Debug, Deserialize)]
+pub struct SessionShellInput {
+    /// Optional message ID.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Shell command string.
+    pub command: String,
+}
+
+/// `POST /api/session/{session_id}/shell`
+pub async fn session_shell(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SessionShellInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine
+        .run_direct_shell(&session_id, body.id, body.command)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/session/{session_id}/context`
+pub async fn session_context(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let ctx = engine.load_context(&session_id)?;
+    Ok(Json(json!({ "data": ctx })))
+}
+
+/// `GET /api/session/{session_id}/inbox`
+pub async fn session_inbox_list(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let items = engine.list_inbox(&session_id)?;
+    Ok(Json(json!({ "data": items })))
+}
+
+/// `DELETE /api/session/{session_id}/inbox/{inbox_id}`
+pub async fn session_inbox_cancel(
+    State(state): State<PiguServerState>,
+    Path((session_id, inbox_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.cancel_inbox(&session_id, &inbox_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /api/session/{session_id}/inbox/{inbox_id}`
+pub async fn session_inbox_update(
+    State(state): State<PiguServerState>,
+    Path((session_id, inbox_id)): Path<(String, String)>,
+    Json(body): Json<SessionInboxUpdateInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.update_inbox_delivery(&session_id, &inbox_id, body.delivery)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query params for `GET /api/session/{session_id}/message`.
+#[derive(Debug, Default, Deserialize)]
+pub struct MessageListQuery {
+    /// Page size.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Offset cursor.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Sort order (`"asc"` or `"desc"`).
+    #[serde(default)]
+    pub order: Option<String>,
+}
+
+/// `GET /api/session/{session_id}/message`
+pub async fn session_message_list(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<MessageListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let descending = query
+        .order
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+
+    let (messages, has_more) = engine.list_messages(&session_id, limit, offset, descending)?;
+    let cursor = Some(ListCursor {
+        previous: (offset > 0).then(|| offset.saturating_sub(limit).to_string()),
+        next: has_more.then(|| offset.saturating_add(limit).to_string()),
+    });
+
+    Ok(Json(PaginatedResponse {
+        data: messages,
+        cursor,
+    }))
+}
+
+/// `GET /api/session/{session_id}/message/{message_id}`
+pub async fn session_message_get(
+    State(state): State<PiguServerState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let msg = engine.get_message(&session_id, &message_id)?;
+    Ok(Json(json!({ "data": msg })))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Permissions & Forms
+// ---------------------------------------------------------------------------
+
+/// `GET /api/permission/request`
+pub async fn permission_request_list(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let list = engine.permissions().list_all().await;
+    Ok(Json(LocationResponse::new(dir, list)))
+}
+
+/// `GET /api/session/{session_id}/permission`
+pub async fn session_permission_list(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.get_session(&session_id)?;
+    let list = engine.permissions().list_for_session(&session_id).await;
+    Ok(Json(json!({ "data": list })))
+}
+
+/// `POST /api/session/{session_id}/permission`
+pub async fn session_permission_create(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<PermissionCreateInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let req = engine
+        .permissions()
+        .create_request(&session_id, input)
+        .await?;
+    Ok(Json(json!({ "data": req })))
+}
+
+/// `GET /api/session/{session_id}/permission/{request_id}`
+pub async fn session_permission_get(
+    State(state): State<PiguServerState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let req = engine
+        .permissions()
+        .get(&request_id)
+        .await
+        .filter(|r| r.session_id == session_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                ApiErrorBody::PermissionNotFoundError {
+                    message: format!("Permission request not found: {request_id}"),
+                    request_id,
+                },
+            )
+        })?;
+    Ok(Json(json!({ "data": req })))
+}
+
+/// `POST /api/session/{session_id}/permission/{request_id}/reply`
+pub async fn session_permission_reply(
+    State(state): State<PiguServerState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    Json(body): Json<PermissionReplyInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine
+        .permissions()
+        .reply(&session_id, &request_id, body.decision, body.message)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query params for `GET /api/permission/saved`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SavedPermissionQuery {
+    /// Target project ID.
+    #[serde(rename = "projectID", default)]
+    pub project_id: Option<String>,
+}
+
+/// `GET /api/permission/saved`
+pub async fn permission_saved_list(
+    State(state): State<PiguServerState>,
+    Query(query): Query<SavedPermissionQuery>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let project_id = if let Some(pid) = query.project_id {
+        pid
+    } else {
+        let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+        engine
+            .db()
+            .find_project_by_directory(&dir)?
+            .map(|p| p.id)
+            .unwrap_or_default()
+    };
+    let rows = engine.db().list_saved_permissions(&project_id)?;
+    Ok(Json(json!({ "data": rows })))
+}
+
+/// `PATCH /api/permission/saved/{id}`
+pub async fn permission_saved_update(
+    State(state): State<PiguServerState>,
+    Path(id): Path<String>,
+    Json(body): Json<PermissionSavedUpdateInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let updated = engine
+        .db()
+        .update_saved_permission(&id, &body.action, &body.resource)?;
+    Ok(Json(json!({ "data": updated })))
+}
+
+/// `DELETE /api/permission/saved/{id}`
+pub async fn permission_saved_remove(
+    State(state): State<PiguServerState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.db().remove_saved_permission(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/form`
+pub async fn form_list(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let forms = engine.forms().list_pending().await;
+    Ok(Json(LocationResponse::new(dir, forms)))
+}
+
+/// `GET /api/session/{session_id}/form`
+pub async fn session_form_list(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.get_session(&session_id)?;
+    let forms = engine.forms().list_for_session(&session_id).await;
+    Ok(Json(json!({ "data": forms })))
+}
+
+/// `POST /api/session/{session_id}/form`
+pub async fn session_form_create(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<FormCreateInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let info = engine.forms().create(&session_id, input).await?;
+    Ok(Json(json!({ "data": info })))
+}
+
+/// `GET /api/session/{session_id}/form/{form_id}`
+pub async fn session_form_get(
+    State(state): State<PiguServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let info = engine.forms().get(&session_id, &form_id).await?;
+    Ok(Json(json!({ "data": info })))
+}
+
+/// `POST /api/session/{session_id}/form/{form_id}/reply`
+pub async fn session_form_reply(
+    State(state): State<PiguServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+    Json(body): Json<FormReplyInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine
+        .forms()
+        .reply(&session_id, &form_id, body.answers)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/form/{form_id}/cancel`
+pub async fn session_form_cancel(
+    State(state): State<PiguServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.forms().cancel(&session_id, &form_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// 5. MCP Server Management & Voice Transcription
+// ---------------------------------------------------------------------------
+
+/// `GET /api/mcp`
+pub async fn mcp_list(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let servers = engine.mcp().list_servers().await;
+    Ok(Json(LocationResponse::new(dir, servers)))
+}
+
+/// `PUT /api/mcp/{server}`
+pub async fn mcp_add(
+    State(state): State<PiguServerState>,
+    Path(server): Path<String>,
+    Json(input): Json<McpAddInput>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine
+        .mcp()
+        .add_server(server.clone(), input.config)
+        .await?;
+    engine.bus().publish(
+        event_types::MCP_UPDATED,
+        None,
+        json!({ "server": server, "action": "added" }),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/mcp/{server}`
+pub async fn mcp_remove(
+    State(state): State<PiguServerState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.mcp().remove_server(&server).await?;
+    engine.bus().publish(
+        event_types::MCP_UPDATED,
+        None,
+        json!({ "server": server, "action": "removed" }),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/mcp/{server}/connect`
+pub async fn mcp_connect(
+    State(state): State<PiguServerState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.mcp().connect(&server).await?;
+    engine.bus().publish(
+        event_types::MCP_UPDATED,
+        None,
+        json!({ "server": server, "action": "connected" }),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/mcp/{server}/disconnect`
+pub async fn mcp_disconnect(
+    State(state): State<PiguServerState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.mcp().disconnect(&server).await?;
+    engine.bus().publish(
+        event_types::MCP_UPDATED,
+        None,
+        json!({ "server": server, "action": "disconnected" }),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/mcp/resource`
+pub async fn mcp_resource_catalog(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    let catalog = engine.mcp().resource_catalog().await;
+    Ok(Json(LocationResponse::new(dir, catalog)))
+}
+
+/// `GET /api/experimental/voice/models`
+pub async fn voice_models(
+    State(state): State<PiguServerState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let models = engine.providers().voice_models();
+    Ok(Json(json!({ "data": models })))
+}
+
+/// `POST /api/experimental/voice/session`
+pub async fn voice_session(
+    State(state): State<PiguServerState>,
+    Json(input): Json<VoiceSessionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let endpoint = engine
+        .providers()
+        .resolve_voice_endpoint(input.provider_id.as_deref())
+        .ok_or_else(|| {
+            ApiError::unavailable(
+                "voice",
+                "No OpenAI-compatible provider configured for voice transcription",
+            )
+        })?;
+    let transport = VoiceTransportInfo {
+        mode: "http-transcribe".to_owned(),
+        url: "/api/experimental/voice/transcribe".to_owned(),
+        provider_id: endpoint.provider_id,
+        model_id: input.model_id.unwrap_or_else(|| "whisper-1".to_owned()),
+    };
+    Ok(Json(json!({ "data": { "transport": transport } })))
+}
+
+/// Query params for `POST /api/experimental/voice/transcribe`.
+#[derive(Debug, Default, Deserialize)]
+pub struct VoiceTranscribeQuery {
+    /// Optional provider ID override.
+    #[serde(rename = "providerID", default)]
+    pub provider_id: Option<String>,
+    /// Optional transcription model ID (`whisper-1` default).
+    #[serde(rename = "modelID", default)]
+    pub model_id: Option<String>,
+    /// Optional language hint.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// `POST /api/experimental/voice/transcribe`: transcribes raw uploaded audio bytes.
+pub async fn voice_transcribe(
+    State(state): State<PiguServerState>,
+    Query(query): Query<VoiceTranscribeQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    if body.is_empty() {
+        return Err(ApiError::invalid_request("empty audio payload", None));
+    }
+    let endpoint = engine
+        .providers()
+        .resolve_voice_endpoint(query.provider_id.as_deref())
+        .ok_or_else(|| {
+            ApiError::unavailable(
+                "voice",
+                "No OpenAI-compatible provider configured for voice transcription",
+            )
+        })?;
+    let mime = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/webm");
+    let model = query.model_id.as_deref().unwrap_or("whisper-1");
+    let result = transcribe_audio(
+        engine.providers().http_client(),
+        TranscribeRequest {
+            base_url: &endpoint.base_url,
+            api_key: &endpoint.api_key,
+            model_id: model,
+            filename: "recording.webm",
+            mime_type: mime,
+            audio_bytes: body.to_vec(),
+            language: query.language.as_deref(),
+        },
+    )
+    .await
+    .map_err(|e| ApiError::unavailable("voice", e.to_string()))?;
+
+    Ok(Json(json!({ "data": result })))
+}

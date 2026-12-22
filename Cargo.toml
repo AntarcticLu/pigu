@@ -1,0 +1,98 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pigu-schema",
+    "crates/pigu-db",
+    "crates/pigu-pty",
+    "crates/pigu-providers",
+    "crates/pigu-tools",
+    "crates/pigu-core",
+    "crates/pigu-swarm",
+    "crates/pigu-mobile",
+    "crates/pigu-server",
+    "crates/pigu-cli",
+]
+exclude = [
+    "packages/desktop-tauri/src-tauri",
+    "packages/process-daemon",
+]
+
+[workspace.package]
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Pigu"]
+license = "MIT"
+
+[workspace.dependencies]
+aes = "0.8"
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+http = "1"
+httpdate = "1"
+ignore = "0.4"
+mime_guess = "2"
+portable-pty = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+pigu-schema = { path = "crates/pigu-schema" }
+pigu-db = { path = "crates/pigu-db" }
+pigu-pty = { path = "crates/pigu-pty" }
+pigu-providers = { path = "crates/pigu-providers" }
+pigu-tools = { path = "crates/pigu-tools" }
+pigu-core = { path = "crates/pigu-core" }
+pigu-swarm = { path = "crates/pigu-swarm" }
+pigu-mobile = { path = "crates/pigu-mobile" }
+pigu-server = { path = "crates/pigu-server" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+large_futures = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+panic = "abort"
+codegen-units = 16
+lto = "thin"
+opt-level = "s"
+strip = true

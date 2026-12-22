@@ -1,0 +1,678 @@
+//! Pure Pigu standalone Rust CLI (`pigu`).
+
+mod service;
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use pigu_core::{SessionEngine, SessionEngineConfig};
+use pigu_db::{ExternalSessionUpsert, MigrationOutcome, OpenOptions, PiguDb, PiguPaths};
+use pigu_mobile::{MobileManager, MobileManagerConfig};
+use pigu_providers::ProviderRegistry;
+use pigu_pty::external::sync_external_sessions_with;
+use pigu_pty::skill::{SkillDiscoveryConfig, discover_skills};
+use pigu_schema::api::LocationRef;
+use pigu_schema::event::event_types;
+use pigu_schema::mobile::ImportRobotPayload;
+use pigu_schema::provider::ModelRef;
+use pigu_schema::session::{SessionCreateInput, SessionPromptInput};
+use pigu_server::{PiguServerConfig, PiguServerState};
+use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
+use pigu_tools::McpManager;
+use tokio::net::TcpListener;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "pigu",
+    version,
+    about = "Pigu pure-Rust AI workspace engine and headless server"
+)]
+struct Cli {
+    /// Override log verbosity (`trace`, `debug`, `info`, `warn`, `error`).
+    #[arg(long, global = true, value_name = "LEVEL")]
+    log_level: Option<String>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start the standalone Pigu HTTP/WebSocket/SSE backend server.
+    Serve {
+        /// Bind hostname (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        hostname: String,
+        /// Bind port (0 selects an ephemeral loopback port).
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+        /// Optional HTTP Basic Auth password (also read from `PIGU_SERVER_PASSWORD`).
+        #[arg(long, env = "PIGU_SERVER_PASSWORD")]
+        password: Option<String>,
+        /// Override Pigu data directory.
+        #[arg(long, env = "PIGU_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Manage the background Pigu daemon (`status`, `start`, `stop`, `restart`, `get`).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommands,
+    },
+    /// Run a single prompt directly through the pure-Rust Pigu agent runtime.
+    Run {
+        /// Prompt text to send to the agent.
+        prompt: String,
+        /// Optional `provider/model` override (e.g. `pigutoken/claude-sonnet-4-6`, `codex/default`).
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Optional agent override (`pigu`, `build`, `plan`, `explore`).
+        #[arg(short, long)]
+        agent: Option<String>,
+        /// Workspace directory (defaults to current directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Automatically approve tool permission prompts in headless mode.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// List configured cloud providers and detected local native CLI engines.
+    Providers {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or migrate the Pigu SQLite database (`~/.local/share/pigu/pigu.db`).
+    Db {
+        #[command(subcommand)]
+        action: DbCommands,
+    },
+    /// Discover and synchronize external native CLI sessions into `pigu.db`.
+    External {
+        #[command(subcommand)]
+        action: ExternalCommands,
+    },
+    /// Inspect discovered Pigu and agent skills for a directory.
+    Skills {
+        /// Workspace directory to inspect (defaults to current working directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(
+        about = "Manage Pigu 5-platform mobile remote bots (Feishu, Weixin, DingTalk, WeCom, QQBot)"
+    )]
+    Robots {
+        #[command(subcommand)]
+        action: RobotCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RobotCommands {
+    /// List configured mobile remote bots.
+    List {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a mobile bot from an `AL-ROBOT-1` or legacy `AL-FEISHU-1` migration code.
+    Import {
+        /// Migration code string.
+        code: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCommands {
+    /// Print the active daemon URL or `stopped`.
+    Status,
+    /// Start the detached background Pigu server daemon.
+    Start {
+        /// Bind hostname (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        hostname: String,
+        /// Optional explicit port (defaults to an ephemeral loopback port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override Pigu data directory.
+        #[arg(long, env = "PIGU_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Stop the background Pigu server daemon.
+    Stop,
+    /// Restart the background Pigu server daemon.
+    Restart {
+        /// Bind hostname (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        hostname: String,
+        /// Optional explicit port (defaults to an ephemeral loopback port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override Pigu data directory.
+        #[arg(long, env = "PIGU_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Print one field (`password`, `url`, `pid`, `version`) from the active daemon registration.
+    Get {
+        /// Field name to read (`password`, `url`, `pid`, `version`).
+        field: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy)]
+enum DbCommands {
+    /// Show database path, size, row counts, and migration status.
+    Status {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ensure `pigu.db` is initialized (performing safe one-time migration from legacy DB if present).
+    Migrate {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy)]
+enum ExternalCommands {
+    /// Scan Antigravity, Codex, Claude Code, DSH, and Pi sessions and sync into `pigu.db`.
+    Sync {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let filter = match cli.log_level.as_deref().map(str::trim) {
+        Some(level) if !level.is_empty() => EnvFilter::new(level.to_ascii_lowercase()),
+        _ => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+
+    match cli.command {
+        Commands::Serve {
+            hostname,
+            port,
+            password,
+            data_dir,
+        } => run_serve(hostname, port, password, data_dir).await,
+        Commands::Service { action } => run_service(action).await,
+        Commands::Run {
+            prompt,
+            model,
+            agent,
+            dir,
+            yes,
+        } => run_prompt(prompt, model, agent, dir, yes).await,
+        Commands::Providers { json } => run_providers(json),
+        Commands::Db { action } => run_db(action),
+        Commands::External { action } => run_external(action),
+        Commands::Skills { dir, json } => run_skills(dir, json),
+        Commands::Robots { action } => run_robots(action).await,
+    }
+}
+
+async fn run_serve(
+    hostname: String,
+    port: u16,
+    password: Option<String>,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let mut paths = PiguPaths::resolve();
+    if let Some(custom_data) = data_dir {
+        paths.data_dir.clone_from(&custom_data);
+        paths.db_path = custom_data.join("pigu.db");
+    }
+
+    let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+        paths.db_path.clone(),
+        paths.legacy_db_path.clone(),
+    ))?;
+    log_migration_outcome(db.migration_outcome());
+
+    let listener = TcpListener::bind((hostname.as_str(), port)).await?;
+    let bound_addr = listener.local_addr()?;
+    let listen_url = format!("http://{bound_addr}");
+
+    let resolved_password = password.filter(|p| !p.is_empty()).or_else(|| {
+        std::env::var("OPENCODE_SERVER_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty())
+    });
+
+    let mut config = PiguServerConfig::from_paths(&paths);
+    config.advertised_urls = vec![listen_url.clone()];
+    config.password = resolved_password;
+
+    let state = PiguServerState::with_db(config, db);
+    println!("pigu server listening on {listen_url}");
+
+    pigu_server::serve(listener, state, shutdown_signal()).await?;
+    Ok(())
+}
+
+async fn run_prompt(
+    prompt: String,
+    model_arg: Option<String>,
+    agent_arg: Option<String>,
+    dir: Option<PathBuf>,
+    yes: bool,
+) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let workspace = match dir {
+        Some(d) => d,
+        None => std::env::current_dir()?,
+    };
+    let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+        paths.db_path.clone(),
+        paths.legacy_db_path.clone(),
+    ))?;
+    let providers = ProviderRegistry::load(&paths.home_dir, &paths.config_dir);
+    let engine = SessionEngine::new(
+        SessionEngineConfig {
+            default_directory: workspace.clone(),
+            home_dir: paths.home_dir.clone(),
+            config_dir: paths.config_dir.clone(),
+            memory_data_dir: paths.data_dir.clone(),
+            auto_approve_permissions: yes,
+        },
+        db,
+        providers,
+        McpManager::new(),
+    );
+    let remotes = RemoteServerRegistry::new();
+    let subagents = SubagentManager::new(
+        engine.clone(),
+        remotes.clone(),
+        paths.config_dir,
+        paths.home_dir,
+    );
+    let swarms = SwarmManager::new(engine.clone(), remotes, paths.data_dir);
+    engine.tools().register_tool(subagents.as_tool());
+    for tool in swarms.tools() {
+        engine.tools().register_tool(tool);
+    }
+
+    let model = model_arg.and_then(|raw| {
+        let (pid, mid) = raw.split_once('/')?;
+        Some(ModelRef {
+            id: mid.to_owned(),
+            provider_id: pid.to_owned(),
+            variant: None,
+        })
+    });
+
+    let session = engine.create_session(&SessionCreateInput {
+        location: Some(LocationRef {
+            directory: workspace.display().to_string(),
+        }),
+        agent: agent_arg,
+        model,
+        ..SessionCreateInput::default()
+    })?;
+
+    let mut events = engine.bus().subscribe();
+    let sid_filter = session.id.clone();
+    let printer = tokio::spawn(async move {
+        let mut printed_any = false;
+        while let Ok(ev) = events.recv().await {
+            if ev.data.get("sessionID").and_then(serde_json::Value::as_str)
+                != Some(sid_filter.as_str())
+            {
+                continue;
+            }
+            match ev.event_type.as_str() {
+                event_types::SESSION_TEXT_DELTA => {
+                    if let Some(delta) = ev.data.get("delta").and_then(serde_json::Value::as_str) {
+                        print!("{delta}");
+                        let _ = std::io::stdout().flush();
+                        printed_any = true;
+                    }
+                }
+                event_types::SESSION_TOOL_CALLED => {
+                    if let Some(name) = ev.data.get("name").and_then(serde_json::Value::as_str) {
+                        eprintln!("\n[pigu tool] {name}");
+                    }
+                }
+                event_types::SESSION_EXECUTION_FAILED => {
+                    if let Some(msg) = ev
+                        .data
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        eprintln!("\n[pigu error] {msg}");
+                    }
+                    break;
+                }
+                event_types::SESSION_EXECUTION_SUCCEEDED
+                | event_types::SESSION_EXECUTION_INTERRUPTED => {
+                    if printed_any {
+                        println!();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    engine
+        .prompt(
+            &session.id,
+            SessionPromptInput {
+                text: prompt,
+                ..SessionPromptInput::default()
+            },
+        )
+        .await?;
+    engine.wait(&session.id).await?;
+    let _ = printer.await;
+    engine.shutdown().await;
+    Ok(())
+}
+
+fn run_providers(json: bool) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let registry = ProviderRegistry::load(&paths.home_dir, &paths.config_dir);
+    let providers = registry.list_providers();
+    let default_model = registry.default_model();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "defaultModel": default_model,
+                "providers": providers,
+            }))?
+        );
+    } else {
+        println!(
+            "Default model: {}",
+            default_model.map_or_else(
+                || "(none configured)".to_owned(),
+                |m| format!("{}/{}", m.provider_id, m.id)
+            )
+        );
+        println!("Detected providers ({}):", providers.len());
+        for p in providers {
+            let extra = p
+                .binary_path
+                .as_deref()
+                .or(p.base_url.as_deref())
+                .unwrap_or("-");
+            println!(
+                "  - {:18} [{:10}] {} model(s) ({extra})",
+                p.id,
+                p.source,
+                p.models.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_db(action: DbCommands) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+        paths.db_path,
+        paths.legacy_db_path,
+    ))?;
+    match action {
+        DbCommands::Status { json } => {
+            let stats = db.stats()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!("Pigu DB:     {}", stats.path);
+                println!("Size:        {} bytes", stats.size_bytes);
+                println!("Projects:    {}", stats.projects);
+                println!("Sessions:    {}", stats.sessions);
+                println!("Messages:    {}", stats.messages);
+                println!("Worktrees:   {}", stats.worktrees);
+                if let Some(src) = stats.migrated_from {
+                    println!("Migrated:    {src}");
+                }
+            }
+        }
+        DbCommands::Migrate { json } => {
+            let stats = db.stats()?;
+            let outcome_label = match db.migration_outcome() {
+                MigrationOutcome::AlreadyPresent { .. } => "already_present",
+                MigrationOutcome::MigratedFromLegacy { .. } => "migrated",
+                MigrationOutcome::InitializedFresh { .. } => "initialized_fresh",
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": outcome_label,
+                        "db": stats,
+                    }))?
+                );
+            } else {
+                println!("Migration status: {outcome_label} ({})", stats.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_external(action: ExternalCommands) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+        paths.db_path,
+        paths.legacy_db_path,
+    ))?;
+    match action {
+        ExternalCommands::Sync { json } => {
+            let report = sync_external_sessions_with(&paths.home_dir, |summary| {
+                db.upsert_external_session(&ExternalSessionUpsert {
+                    id: summary.id.clone(),
+                    source: summary.source.as_str().to_owned(),
+                    external_id: summary.external_id.clone(),
+                    directory: summary.cwd.clone(),
+                    title: summary.title.clone(),
+                    model: summary.model.clone(),
+                    created_at: summary.created_at,
+                    updated_at: summary.updated_at,
+                    synced_file_size: summary.file_size,
+                    synced_mtime_ms: summary.updated_at,
+                    file_path: summary.file_path.clone(),
+                })
+                .map_err(|e| e.to_string())
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Synced external CLI sessions: discovered={}, upserted={}, skipped={} ({} ms)",
+                    report.discovered, report.upserted, report.skipped, report.duration_ms
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_skills(dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let target = match dir {
+        Some(d) => d,
+        None => std::env::current_dir()?,
+    };
+    let skills = discover_skills(
+        &target,
+        &SkillDiscoveryConfig {
+            home_dir: paths.home_dir,
+            config_dir: paths.config_dir,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&skills)?);
+    } else {
+        println!(
+            "Discovered {} skills for {}:",
+            skills.len(),
+            target.display()
+        );
+        for skill in skills {
+            println!("  - {} ({})", skill.id, skill.path);
+        }
+    }
+    Ok(())
+}
+
+async fn run_robots(action: RobotCommands) -> Result<()> {
+    let paths = PiguPaths::resolve();
+    let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+        paths.db_path.clone(),
+        paths.legacy_db_path.clone(),
+    ))?;
+    let providers = ProviderRegistry::empty();
+    let workspace = std::env::current_dir().unwrap_or_else(|_| paths.home_dir.clone());
+    let engine = SessionEngine::new(
+        SessionEngineConfig {
+            default_directory: workspace.clone(),
+            home_dir: paths.home_dir.clone(),
+            config_dir: paths.config_dir,
+            memory_data_dir: paths.data_dir.clone(),
+            auto_approve_permissions: false,
+        },
+        db,
+        providers,
+        McpManager::new(),
+    );
+    let mobile = MobileManager::new(
+        MobileManagerConfig {
+            data_dir: paths.data_dir,
+            legacy_data_dir: paths.legacy_data_dir,
+            legacy_config_dir: Some(paths.home_dir.join(".config").join("opencode")),
+            default_directory: workspace,
+            auto_connect: false,
+        },
+        engine,
+        RemoteServerRegistry::new(),
+    );
+    match action {
+        RobotCommands::List { json } => {
+            let robots = mobile.list_robots().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&robots)?);
+            } else if robots.is_empty() {
+                println!("No Pigu mobile robots configured.");
+            } else {
+                for r in robots {
+                    println!(
+                        "  - {} [{}] ({}) enabled={} code={}",
+                        r.config.name,
+                        r.config.platform.as_str(),
+                        r.config.id,
+                        r.config.enabled,
+                        r.short_code
+                    );
+                }
+            }
+        }
+        RobotCommands::Import { code } => {
+            let imported = mobile.import_robot(&ImportRobotPayload { code }).await?;
+            println!(
+                "Imported {} [{}] ({})",
+                imported.config.name,
+                imported.config.platform.as_str(),
+                imported.config.id
+            );
+        }
+    }
+    mobile.shutdown_all().await;
+    Ok(())
+}
+
+async fn run_service(action: ServiceCommands) -> Result<()> {
+    let dir = service::state_dir();
+    match action {
+        ServiceCommands::Status => {
+            if let Some(reg) = service::active_registration(&dir).await {
+                println!("{}", reg.url);
+            } else {
+                println!("stopped");
+            }
+        }
+        ServiceCommands::Start {
+            hostname,
+            port,
+            data_dir,
+        } => {
+            let reg = service::start_daemon(&dir, &hostname, port, data_dir.as_deref()).await?;
+            println!("{}", reg.url);
+        }
+        ServiceCommands::Stop => {
+            let _ = service::stop_daemon(&dir).await;
+            println!("stopped");
+        }
+        ServiceCommands::Restart {
+            hostname,
+            port,
+            data_dir,
+        } => {
+            let _ = service::stop_daemon(&dir).await;
+            let reg = service::start_daemon(&dir, &hostname, port, data_dir.as_deref()).await?;
+            println!("{}", reg.url);
+        }
+        ServiceCommands::Get { field } => {
+            let Some(reg) = service::active_registration(&dir).await else {
+                bail!("pigu service is not running");
+            };
+            match field.trim().to_ascii_lowercase().as_str() {
+                "password" => println!("{}", reg.password),
+                "url" => println!("{}", reg.url),
+                "pid" => println!("{}", reg.pid),
+                "version" => println!("{}", reg.version),
+                other => {
+                    bail!("unknown service field `{other}` (expected password|url|pid|version)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn log_migration_outcome(outcome: &MigrationOutcome) {
+    match outcome {
+        MigrationOutcome::AlreadyPresent { target } => {
+            info!(path = %target.display(), "opened existing pigu.db");
+        }
+        MigrationOutcome::MigratedFromLegacy {
+            source,
+            target,
+            bytes,
+        } => {
+            info!(
+                source = %source.display(),
+                target = %target.display(),
+                bytes,
+                "migrated legacy database into pigu.db"
+            );
+        }
+        MigrationOutcome::InitializedFresh { target } => {
+            info!(path = %target.display(), "initialized fresh pigu.db");
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    info!("received shutdown signal; stopping pigu server");
+}

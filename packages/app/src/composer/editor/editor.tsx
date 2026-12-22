@@ -79,6 +79,7 @@ export type ComposerEditorProps = {
   class?: string
   modelControl?: JSX.Element
   modeControl?: JSX.Element
+  addMenuItems?: () => JSX.Element
   trailingControl?: JSX.Element
   modelControlsVisible?: boolean
   attachKeybind?: string[]
@@ -434,6 +435,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 onCommands={props.controller.openCommands}
                 onContext={props.controller.openContext}
                 onShell={props.controller.openShell}
+                extraItems={props.addMenuItems}
               />
             </div>
           </Show>
@@ -968,6 +970,7 @@ function ComposerEditorAddMenu(props: {
   onCommands: () => void
   onContext: () => void
   onShell: () => void
+  extraItems?: () => JSX.Element
 }) {
   const focus = pointerFocusReturn()
 
@@ -997,7 +1000,7 @@ function ComposerEditorAddMenu(props: {
           <Menu.Content
             onCloseAutoFocus={focus.onCloseAutoFocus}
             class="[&_[data-slot=menu-v2-item-shortcut]]:w-5 [&_[data-slot=menu-v2-item-shortcut]]:justify-center"
-            style={{ "min-width": "180px" }}
+            style={{ "min-width": "204px" }}
           >
             <Menu.Item onSelect={props.onAttach} shortcut={props.attachShortcut}>
               {props.attachLabel}
@@ -1012,6 +1015,14 @@ function ComposerEditorAddMenu(props: {
             <Menu.Item onSelect={props.onShell} shortcut="!">
               {props.shellLabel}
             </Menu.Item>
+            <Show when={props.extraItems}>
+              {(render) => (
+                <>
+                  <Menu.Separator />
+                  {render()()}
+                </>
+              )}
+            </Show>
           </Menu.Content>
         </Menu.Portal>
       </Menu>

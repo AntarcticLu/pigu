@@ -1,0 +1,150 @@
+//! Unified LLM request, message, tool schema, and streaming chunk abstractions.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use pigu_schema::provider::ModelRef;
+use pigu_schema::session::TokenUsage;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::ProviderResult;
+
+/// Tool schema advertised to the model during an LLM step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Unique tool name (e.g. `"read"`, `"shell"`, `"vscode_open_file"`).
+    pub name: String,
+    /// Human-readable description of when and how to call the tool.
+    pub description: String,
+    /// JSON Schema object describing input parameters.
+    pub parameters: Value,
+}
+
+/// Content part inside a user message (text or inline image).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserContentPart {
+    /// Plain UTF-8 text.
+    Text(String),
+    /// Base64-encoded image attachment.
+    ImageBase64 {
+        /// MIME type (e.g. `"image/png"`, `"image/jpeg"`).
+        mime: String,
+        /// Base64 payload without `data:` prefix.
+        data: String,
+    },
+}
+
+/// Content block inside an assistant history message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AssistantMessageBlock {
+    /// Visible assistant text.
+    Text(String),
+    /// Reasoning/thinking summary.
+    Reasoning(String),
+    /// Tool invocation emitted by the model.
+    ToolCall {
+        /// Call ID matched by subsequent [`ChatMessage::ToolResult`].
+        id: String,
+        /// Tool name.
+        name: String,
+        /// Parsed JSON arguments object.
+        arguments: Value,
+    },
+}
+
+/// Protocol-agnostic conversation message passed into [`ChatRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ChatMessage {
+    /// User message containing text and optional multimodal image parts.
+    User(Vec<UserContentPart>),
+    /// Assistant step output containing text, reasoning, and/or tool calls.
+    Assistant(Vec<AssistantMessageBlock>),
+    /// Tool settlement result correlated by `tool_call_id`.
+    ToolResult {
+        /// Matching tool call ID from the prior assistant message.
+        tool_call_id: String,
+        /// Tool name.
+        name: String,
+        /// Text output returned to the model.
+        content: String,
+        /// True when the tool failed.
+        is_error: bool,
+    },
+}
+
+/// Parameters for one explicit LLM streaming step.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    /// Resolved provider + model + optional reasoning effort variant.
+    pub model: ModelRef,
+    /// System prompt blocks concatenated in order.
+    pub system: Vec<String>,
+    /// Conversation history messages for this step.
+    pub messages: Vec<ChatMessage>,
+    /// Available tools for this step.
+    pub tools: Vec<ToolDefinition>,
+    /// Maximum output tokens to request.
+    pub max_tokens: Option<u32>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f64>,
+    /// Workspace working directory (used by native CLI engines).
+    pub cwd: PathBuf,
+    /// Owning Pigu session ID.
+    pub session_id: String,
+    /// Optional upstream native CLI session/thread ID for resume.
+    pub native_session_id: Option<String>,
+}
+
+/// Incremental streaming chunk yielded by any cloud HTTP protocol or native CLI runner.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamChunk {
+    /// Incremental visible text delta.
+    TextDelta(String),
+    /// Incremental reasoning / thinking delta.
+    ReasoningDelta(String),
+    /// Complete tool call emitted by the model.
+    ToolCall {
+        /// Tool call ID (`call_...`).
+        id: String,
+        /// Tool name.
+        name: String,
+        /// Parsed JSON input arguments.
+        arguments: Value,
+    },
+    /// Token usage metrics reported by the provider.
+    Usage(TokenUsage),
+    /// Upstream conversation/thread ID discovered from a native CLI engine.
+    NativeSessionId(String),
+    /// End-of-stream finish reason (`"stop"`, `"tool-calls"`, `"length"`).
+    Finish {
+        /// Normalized finish reason.
+        reason: String,
+    },
+}
+
+/// Unified streaming interface implemented by cloud HTTP clients, native CLI engines, and test mocks.
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    /// Executes one explicit streaming step, sending incremental [`StreamChunk`] frames into `tx`.
+    async fn stream(
+        &self,
+        request: ChatRequest,
+        tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+        cancel: CancellationToken,
+    ) -> ProviderResult<()>;
+}
+
+/// Parses a `data:<mime>;base64,<data>` URI into `(mime, base64_data)` if it represents an image.
+#[must_use]
+pub fn parse_image_data_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if !mime.starts_with("image/") || data.is_empty() {
+        return None;
+    }
+    Some((mime.to_owned(), data.to_owned()))
+}

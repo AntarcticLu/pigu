@@ -1,0 +1,40 @@
+{
+  "name": "@opencode/desktop-tauri",
+  "description": "Pigu AI Desktop Workspace (Pure Rust + Tauri v2)",
+  "private": true,
+  "version": "1.2.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev:vite": "vite --port 1420 --strictPort",
+    "build:web": "vite build",
+    "dev": "bun run script/tauri.ts dev",
+    "build:fast": "bun run script/tauri.ts build:fast",
+    "build:release": "bun run script/tauri.ts build:release",
+    "pack:macos": "bun run script/tauri.ts pack:macos",
+    "pack:windows": "bun run script/tauri.ts pack:windows",
+    "build": "bun run script/tauri.ts build:release",
+    "check:rust": "bun run script/tauri.ts check",
+    "typecheck": "bun check --no-script -b",
+    "typecheck:tsc": "tsc -b"
+  },
+  "dependencies": {
+    "@opencode/app": "workspace:*",
+    "@opencode/client": "workspace:*",
+    "@opencode/gui-plugins": "workspace:*",
+    "@opencode/plugin": "workspace:*",
+    "@opencode/schema": "workspace:*",
+    "@opencode/ui": "workspace:*",
+    "@sentry/solid": "catalog:",
+    "@solidjs/router": "catalog:",
+    "@tauri-apps/api": "2.13.0",
+    "effect": "catalog:",
+    "solid-js": "catalog:"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite": "8.2.4"
+  }
+}

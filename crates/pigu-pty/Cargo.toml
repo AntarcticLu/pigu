@@ -1,0 +1,30 @@
+[package]
+name = "pigu-pty"
+description = "Native Rust host IO services: filesystem, Git/worktree, skill discovery, memory store, and portable-pty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+hex = { workspace = true }
+ignore = { workspace = true }
+mime_guess = { workspace = true }
+pigu-schema = { workspace = true }
+portable-pty = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

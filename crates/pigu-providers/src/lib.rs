@@ -1,0 +1,22 @@
+//! Pure Rust LLM provider layer supporting Pigu's 4 cloud streaming protocols
+//! (`openai-chat`, `openai-responses`, `anthropic`, `gemini`), multimodal voice transcription,
+//! and all 9 native CLI agent engines (`claude`, `codex`, `agy`, `deepseek-harness`, `cursor`,
+//! `pi`, `grok`, `workbuddy`, `opencode`).
+
+pub mod anthropic;
+pub mod error;
+pub mod gemini;
+pub mod multimodal;
+pub mod native_cli;
+pub mod openai_chat;
+pub mod openai_responses;
+pub mod registry;
+pub mod sse;
+pub mod types;
+
+pub use error::{ProviderError, ProviderResult};
+pub use registry::{CloudEndpointConfig, ProviderRegistry};
+pub use types::{
+    AssistantMessageBlock, ChatMessage, ChatRequest, LlmProvider, StreamChunk, ToolDefinition,
+    UserContentPart, parse_image_data_uri,
+};

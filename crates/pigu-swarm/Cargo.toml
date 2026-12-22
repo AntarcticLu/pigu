@@ -1,0 +1,33 @@
+[package]
+name = "pigu-swarm"
+description = "Pure Rust Pigu Multi-Agent orchestration: SubAgent & Team/Swarm runtime, Git worktree isolation/merge, and cross-SSH remote execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+pigu-core = { workspace = true }
+pigu-db = { workspace = true }
+pigu-providers = { workspace = true }
+pigu-schema = { workspace = true }
+pigu-tools = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+
+[lints]
+workspace = true

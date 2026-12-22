@@ -4,6 +4,7 @@ import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Icon } from "@opencode/ui/icon"
 import { Keybind } from "@opencode/ui/keybind"
+import { Menu } from "@opencode/ui/menu"
 import { Slash } from "@opencode/ui/slash"
 import { Tooltip } from "@opencode/ui/tooltip"
 import { ComposerEditor } from "./editor/editor"
@@ -16,8 +17,8 @@ import type { ComposerModel } from "./model"
 import type { ComposerModelLabel } from "./model-label"
 import { ComposerCollaborationControl } from "./collaboration-mode"
 import { ComposerContextCircle } from "./context-circle"
-import { ComposerMemoryControl } from "./memory-control"
-import { ComposerMcpSkillControl } from "./mcp-skill-control"
+import { createComposerMemoryController } from "./memory-control"
+import { createComposerMcpSkillController } from "./mcp-skill-control"
 import { ComposerVoiceControl } from "./voice-control"
 
 export function Composer(props: {
@@ -30,6 +31,10 @@ export function Composer(props: {
   const dialog = useDialog()
   const command = useCommand()
   const language = useLanguage()
+  const settings = useSettings()
+  const memory = createComposerMemoryController(() => props.model)
+  const mcpSkill = createComposerMcpSkillController(() => props.model)
+  const isSteer = () => settings.general.followUpBehavior() === "steer"
 
   const modelName = () => {
     const preview = props.model.model.preview
@@ -72,13 +77,36 @@ export function Composer(props: {
         alternateKeybind={[formatKeybind("mod", language.t), "↵"]}
         exitShellKeybind={[formatKeybind("esc", language.t)]}
         suggestionBoundary={props.suggestionBoundary}
+        addMenuItems={() => (
+          <>
+            <Menu.Item
+              data-action="composer-memory"
+              onSelect={memory.open}
+              badge={`${memory.totalActive()}`}
+            >
+              {language.tr("记忆", "Memory")}
+            </Menu.Item>
+            <Menu.Item
+              data-action="composer-mcp-skill"
+              onSelect={mcpSkill.open}
+              badge={`${mcpSkill.activeMcpCount()} · ${mcpSkill.activeSkillCount()}`}
+            >
+              {language.tr("MCP 与 Skill", "MCP & Skills")}
+            </Menu.Item>
+            <Menu.Item
+              data-action="composer-follow-up-behavior"
+              closeOnSelect={false}
+              onSelect={() => settings.general.setFollowUpBehavior(isSteer() ? "queue" : "steer")}
+              badge={isSteer() ? language.tr("引导", "Steer") : language.tr("排队", "Queue")}
+            >
+              {language.tr("后续消息", "Follow-up")}
+            </Menu.Item>
+          </>
+        )}
         trailingControl={
           <div class="flex items-center gap-0.5">
             <ComposerVoiceControl model={props.model} />
-            <ComposerMemoryControl model={props.model} />
-            <ComposerMcpSkillControl model={props.model} />
             <ComposerContextCircle model={props.model} />
-            <ComposerFollowUpControl />
           </div>
         }
         modelControl={
@@ -213,33 +241,5 @@ function ComposerModelControl(props: {
         </Show>
       </Tooltip>
     </Show>
-  )
-}
-
-function ComposerFollowUpControl() {
-  const settings = useSettings()
-  const language = useLanguage()
-  const isSteer = () => settings.general.followUpBehavior() === "steer"
-
-  return (
-    <Tooltip
-      placement="top"
-      value={language.tr(
-        `后续消息行为：${isSteer() ? "引导" : "排队"}（点击切换，运行中按 ⌘Enter 可临时切换）`,
-        `Follow-up behavior: ${isSteer() ? "Steer" : "Queue"} (click to toggle, press ⌘Enter while running to switch once)`,
-      )}
-    >
-      <Button
-        data-action="composer-follow-up-behavior"
-        type="button"
-        variant="ghost-muted"
-        size="normal"
-        class="me-1.5 h-7 shrink-0 rounded-md px-2 text-[12px] ![font-weight:440]"
-        onMouseDown={(event: MouseEvent) => event.preventDefault()}
-        onClick={() => settings.general.setFollowUpBehavior(isSteer() ? "queue" : "steer")}
-      >
-        <span>{isSteer() ? language.tr("引导", "Steer") : language.tr("排队", "Queue")}</span>
-      </Button>
-    </Tooltip>
   )
 }

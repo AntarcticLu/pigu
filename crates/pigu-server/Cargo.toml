@@ -1,0 +1,40 @@
+[package]
+name = "pigu-server"
+description = "Pigu pure-Rust Axum HTTP/WS/SSE server and embeddable Strangler-Fig router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+httpdate = { workspace = true }
+pigu-core = { workspace = true }
+pigu-db = { workspace = true }
+pigu-mobile = { workspace = true }
+pigu-providers = { workspace = true }
+pigu-pty = { workspace = true }
+pigu-schema = { workspace = true }
+pigu-swarm = { workspace = true }
+pigu-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

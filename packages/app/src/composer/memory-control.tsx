@@ -20,7 +20,7 @@ import { useWorkspaceLocation } from "@/workspaces/location"
 import type { ComposerModel } from "./model"
 import "@/settings/settings.css"
 
-export function ComposerMemoryControl(props: { model: ComposerModel }) {
+export function createComposerMemoryController(model: () => ComposerModel) {
   const dialog = useDialog()
   const language = useLanguage()
   const server = useServer()
@@ -34,7 +34,9 @@ export function ComposerMemoryControl(props: { model: ComposerModel }) {
     const id = location().current?.project.id
     const dir = projectDirectory()
     const match = server.ctx.projects.list().find((item) => (id && item.id === id) || item.worktree === dir)
+
     if (match) return displayName(match)
+
     return getFilename(dir) || dir || language.tr("当前项目", "Current Project")
   })
 
@@ -81,10 +83,35 @@ export function ComposerMemoryControl(props: { model: ComposerModel }) {
     refreshCounts()
   })
 
+  const open = () => {
+    void dialog.show(
+      () => (
+        <DialogSessionMemory
+          projectDirectory={projectDirectory()}
+          projectName={projectName()}
+          deviceLabel={deviceLabel()}
+          isLocal={isLocalServer()}
+        />
+      ),
+      model().restoreFocus,
+    )
+  }
+
+  return {
+    counts,
+    totalActive: () => counts.globalActive + counts.projectActive,
+    open,
+  }
+}
+
+export function ComposerMemoryControl(props: { model: ComposerModel }) {
+  const language = useLanguage()
+  const memory = createComposerMemoryController(() => props.model)
+
   const tooltipLabel = () =>
     language.tr(
-      `全局记忆 ${counts.globalActive} · 项目记忆 ${counts.projectActive}`,
-      `Global ${counts.globalActive} · Project ${counts.projectActive}`,
+      `全局记忆 ${memory.counts.globalActive} · 项目记忆 ${memory.counts.projectActive}`,
+      `Global ${memory.counts.globalActive} · Project ${memory.counts.projectActive}`,
     )
 
   return (
@@ -96,19 +123,7 @@ export function ComposerMemoryControl(props: { model: ComposerModel }) {
         class="size-7 shrink-0 !p-0 ![font-weight:440]"
         aria-label={tooltipLabel()}
         onMouseDown={(event: MouseEvent) => event.preventDefault()}
-        onClick={() =>
-          void dialog.show(
-            () => (
-              <DialogSessionMemory
-                projectDirectory={projectDirectory()}
-                projectName={projectName()}
-                deviceLabel={deviceLabel()}
-                isLocal={isLocalServer()}
-              />
-            ),
-            props.model.restoreFocus,
-          )
-        }
+        onClick={memory.open}
       >
         <Icon name="brain" size="small" class="text-v2-icon-icon-muted" />
       </Button>
@@ -195,27 +210,37 @@ function MemoryColumn(props: {
   const submitEditor = async () => {
     const title = editor.title.trim()
     const content = editor.content.trim()
+
     if (!title || !content || editor.saving) return
     setEditor("saving", true)
-    const ok = await props.onUpsert({
-      ...(editor.editingID ? { id: editor.editingID } : {}),
+
+    const fileName = editor.fileName.trim()
+
+    const payload: Memory.UpsertInput = {
+      id: editor.editingID || undefined,
       scope: props.scope,
-      ...(props.scope === "project" && props.projectDirectory ? { directory: props.projectDirectory } : {}),
-      ...(editor.fileName.trim() ? { fileName: editor.fileName.trim() } : {}),
+      directory: props.scope === "project" ? props.projectDirectory : undefined,
+      fileName: fileName || undefined,
       title,
       content,
       pinned: editor.pinned,
       source: "user",
-    })
+    }
+
+    const ok = await props.onUpsert(payload)
+
     setEditor("saving", false)
+
     if (ok) closeEditor()
   }
 
   const filteredItems = createMemo(() => {
     const q = query().trim().toLowerCase()
+
     return props.items
       .filter((item) => {
         if (!q) return true
+
         return (
           item.title.toLowerCase().includes(q) ||
           (item.fileName?.toLowerCase().includes(q) ?? false) ||
@@ -225,7 +250,9 @@ function MemoryColumn(props: {
       })
       .toSorted((a, b) => {
         const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+
         if (pinDiff !== 0) return pinDiff
+
         return b.updatedAt - a.updatedAt
       })
   })
@@ -412,6 +439,7 @@ function MemoryColumn(props: {
             <For each={filteredItems()}>
               {(item) => {
                 const isExpanded = () => Boolean(expandedIDs()[item.id])
+
                 return (
                   <div
                     data-slot="memory-file-row"
@@ -513,6 +541,7 @@ function DialogSessionMemory(props: {
   const serverSDK = useServerSDK()
 
   const [unsupported, setUnsupported] = createSignal(false)
+
   const [snapshot, setSnapshot] = createStore<{
     items: Memory.Item[]
   }>({
@@ -535,6 +564,7 @@ function DialogSessionMemory(props: {
         (cause: unknown) => {
           if (signal?.aborted) return
           const msg = cause instanceof Error ? cause.message : String(cause)
+
           if (msg.includes("method_not_found") || msg.includes("opencode.memory") || msg.includes("404")) {
             setUnsupported(true)
           }
@@ -579,6 +609,7 @@ function DialogSessionMemory(props: {
             ? language.tr("记忆文件已更新", "Memory file updated")
             : language.tr("记忆文件已创建", "Memory file created"),
         })
+
         return true
       })
       .catch((cause: unknown) => {
@@ -586,6 +617,7 @@ function DialogSessionMemory(props: {
           variant: "error",
           title: cause instanceof Error ? cause.message : language.t("common.requestFailed"),
         })
+
         return false
       })
 

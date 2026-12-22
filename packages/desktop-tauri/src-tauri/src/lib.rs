@@ -1,0 +1,285 @@
+//! Pigu AI Desktop Workspace — Rust + Tauri v2 shell library crate.
+
+mod audio;
+mod embeds;
+mod error;
+mod proxy;
+mod rpc;
+mod sidecar;
+mod ssh;
+mod storage;
+mod updater;
+mod vscode;
+mod vscode_bridge;
+mod wsl;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::json;
+use tauri::menu::Menu;
+use tauri::utils::config::WindowConfig;
+use tauri::{
+    DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, Rect, RunEvent, WebviewBuilder,
+    WebviewEvent, WebviewUrl, WindowBuilder, WindowEvent,
+};
+use tracing::{error, info, warn};
+
+use crate::audio::AudioRecorder;
+use crate::embeds::EmbedManager;
+use crate::rpc::ShellSessionState;
+use crate::sidecar::SidecarManager;
+use crate::ssh::SshHost;
+use crate::storage::DesktopStorage;
+use crate::updater::SelfUpdateManager;
+use crate::vscode::VsCodeHost;
+use crate::wsl::WslHost;
+
+/// Shared application state managed by Tauri across all IPC commands and window events.
+pub struct AppState {
+    /// Persistent desktop SQLite store (`state`, `document`, `blob`, `plugin`).
+    pub storage: Arc<DesktopStorage>,
+    /// Managed Pigu backend sidecar and loopback authenticated reverse proxy.
+    pub sidecar: SidecarManager,
+    /// Native SSH plugin host (saved hosts, multiplexed tunnels, loopback proxies, askpass).
+    pub ssh: SshHost,
+    /// Native Windows WSL plugin host (distros, CLI checks, per-distro sidecars & proxies).
+    pub wsl: WslHost,
+    /// Native child `WebView` embed registry.
+    pub embeds: EmbedManager,
+    /// Local VS Code (`code serve-web`) host and popout window manager.
+    pub vscode: VsCodeHost,
+    /// GitHub Releases self-update version probe and release opener.
+    pub updater: SelfUpdateManager,
+    /// Native OS microphone recorder for composer voice input.
+    pub audio: Arc<AudioRecorder>,
+    /// In-memory per-session window, sleep blocker & picker state.
+    pub session: ShellSessionState,
+}
+
+/// Executes the fast synchronous `SSH_ASKPASS` helper mode when invoked by `ssh`.
+#[must_use]
+pub fn maybe_run_ssh_askpass() -> Option<ExitCode> {
+    ssh::maybe_run_askpass()
+}
+
+/// Initializes and runs the Tauri v2 desktop application with the provided generated context.
+pub fn run(context: tauri::Context) {
+    init_tracing();
+
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .on_webview_event(|webview, event| {
+            if webview.label() != "main" {
+                return;
+            }
+            if let WebviewEvent::DragDrop(drop_event) = event {
+                handle_main_drag_drop(webview.app_handle(), drop_event);
+            }
+        })
+        .setup(|app| {
+            // Preserve the standard platform Edit menu so Cmd/Ctrl+C/V/X/A/Z work seamlessly
+            // across WKWebView inputs and embedded VS Code webviews.
+            if let Ok(menu) = Menu::default(app.handle()) {
+                let _ = app.set_menu(menu);
+            }
+
+            let db_path = resolve_storage_db_path(app)?;
+            info!(path = %db_path.display(), "opening Pigu Tauri desktop storage");
+            let storage = Arc::new(DesktopStorage::open(&db_path)?);
+            let session = ShellSessionState::load(&storage);
+            let initial_zoom = session.initial_zoom();
+            let ssh = SshHost::new(Arc::clone(&storage));
+            let wsl = WslHost::new(Arc::clone(&storage));
+
+            app.manage(AppState {
+                storage,
+                sidecar: SidecarManager::new(),
+                ssh,
+                wsl,
+                embeds: EmbedManager::new(),
+                vscode: VsCodeHost::new(),
+                updater: SelfUpdateManager::new(),
+                audio: Arc::new(AudioRecorder::new()),
+                session,
+            });
+
+            app.state::<AppState>().vscode.init(app.handle().clone());
+            app.state::<AppState>()
+                .wsl
+                .start_configured_servers(app.handle());
+
+            let width = 1360.0;
+            let height = 820.0;
+
+            let mut win_config = WindowConfig {
+                label: "main-window".into(),
+                title: "Pigu".into(),
+                width,
+                height,
+                min_width: Some(920.0),
+                min_height: Some(620.0),
+                center: true,
+                ..WindowConfig::default()
+            };
+            #[cfg(target_os = "macos")]
+            {
+                win_config.title_bar_style = tauri::TitleBarStyle::Overlay;
+                win_config.hidden_title = true;
+                // Align macOS traffic lights horizontally with the sidebar collapse icon
+                // (`macVerticalTrafficLights(1.0)` expects center Y = 32pt; in tao's
+                // `inset_traffic_lights`, center_y = y - 2pt, so y = 34pt -> center 32pt).
+                win_config.traffic_light_position =
+                    Some(tauri::utils::config::LogicalPosition { x: 20.0, y: 34.0 });
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // Frameless window with native Win11 shadow/rounded corners so Pigu renders a
+                // single unified titlebar matching `titlebar.tsx`'s reserved 38px x 138px region.
+                win_config.decorations = false;
+                win_config.shadow = true;
+            }
+
+            let window = WindowBuilder::from_config(app, &win_config)?.build()?;
+
+            // Always size the root webview to the window's actual post-build inner size
+            // (macOS may clamp requested height to the visible screen area).
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let actual_size = window.inner_size().map_or_else(
+                |_| LogicalSize::new(width, height),
+                |s| s.to_logical::<f64>(scale),
+            );
+
+            let main_webview = window.add_child(
+                WebviewBuilder::new("main", WebviewUrl::App("index.html".into())).auto_resize(),
+                LogicalPosition::new(0.0, 0.0),
+                actual_size,
+            )?;
+            if (initial_zoom - 1.0).abs() > f64::EPSILON {
+                let _ = main_webview.set_zoom(initial_zoom);
+            }
+
+            let app_handle = app.handle().clone();
+            let last_fullscreen =
+                Arc::new(AtomicBool::new(window.is_fullscreen().unwrap_or(false)));
+            window.on_window_event(move |event| match event {
+                WindowEvent::Resized(physical) => {
+                    if let Some(win) = app_handle.get_window("main-window") {
+                        if let Some(webview) = app_handle.get_webview("main") {
+                            let scale = win.scale_factor().unwrap_or(1.0);
+                            let logical = physical.to_logical::<f64>(scale);
+                            let _ = webview.set_bounds(Rect {
+                                position: LogicalPosition::new(0.0, 0.0).into(),
+                                size: logical.into(),
+                            });
+                        }
+                        if let Ok(is_full) = win.is_fullscreen()
+                            && last_fullscreen.swap(is_full, Ordering::Relaxed) != is_full
+                        {
+                            let _ = app_handle.emit_to(
+                                "main",
+                                "desktop-event",
+                                json!({ "_tag": "WindowFullscreenChanged", "fullscreen": is_full }),
+                            );
+                        }
+                    }
+                }
+                WindowEvent::Focused(focused) => {
+                    let _ = app_handle.emit_to(
+                        "main",
+                        "desktop-event",
+                        json!({ "_tag": "WindowFocusChanged", "focused": *focused }),
+                    );
+                }
+                _ => {}
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            rpc::desktop_bootstrap,
+            rpc::desktop_start_dragging,
+            rpc::desktop_toggle_maximize,
+            rpc::desktop_log,
+            rpc::desktop_mic_start,
+            rpc::desktop_mic_stop,
+            rpc::desktop_notify,
+            rpc::desktop_rpc,
+        ]);
+
+    let app = match builder.build(context) {
+        Ok(app) => app,
+        Err(err) => {
+            error!("failed to build Pigu Tauri application: {err}");
+            return;
+        }
+    };
+
+    app.run(|handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            let state = handle.state::<AppState>();
+            state.audio.stop();
+            state.session.shutdown();
+            tauri::async_runtime::block_on(async {
+                state.wsl.shutdown().await;
+                state.ssh.shutdown().await;
+                state.vscode.shutdown().await;
+                state.sidecar.shutdown().await;
+            });
+        }
+    });
+}
+
+fn handle_main_drag_drop(app: &tauri::AppHandle, event: &DragDropEvent) {
+    match event {
+        DragDropEvent::Enter { .. } => {
+            let _ = app.emit_to("main", "pigu-drag-enter", json!({}));
+        }
+        DragDropEvent::Leave => {
+            let _ = app.emit_to("main", "pigu-drag-leave", json!({}));
+        }
+        DragDropEvent::Drop { paths, position } => {
+            let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+            if files.is_empty() {
+                let _ = app.emit_to("main", "pigu-drag-leave", json!({}));
+                return;
+            }
+            let state = app.state::<AppState>();
+            match state.session.authorize_picked_files(files) {
+                Ok((token, files_meta)) => {
+                    let _ = app.emit_to(
+                        "main",
+                        "pigu-file-drop",
+                        json!({
+                            "token": token,
+                            "files": files_meta,
+                            "x": position.x,
+                            "y": position.y,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    warn!("failed authorizing dropped files: {err}");
+                    let _ = app.emit_to("main", "pigu-drag-leave", json!({}));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_storage_db_path(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let base_dir = app.path().app_data_dir()?;
+    Ok(base_dir.join("pigu-tauri.db"))
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("info,pigu_desktop_tauri_lib=debug")
+    });
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}

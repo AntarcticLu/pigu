@@ -18,6 +18,18 @@ export function SessionReviewToggle(props: { onToggle: () => void; glyph?: (fill
   const { view } = useSessionLayout()
   const enabled = () => settings.notifications.agent()
 
+  const toggleNotifications = () => {
+    const next = !enabled()
+    settings.notifications.setAgent(next)
+    settings.notifications.setPermissions(next)
+    settings.notifications.setQuestions(next)
+    settings.notifications.setErrors(next)
+    settings.sounds.setAgentEnabled(next)
+    settings.sounds.setPermissionsEnabled(next)
+    settings.sounds.setQuestionsEnabled(next)
+    settings.sounds.setErrorsEnabled(next)
+  }
+
   return (
     <div class="flex items-center gap-1">
       <Tooltip
@@ -26,12 +38,12 @@ export function SessionReviewToggle(props: { onToggle: () => void; glyph?: (fill
         value={
           enabled()
             ? language.tr(
-                "会话通知：已开启（任务完成或需要关注时提醒，点击关闭）",
-                "Session notifications: On (alert when task completes or needs attention; click to turn off)",
+                "会话通知：已开启（任务完成、出错或需要关注时声音与系统弹窗提醒，点击关闭）",
+                "Session notifications: On (sound & system alerts when tasks finish, fail, or need attention; click to turn off)",
               )
             : language.tr(
-                "会话通知：已关闭（点击开启任务完成或需要关注时的提醒）",
-                "Session notifications: Off (click to turn on alerts when task completes or needs attention)",
+                "会话通知：已关闭（点击开启任务完成、出错或需要关注时的声音与系统弹窗提醒）",
+                "Session notifications: Off (click to turn on sound & system alerts when tasks finish, fail, or need attention)",
               )
         }
       >
@@ -42,7 +54,7 @@ export function SessionReviewToggle(props: { onToggle: () => void; glyph?: (fill
           size="large"
           class={enabled() ? "shrink-0 !text-v2-text-text-base" : "shrink-0 opacity-45"}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => settings.notifications.setAgent(!enabled())}
+          onClick={toggleNotifications}
           aria-label={
             enabled()
               ? language.tr("关闭会话通知", "Turn off session notifications")

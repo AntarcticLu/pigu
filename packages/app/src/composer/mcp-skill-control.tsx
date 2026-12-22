@@ -27,7 +27,7 @@ type McpPickerItem = {
   connected: boolean
 }
 
-export function ComposerMcpSkillControl(props: { model: ComposerModel }) {
+export function createComposerMcpSkillController(model: () => ComposerModel) {
   const dialog = useDialog()
   const data = useData()
   const server = useServer()
@@ -156,21 +156,33 @@ export function ComposerMcpSkillControl(props: { model: ComposerModel }) {
   const activeSkillCount = () =>
     skills().filter((skill) => scopeStore.isProjectSkillEnabled(directory(), skill)).length
 
+  const open = () => {
+    void dialog.show(
+      () => <DialogSessionMcpSkills directory={directory()} isLocal={isLocalServer()} />,
+      model().restoreFocus,
+    )
+  }
+
+  return {
+    activeMcpCount,
+    activeSkillCount,
+    open,
+  }
+}
+
+export function ComposerMcpSkillControl(props: { model: ComposerModel }) {
+  const mcpSkill = createComposerMcpSkillController(() => props.model)
+
   return (
-    <Tooltip placement="top" value={`MCP ${activeMcpCount()} · Skill ${activeSkillCount()}`}>
+    <Tooltip placement="top" value={`MCP ${mcpSkill.activeMcpCount()} · Skill ${mcpSkill.activeSkillCount()}`}>
       <Button
         data-action="composer-mcp-skill"
         variant="ghost-muted"
         size="normal"
         class="size-7 shrink-0 !p-0 ![font-weight:440]"
-        aria-label={`MCP ${activeMcpCount()} · Skill ${activeSkillCount()}`}
+        aria-label={`MCP ${mcpSkill.activeMcpCount()} · Skill ${mcpSkill.activeSkillCount()}`}
         onMouseDown={(event: MouseEvent) => event.preventDefault()}
-        onClick={() =>
-          void dialog.show(
-            () => <DialogSessionMcpSkills directory={directory()} isLocal={isLocalServer()} />,
-            props.model.restoreFocus,
-          )
-        }
+        onClick={mcpSkill.open}
       >
         <svg
           width="16"

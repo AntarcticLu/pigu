@@ -325,9 +325,12 @@ export default function SubagentPanelView(props: {
 
     for (const item of snapRuns) {
       if (merged.has(item.sessionID)) continue
+
       const remoteLive = item.serverKey ? remoteServerByKey(item.serverKey) : undefined
+
       const remoteStatus =
         remoteLive && item.serverKey ? remoteLive.data.session.status(item.sessionID) : undefined
+
       const status: Subagent.RunStatus = remoteStatus === "running" ? "running" : item.status
       merged.set(item.sessionID, {
         sessionID: item.sessionID,
@@ -580,12 +583,16 @@ export default function SubagentPanelView(props: {
     const submit = () => {
       const nextDir = draft().trim()
       dialog.close()
-      void updateRoleTarget({
+
+      const payload: Parameters<typeof updateRoleTarget>[0] = {
         agentID: role.id,
         serverKey: target.serverKey,
         serverName: targetHostLabel(target),
-        ...(nextDir ? { targetDirectory: nextDir } : {}),
-      })
+      }
+
+      if (nextDir) payload.targetDirectory = nextDir
+
+      void updateRoleTarget(payload)
     }
 
     void dialog.show(() => (
@@ -711,7 +718,7 @@ export default function SubagentPanelView(props: {
     >
       {/* Upper Section: Centered Main Agent + Dashed Boundary + Centered Subagents */}
       <div data-component="subagent-topology" class="flex shrink-0 flex-col items-center gap-3">
-        {/* Main Agent Block (no top-left icon, 3 rows: Supervisor / Model / Thinking) */}
+        {/* Leader Block (no top-left icon, 3 rows: Leader / Model / Thinking) */}
         <div data-component="subagent-supervisor-section" class="flex w-full justify-center">
           <button
             type="button"
@@ -882,6 +889,7 @@ export default function SubagentPanelView(props: {
               const targetServer = createMemo(() => remoteServerByKey(target()?.serverKey))
               const targetOnline = () => isTargetOnline(target())
               const showTargetControls = () => props.session.server.local || target() !== undefined
+
               const remoteProjects = createMemo(() => {
                 const srv = targetServer()
 
@@ -899,9 +907,11 @@ export default function SubagentPanelView(props: {
               })
 
               const parsed = createMemo(() => splitModelRef(role().projectModel))
+
               const effectiveBaseForVariants = createMemo(() =>
                 target() ? parsed().base : parsed().base || mainModelValue(),
               )
+
               const roleVariants = createMemo(() => variantsForModelRef(effectiveBaseForVariants(), target()))
               const selectedMeta = createMemo(() => modelMetaForRef(parsed().base, target()))
 
@@ -925,13 +935,7 @@ export default function SubagentPanelView(props: {
                 const currentRef = splitProviderModel(parsed().base)
                 const roleTarget = target()
 
-                builtin.layout.pickModel({
-                  ...(roleTarget
-                    ? {
-                        serverID: roleTarget.serverKey,
-                        ...(roleTarget.directory ? { directory: roleTarget.directory } : {}),
-                      }
-                    : {}),
+                const options: NonNullable<Parameters<typeof builtin.layout.pickModel>[0]> = {
                   current: currentRef
                     ? {
                         providerID: currentRef.providerID,
@@ -963,7 +967,19 @@ export default function SubagentPanelView(props: {
                     const keepVariant = currentVariant && nextVariants.includes(currentVariant)
                     void updateRoleModel(role().id, keepVariant ? `${nextBase}#${currentVariant}` : nextBase)
                   },
-                })
+                }
+
+                if (roleTarget) {
+                  builtin.layout.pickModel({
+                    ...options,
+                    serverID: roleTarget.serverKey,
+                    directory: roleTarget.directory,
+                  })
+
+                  return
+                }
+
+                builtin.layout.pickModel(options)
               }
 
               const handleVariantChange = (nextVariant: string) => {
@@ -990,12 +1006,18 @@ export default function SubagentPanelView(props: {
 
                 const chosen = remoteServerByKey(nextKey)
                 const sameServer = target()?.serverKey === nextKey
-                void updateRoleTarget({
+
+                const payload: Parameters<typeof updateRoleTarget>[0] = {
                   agentID: role().id,
                   serverKey: nextKey,
                   serverName: chosen?.name || target()?.serverName || nextKey,
-                  ...(sameServer && target()?.directory ? { targetDirectory: target()!.directory } : {}),
-                })
+                }
+
+                const existingDir = target()?.directory
+
+                if (sameServer && existingDir) payload.targetDirectory = existingDir
+
+                void updateRoleTarget(payload)
               }
 
               const handleDirectoryChange = (nextValue: string) => {
@@ -1004,12 +1026,16 @@ export default function SubagentPanelView(props: {
                 if (!currentTarget) return
 
                 const nextDir = nextValue === DEFAULT_DIRECTORY_VALUE ? "" : nextValue
-                void updateRoleTarget({
+
+                const payload: Parameters<typeof updateRoleTarget>[0] = {
                   agentID: role().id,
                   serverKey: currentTarget.serverKey,
                   serverName: targetHostLabel(currentTarget),
-                  ...(nextDir ? { targetDirectory: nextDir } : {}),
-                })
+                }
+
+                if (nextDir) payload.targetDirectory = nextDir
+
+                void updateRoleTarget(payload)
               }
 
               const directoryDisplayLabel = () => {

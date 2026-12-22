@@ -1,0 +1,16 @@
+//! Pure Rust Pigu core agent runtime: SSE event bus, agents, permissions, forms, and
+//! explicit single-step session execution engine.
+
+pub mod agent;
+pub mod bus;
+pub mod engine;
+pub mod error;
+pub mod form;
+pub mod permission;
+
+pub use agent::AgentRegistry;
+pub use bus::EventBus;
+pub use engine::{SessionEngine, SessionEngineConfig};
+pub use error::{CoreError, CoreResult};
+pub use form::FormBroker;
+pub use permission::PermissionBroker;

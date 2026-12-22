@@ -1,0 +1,32 @@
+[package]
+name = "pigu-tools"
+description = "Built-in agent tools, VS Code loopback bridge tools, and native Rust MCP stdio/HTTP client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+globset = { workspace = true }
+ignore = { workspace = true }
+pigu-providers = { workspace = true }
+pigu-pty = { workspace = true }
+pigu-schema = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
