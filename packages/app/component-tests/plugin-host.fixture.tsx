@@ -4,6 +4,7 @@ import { Menu } from "@opencode/ui/menu"
 import { Toast } from "@opencode/ui/toast"
 import {
   Panel,
+  type ActorApi,
   type Appearance,
   type App,
   type Keybinds,
@@ -17,6 +18,7 @@ import {
   type Plugin,
   type Storage,
   type StoreOptions,
+  type WorkspaceApi,
   type Workspaces,
 } from "@opencode/plugin/gui"
 import type { BuiltinLayout, BuiltinLocale } from "@opencode/plugin/gui/builtin"
@@ -40,6 +42,7 @@ import { Persist, persisted } from "@/runtime/persistence/storage"
 import { ServerScope } from "@/runtime/server/scope"
 import { PluginHostProvider, usePluginHost, type HostApiFactories, type PluginInput } from "../src/runtime/plugin/host"
 import { createHostApis } from "../src/runtime/plugin/host-apis"
+import { DEFAULT_LOCAL_ACTOR } from "../src/runtime/plugin/workspace-host"
 import type { Bridge, Entry } from "@opencode/plugin/gui/host"
 import { createRegion, RegionContent } from "../src/runtime/plugin/panels"
 import { createSessionScreenLayout } from "../src/session/screen-layout"
@@ -118,6 +121,27 @@ const servers: Servers = { list: () => [], get: () => undefined }
 
 const workspaces: Workspaces = { on: () => () => undefined }
 
+const workspaceApi: WorkspaceApi = {
+  active: () => undefined,
+  open() {},
+  openChat() {},
+  setContext() {},
+  removeContext() {},
+  context: () => [],
+  sendToChat: async () => {},
+  companionOpen: () => false,
+  toggleCompanion() {},
+  setBadge() {},
+}
+
+const actorApi: ActorApi = {
+  current: () => DEFAULT_LOCAL_ACTOR,
+  providers: () => [{ id: "local", title: "Local Space", authenticated: false }],
+  selectProvider: async () => {},
+  getToken: async () => null,
+  refresh: async () => {},
+}
+
 /** Every HostApi faked at its boundary, with the given storage; `ui` is the app's own components, which have none. */
 function fakeApis(storage: (plugin: string) => Storage): HostApiFactories {
   return {
@@ -128,6 +152,8 @@ function fakeApis(storage: (plugin: string) => Storage): HostApiFactories {
     keybinds: () => keybinds,
     servers: () => servers,
     workspaces: () => workspaces,
+    workspace: () => workspaceApi,
+    actor: () => actorApi,
     desktop: () => undefined,
     sessions: () => ({ list: () => [], current: () => undefined }),
     screen: () => ({ current: () => undefined }),
@@ -410,6 +436,20 @@ function standIn(overrides: Partial<Interface>): Interface {
     matches: () => false,
     servers: () => ["local"],
     server: () => undefined,
+    workspace: {
+      active: () => undefined,
+      open() {},
+      openChat() {},
+      sendToChat: async () => {},
+    },
+    actor: {
+      current: () => DEFAULT_LOCAL_ACTOR,
+      providers: () => [{ id: "local", title: "Local Space", authenticated: false }],
+      selectProvider: async () => {},
+      getToken: async () => null,
+      refresh: async () => {},
+      updateLocal: async () => {},
+    },
     ...overrides,
   }
 }

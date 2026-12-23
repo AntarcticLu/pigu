@@ -298,12 +298,7 @@ function installMicrophoneBridge() {
   const existingDevices = navigator.mediaDevices
   const originalGetUserMedia = existingDevices?.getUserMedia?.bind(existingDevices)
 
-  const bridgedGetUserMedia = async (constraints?: MediaStreamConstraints): Promise<MediaStream> => {
-    if (!constraints?.audio) {
-      if (originalGetUserMedia) return originalGetUserMedia(constraints)
-      throw new DOMException("Only audio capture is supported", "NotSupportedError")
-    }
-
+  const createNativeMicStream = async (): Promise<MediaStream> => {
     const queue: Float32Array[] = []
     let stopped = false
 
@@ -329,17 +324,16 @@ function installMicrophoneBridge() {
     })
 
     const onStop = new Set<() => void>()
-    const track = {
-      kind: "audio",
-      id: `pigu-native-mic-${Date.now()}`,
-      label: "System Microphone",
-      enabled: true,
-      muted: false,
-      readyState: "live",
-      stop() {
-        session.stop()
-      },
+    const audioCtx = new AudioContext({ sampleRate: info.sampleRate })
+    if (audioCtx.state === "suspended") {
+      void audioCtx.resume().catch(() => undefined)
     }
+    const destination = audioCtx.createMediaStreamDestination()
+    const driver = audioCtx.createConstantSource()
+    driver.offset.value = 0
+    const feeder = audioCtx.createScriptProcessor(1024, 1, 1)
+    const stream = destination.stream
+    const realTrack = stream.getAudioTracks()[0]
 
     const session: NativeMicSession = {
       sampleRate: info.sampleRate,
@@ -351,11 +345,16 @@ function installMicrophoneBridge() {
         if (session.stopped) return
         session.stopped = true
         stopped = true
-        track.readyState = "ended"
         activeMicSessions.delete(session)
         unlistenChunk()
         unlistenError()
         queue.length = 0
+        feeder.onaudioprocess = null
+        driver.stop()
+        driver.disconnect()
+        feeder.disconnect()
+        destination.disconnect()
+        void audioCtx.close().catch(() => undefined)
         for (const teardown of onStop) {
           teardown()
         }
@@ -364,13 +363,49 @@ function installMicrophoneBridge() {
       },
     }
 
-    activeMicSessions.add(session)
+    feeder.onaudioprocess = (event) => {
+      const output = event.outputBuffer.getChannelData(0)
+      if (realTrack && !realTrack.enabled) {
+        output.fill(0)
+        return
+      }
+      fillMicOutput(session, output, audioCtx.sampleRate)
+    }
 
-    const stream = new MediaStream()
-    Object.defineProperty(stream, "getTracks", { value: () => [track] })
-    Object.defineProperty(stream, "getAudioTracks", { value: () => [track] })
+    driver.connect(feeder)
+    feeder.connect(destination)
+    driver.start()
+
+    if (realTrack) {
+      const originalStop = realTrack.stop.bind(realTrack)
+      realTrack.stop = () => {
+        session.stop()
+        originalStop()
+      }
+    }
+
+    activeMicSessions.add(session)
     nativeMicSessions.set(stream, session)
     return stream
+  }
+
+  const bridgedGetUserMedia = async (constraints?: MediaStreamConstraints): Promise<MediaStream> => {
+    // Prefer native browser getUserMedia when available (e.g. Windows WebView2 / localhost dev)
+    // so hardware AEC, noise suppression, and camera work natively.
+    if (originalGetUserMedia) {
+      const nativeStream = await originalGetUserMedia(constraints).catch(() => undefined)
+      if (nativeStream) return nativeStream
+    }
+
+    if (!constraints?.audio || constraints.video) {
+      if (originalGetUserMedia) return originalGetUserMedia(constraints)
+      throw new DOMException(
+        "Camera capture on macOS requires a secure-origin media surface (ctx.desktop.media.openSurface)",
+        "NotSupportedError",
+      )
+    }
+
+    return createNativeMicStream()
   }
 
   const target = existingDevices ?? ({} as MediaDevices)

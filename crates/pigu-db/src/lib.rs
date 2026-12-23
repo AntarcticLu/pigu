@@ -11,4 +11,4 @@ pub use error::{DbError, DbResult};
 pub use migrate::{MigrationOutcome, OpenOptions};
 pub use paths::PiguPaths;
 pub use session_store::{EnqueueInboxOutcome, SessionListFilter, StoredCredential};
-pub use store::{DbStats, ExternalSessionUpsert, PiguDb, ProjectUpsert};
+pub use store::{DbStats, ExternalRepairReport, ExternalSessionUpsert, PiguDb, ProjectUpsert};

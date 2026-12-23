@@ -13,7 +13,7 @@ use pigu_pty::git::{DiffOptions, vcs_diff};
 use pigu_schema::api::{ApiErrorBody, LocationResponse, RpcCallInput, RpcCallOutput};
 use pigu_schema::event::event_types;
 use pigu_schema::session::{InboxDelivery, SessionPromptInput};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -194,14 +194,90 @@ fn builtin_plugins() -> Vec<Value> {
         .collect()
 }
 
-/// `GET /api/plugin`: active native Rust plugins.
+fn discover_external_plugins(state: &PiguServerState) -> Vec<Value> {
+    let mut roots = Vec::new();
+    if let Some(override_dir) = std::env::var_os("PIGU_PLUGINS_DIR")
+        && !override_dir.is_empty()
+    {
+        roots.push(std::path::PathBuf::from(override_dir));
+    }
+    roots.push(state.config().config_dir.join("plugins"));
+    roots.push(
+        state
+            .config()
+            .home_dir
+            .join(".config")
+            .join("opencode")
+            .join("plugins"),
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let Some(manifest_path) = ["plugin.json", "manifest.json"]
+                .into_iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    dir.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            let Some(id) = id else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let has_mcp = parsed.get("mcp").is_some_and(|v| !v.is_null());
+            out.push(json!({
+                "id": id,
+                "source": { "type": "local", "path": dir.display().to_string() },
+                "features": { "gui": true, "server": has_mcp },
+                "state": { "status": "active" },
+            }));
+        }
+    }
+    out
+}
+
+/// `GET /api/plugin`: active native Rust plugins plus discovered local external GUI plugins.
 pub async fn plugin_list(
     State(state): State<PiguServerState>,
     headers: HeaderMap,
     uri: Uri,
 ) -> HandlerResult<impl IntoResponse> {
     let dir = resolve_dir(&state, &uri, &headers);
-    Ok(Json(LocationResponse::new(dir, builtin_plugins())))
+    let mut plugins = builtin_plugins();
+    plugins.extend(discover_external_plugins(&state));
+    Ok(Json(LocationResponse::new(dir, plugins)))
 }
 
 /// `POST /api/plugin/check`: returns active plugin status snapshot.
@@ -211,7 +287,9 @@ pub async fn plugin_check(
     uri: Uri,
 ) -> HandlerResult<impl IntoResponse> {
     let dir = resolve_dir(&state, &uri, &headers);
-    Ok(Json(LocationResponse::new(dir, builtin_plugins())))
+    let mut plugins = builtin_plugins();
+    plugins.extend(discover_external_plugins(&state));
+    Ok(Json(LocationResponse::new(dir, plugins)))
 }
 
 /// `GET /api/experimental/usage/limits`: returns `null` (pure local/BYOK Pigu mode).
@@ -840,4 +918,208 @@ pub async fn session_move(
     }
     let _ = db.move_session_directory(&session_id, target)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ============================================================================
+// 5. Unified Account & Space Identity (`GET /api/actor`, `PUT /api/actor`)
+// ============================================================================
+
+const ACTOR_KV_KEY: &str = "pigu:active_actor";
+
+/// Sanitized active user and space identity returned by `GET /api/actor`.
+///
+/// Secrets and OAuth/API tokens are never stored in or returned by this structure.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveActor {
+    /// Stable actor ID (`"local"` in offline local mode).
+    pub id: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional email or handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Optional avatar URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Active provider identifier (`"local"` or external plugin `AuthProvider` ID).
+    pub provider_id: String,
+    /// Human-readable provider display name.
+    pub provider_name: String,
+    /// Active workspace / tenant space ID.
+    pub workspace_id: String,
+    /// Human-readable active space name.
+    pub workspace_name: String,
+    /// Role labels in the active space.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Whether signed in to an external provider.
+    pub authenticated: bool,
+    /// `"local"` or `"cloud"`.
+    pub mode: String,
+}
+
+impl Default for ActiveActor {
+    fn default() -> Self {
+        Self {
+            id: "local".to_owned(),
+            display_name: "Local User".to_owned(),
+            email: None,
+            avatar_url: None,
+            provider_id: "local".to_owned(),
+            provider_name: "Local Space".to_owned(),
+            workspace_id: "local".to_owned(),
+            workspace_name: "Local Space (Offline)".to_owned(),
+            roles: vec!["owner".to_owned()],
+            authenticated: false,
+            mode: "local".to_owned(),
+        }
+    }
+}
+
+/// Request payload for `PUT /api/actor`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateActorPayload {
+    /// Optional actor ID override.
+    pub id: Option<String>,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// Optional email (pass empty string to clear).
+    pub email: Option<String>,
+    /// Optional avatar URL (pass empty string to clear).
+    pub avatar_url: Option<String>,
+    /// Optional provider ID.
+    pub provider_id: Option<String>,
+    /// Optional provider display name.
+    pub provider_name: Option<String>,
+    /// Optional active space ID.
+    pub workspace_id: Option<String>,
+    /// Optional active space display name.
+    pub workspace_name: Option<String>,
+    /// Optional role labels.
+    pub roles: Option<Vec<String>>,
+    /// Optional authenticated flag.
+    pub authenticated: Option<bool>,
+    /// Optional operating mode (`"local"` or `"cloud"`).
+    pub mode: Option<String>,
+}
+
+fn load_active_actor(state: &PiguServerState) -> ActiveActor {
+    state
+        .db()
+        .and_then(|db| db.kv_get(ACTOR_KV_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<ActiveActor>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_actor(actor: ActiveActor) -> ActiveActor {
+    let provider_id = non_empty_or(&actor.provider_id, "local");
+    let provider_fallback = if provider_id == "local" {
+        "Local Space"
+    } else {
+        provider_id.as_str()
+    };
+    let roles = if actor.roles.is_empty() {
+        vec!["owner".to_owned()]
+    } else {
+        actor.roles
+    };
+    ActiveActor {
+        id: non_empty_or(&actor.id, "local"),
+        display_name: non_empty_or(&actor.display_name, "Local User"),
+        email: actor
+            .email
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        avatar_url: actor
+            .avatar_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        provider_name: non_empty_or(&actor.provider_name, provider_fallback),
+        provider_id,
+        workspace_id: non_empty_or(&actor.workspace_id, "local"),
+        workspace_name: non_empty_or(&actor.workspace_name, "Local Space (Offline)"),
+        roles,
+        authenticated: actor.authenticated,
+        mode: if actor.mode.eq_ignore_ascii_case("cloud") {
+            "cloud".to_owned()
+        } else {
+            "local".to_owned()
+        },
+    }
+}
+
+/// `GET /api/actor`: returns the sanitized current actor and active space identity.
+pub async fn actor_get(State(state): State<PiguServerState>) -> HandlerResult<impl IntoResponse> {
+    Ok(Json(sanitize_actor(load_active_actor(&state))))
+}
+
+/// `PUT /api/actor`: updates the persisted sanitized actor and active space metadata.
+pub async fn actor_update(
+    State(state): State<PiguServerState>,
+    Json(payload): Json<UpdateActorPayload>,
+) -> HandlerResult<impl IntoResponse> {
+    let db = state
+        .db()
+        .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
+
+    let mut actor = load_active_actor(&state);
+    if let Some(id) = payload.id {
+        actor.id = id;
+    }
+    if let Some(display_name) = payload.display_name {
+        actor.display_name = display_name;
+    }
+    if let Some(email) = payload.email {
+        actor.email = if email.trim().is_empty() {
+            None
+        } else {
+            Some(email)
+        };
+    }
+    if let Some(avatar_url) = payload.avatar_url {
+        actor.avatar_url = if avatar_url.trim().is_empty() {
+            None
+        } else {
+            Some(avatar_url)
+        };
+    }
+    if let Some(provider_id) = payload.provider_id {
+        actor.provider_id = provider_id;
+    }
+    if let Some(provider_name) = payload.provider_name {
+        actor.provider_name = provider_name;
+    }
+    if let Some(workspace_id) = payload.workspace_id {
+        actor.workspace_id = workspace_id;
+    }
+    if let Some(workspace_name) = payload.workspace_name {
+        actor.workspace_name = workspace_name;
+    }
+    if let Some(roles) = payload.roles {
+        actor.roles = roles;
+    }
+    if let Some(authenticated) = payload.authenticated {
+        actor.authenticated = authenticated;
+    }
+    if let Some(mode) = payload.mode {
+        actor.mode = mode;
+    }
+
+    let sanitized = sanitize_actor(actor);
+    let encoded = serde_json::to_string(&sanitized)
+        .map_err(|e| ApiError::unavailable("pigu-actor", e.to_string()))?;
+    db.kv_set(ACTOR_KV_KEY, &encoded)?;
+
+    Ok(Json(sanitized))
 }

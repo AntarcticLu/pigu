@@ -1,16 +1,19 @@
 //! Shared state and configuration for `pigu-server`.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use pigu_core::{SessionEngine, SessionEngineConfig};
 use pigu_db::{ExternalSessionUpsert, OpenOptions, PiguDb, PiguPaths};
 use pigu_mobile::{MobileManager, MobileManagerConfig};
 use pigu_providers::ProviderRegistry;
-use pigu_pty::external::sync_external_sessions_with;
+use pigu_pty::external::discover_external_sessions;
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
 use pigu_pty::pty::{PtyManager, TicketStore};
 use pigu_pty::skill::SkillDiscoveryConfig;
+use pigu_schema::session::ExternalSyncReport;
 use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
 use pigu_tools::McpManager;
 use tracing::{info, warn};
@@ -292,24 +295,9 @@ impl PiguServerState {
             return;
         };
         let home_dir = self.inner.config.home_dir.clone();
+        let legacy_db = PiguPaths::resolve().legacy_db_path;
         tokio::task::spawn_blocking(move || {
-            let outcome = sync_external_sessions_with(&home_dir, |summary| {
-                db.upsert_external_session(&ExternalSessionUpsert {
-                    id: summary.id.clone(),
-                    source: summary.source.as_str().to_owned(),
-                    external_id: summary.external_id.clone(),
-                    directory: summary.cwd.clone(),
-                    title: summary.title.clone(),
-                    model: summary.model.clone(),
-                    created_at: summary.created_at,
-                    updated_at: summary.updated_at,
-                    synced_file_size: summary.file_size,
-                    synced_mtime_ms: summary.updated_at,
-                    file_path: summary.file_path.clone(),
-                })
-                .map_err(|e| e.to_string())
-            });
-            match outcome {
+            match run_external_sync_and_repair(&db, &home_dir, legacy_db.as_deref()) {
                 Ok(report) => {
                     info!(
                         discovered = report.discovered,
@@ -341,4 +329,61 @@ impl PiguServerState {
         }
         self.inner.pty.shutdown_all();
     }
+}
+
+/// Discovers local external CLI sessions, skips Pigu-owned child rollouts, upserts canonical
+/// metadata + messages into `db`, and heals any rows previously damaged by `v1.2.0`.
+pub fn run_external_sync_and_repair(
+    db: &PiguDb,
+    home_dir: &Path,
+    legacy_db_path: Option<&Path>,
+) -> pigu_pty::HostResult<ExternalSyncReport> {
+    let started = Instant::now();
+    let discovered = discover_external_sessions(home_dir)?;
+    let (owned_ids, owned_paths) = db.list_owned_external_child_refs().unwrap_or_default();
+
+    let mut valid_ids = HashSet::with_capacity(discovered.len());
+    let mut upserted = 0_usize;
+    let mut skipped = 0_usize;
+
+    for summary in &discovered {
+        if owned_ids.contains(&summary.id)
+            || (!summary.file_path.is_empty() && owned_paths.contains(&summary.file_path))
+        {
+            skipped += 1;
+            continue;
+        }
+        valid_ids.insert(summary.id.clone());
+        let payload = ExternalSessionUpsert::from_summary(summary);
+        match db.upsert_external_session(&payload) {
+            Ok(true) => upserted += 1,
+            Ok(false) | Err(_) => skipped += 1,
+        }
+    }
+
+    match db.repair_v120_corrupted_external_sessions(&valid_ids, legacy_db_path) {
+        Ok(repair)
+            if repair.deleted_ghosts > 0
+                || repair.repaired_rows > 0
+                || repair.cleaned_projects > 0 =>
+        {
+            info!(
+                deleted_ghosts = repair.deleted_ghosts,
+                repaired_rows = repair.repaired_rows,
+                cleaned_projects = repair.cleaned_projects,
+                "healed v1.2.0 corrupted external session rows"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "v1.2.0 external session self-healing pass encountered an error");
+        }
+    }
+
+    Ok(ExternalSyncReport {
+        discovered: discovered.len(),
+        upserted,
+        skipped,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
 }

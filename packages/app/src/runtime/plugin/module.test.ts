@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Command, type Registry } from "@opencode/plugin/gui"
+import { AuthProvider, Command, InlineCard, Workspace, type Registry } from "@opencode/plugin/gui"
 import { pluginDefinition } from "./module"
 
 // One `./gui-experimental` bundle for both processes, as a bundler emits it: requires hoisted to module scope,
@@ -53,5 +53,27 @@ describe("plugin GUIs in a window", () => {
 
     expect(definition.id).toBe("acme")
     await expect(definition.windowEntry?.()).rejects.toThrow("left-pad")
+  })
+
+  test("external bundles requiring @pigu/plugin/gui share Workspace, InlineCard, and AuthProvider tokens", async () => {
+    const piguBundle = `
+      const sdk = require("@pigu/plugin/gui")
+      exports.default = sdk.Plugin.define({
+        setup(ctx) {
+          ctx.add(sdk.Workspace, { id: "main", title: "Demo Canvas", renderMain: () => null })
+          ctx.add(sdk.InlineCard, { id: "card", kinds: ["demo-card"], render: () => null })
+          ctx.add(sdk.AuthProvider, { id: "demo-sso", title: "Demo SSO", actor: () => undefined, signIn() {} })
+        },
+      })
+    `
+    const definition = await pluginDefinition("acme.demo", piguBundle)
+    const entry = await definition.windowEntry?.()
+    const added: { readonly registry: Registry<unknown>; readonly item: unknown }[] = []
+
+    entry?.default({
+      add: (registry: Registry<unknown>, item: unknown) => void added.push({ registry, item }),
+    } as never)
+
+    expect(added.map((entry) => entry.registry)).toEqual([Workspace, InlineCard, AuthProvider])
   })
 })

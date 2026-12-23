@@ -363,6 +363,14 @@ export interface Installed {
   readonly builtin: boolean
   /** The user has it enabled. */
   readonly enabled: boolean
+  /** Optional human-readable display name from `plugin.json`. */
+  readonly name?: string
+  /** Optional semantic version string from `plugin.json`. */
+  readonly version?: string
+  /** Optional short summary from `plugin.json`. */
+  readonly description?: string
+  /** Optional remote manifest URL recorded for one-click updates. */
+  readonly manifestUrl?: string
   /** Why its main entry failed, if it did. */
   readonly error?: string
   /** A plugin from the config with a server part, which this row's switch leaves running. */

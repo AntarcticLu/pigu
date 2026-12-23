@@ -1146,6 +1146,539 @@ export interface Desktop {
    * ```
    */
   pick(options?: PickOptions): Promise<readonly string[]>
+  /** Cross-platform native screen and window capture for real-time sharing and previews. */
+  readonly capture?: DesktopCapture
+  /** Transparent always-on-top click-through desktop overlay windows for annotations and floating HUDs. */
+  readonly overlay?: DesktopOverlay
+  /** Host media capabilities and isolated secure-origin (`http://127.0.0.1`) child WebView surfaces. */
+  readonly media?: DesktopMedia
+  /** Generic RFC 8252 loopback OAuth 2.0 + PKCE callback helper for browser-delegated sign-in flows. */
+  readonly auth?: DesktopAuth
+  /** Sandboxed local recording bundle writer for streaming media chunks, snapshots, and manifests. */
+  readonly recording?: DesktopRecording
+  /** Native OS Keychain / Credential Manager / Secret Service storage isolated to this plugin. */
+  readonly secrets?: DesktopSecrets
+  /** Cross-platform OS Dock / Taskbar unread badge controller aggregated across plugins. */
+  readonly badge?: DesktopBadge
+}
+
+/** Whether a capture source represents a physical display or an application window. */
+export type DesktopCaptureSourceKind = "screen" | "window"
+
+/** A display or window source returned by `DesktopCapture.listSources`. */
+export interface DesktopCaptureSource {
+  /** Stable capture identifier (`screen:<id>` or `window:<id>`). */
+  readonly id: string
+  /** Source kind (`"screen"` or `"window"`). */
+  readonly kind: DesktopCaptureSourceKind
+  /** Display name or window title. */
+  readonly name: string
+  /** Owning application name when `kind` is `"window"`. */
+  readonly appName?: string
+  /** OS display identifier when `kind` is `"screen"`. */
+  readonly displayId?: string
+  /** Zero-based display index when `kind` is `"screen"`. */
+  readonly screenIndex?: number
+  /** Left coordinate in display space. */
+  readonly x: number
+  /** Top coordinate in display space. */
+  readonly y: number
+  /** Source width. */
+  readonly width: number
+  /** Source height. */
+  readonly height: number
+  /** Display scale factor (e.g. `2` on Retina displays). */
+  readonly scaleFactor: number
+  /** Whether this monitor is the primary display (screens only). */
+  readonly isPrimary?: boolean
+  /** Optional JPEG data URL preview thumbnail. */
+  readonly thumbnailDataUrl?: string
+}
+
+/** Options accepted by `DesktopCapture.listSources`. */
+export interface DesktopCaptureListOptions {
+  /** Source kinds to enumerate. Defaults to both `"screen"` and `"window"`. */
+  readonly types?: readonly DesktopCaptureSourceKind[]
+  /** Maximum thumbnail width in pixels (`0` disables thumbnails). Defaults to `320`. */
+  readonly thumbnailWidth?: number
+}
+
+/** Options accepted by `DesktopCapture.startSession` and `DesktopCapture.startStream`. */
+export interface DesktopCaptureStreamOptions {
+  /** Target source identifier returned by `listSources` (e.g. `"screen:1"` or `"window:42"`). */
+  readonly sourceId: string
+  /** Target frames per second (clamped to `1..=30`). Defaults to `15`. */
+  readonly fps?: number
+  /** Maximum output frame width in pixels (clamped to `320..=2560`). Defaults to `1600`. */
+  readonly maxWidth?: number
+  /** JPEG frame quality (`30..=95`). Defaults to `78`. */
+  readonly quality?: number
+  /** Whether to draw the OS cursor into captured screen frames. Defaults to `true`. */
+  readonly includeCursor?: boolean
+}
+
+/** Metadata for a running native screen/window capture stream session. */
+export interface DesktopCaptureSession {
+  /** Unique native session identifier. */
+  readonly sessionId: string
+  /** Authenticated loopback WebSocket URL streaming binary JPEG frames. */
+  readonly wsUrl: string
+  /** Source identifier being captured. */
+  readonly sourceId: string
+  /** Negotiated output frame width in pixels. */
+  readonly width: number
+  /** Negotiated output frame height in pixels. */
+  readonly height: number
+  /** Negotiated capture frame rate. */
+  readonly fps: number
+}
+
+/** A WebRTC-compatible `MediaStream` backed by a native Rust screen/window capture session. */
+export interface DesktopCaptureStream {
+  /** Underlying native session metadata. */
+  readonly session: DesktopCaptureSession
+  /** Live `MediaStream` whose video track can be rendered or published over WebRTC. */
+  readonly stream: MediaStream
+  /** Stops the video track, closes the loopback socket, and releases OS screen capture. */
+  stop(): Promise<void>
+}
+
+/** Cross-platform native screen and window enumeration and streaming API. */
+export interface DesktopCapture {
+  /**
+   * Lists available displays and application windows with optional preview thumbnails.
+   *
+   * @param options - Optional source kind filters and thumbnail width.
+   */
+  listSources(options?: DesktopCaptureListOptions): Promise<readonly DesktopCaptureSource[]>
+  /**
+   * Starts a native capture session streaming binary JPEG frames over a loopback WebSocket.
+   *
+   * @param options - Target source identifier and encoding parameters.
+   */
+  startSession(options: DesktopCaptureStreamOptions): Promise<DesktopCaptureSession>
+  /**
+   * Stops a running native capture session and releases system resources.
+   *
+   * @param sessionId - Session identifier returned by `startSession`.
+   */
+  stopSession(sessionId: string): Promise<void>
+  /**
+   * Starts a native capture session and wraps it into a standard WebRTC-compatible `MediaStream`.
+   * Stopping the returned stream's video track automatically stops the underlying capture session.
+   *
+   * @param options - Target source identifier and stream parameters.
+   */
+  startStream(options: DesktopCaptureStreamOptions): Promise<DesktopCaptureStream>
+}
+
+/** Logical geometry of a host display returned by `DesktopOverlay.listDisplays`. */
+export interface DesktopDisplayInfo {
+  /** Stable host display identifier (e.g. `"display:0"`). */
+  readonly id: string
+  /** Human-readable display name. */
+  readonly name: string
+  /** Zero-based display index. */
+  readonly screenIndex: number
+  /** Left coordinate in logical window points. */
+  readonly x: number
+  /** Top coordinate in logical window points. */
+  readonly y: number
+  /** Width in logical window points. */
+  readonly width: number
+  /** Height in logical window points. */
+  readonly height: number
+  /** Display DPI scale factor. */
+  readonly scaleFactor: number
+  /** Whether this display is the OS primary monitor. */
+  readonly isPrimary: boolean
+}
+
+/** Options for opening a transparent always-on-top desktop overlay window. */
+export interface DesktopOverlayOptions {
+  /** Self-contained HTML rendered inside the overlay window; `window.piguOverlay` is injected automatically. */
+  readonly html: string
+  /** Optional target display identifier from `listDisplays`. */
+  readonly displayId?: string
+  /** Optional zero-based display index fallback when `displayId` is omitted. */
+  readonly screenIndex?: number
+  /** Whether mouse events pass through to underlying windows initially. Defaults to `true`. */
+  readonly ignoreMouse?: boolean
+  /** Keeps the overlay above other windows. Defaults to `true`. */
+  readonly alwaysOnTop?: boolean
+  /** Shows the overlay across all virtual desktops/Spaces on macOS. Defaults to `true`. */
+  readonly visibleOnAllWorkspaces?: boolean
+  /** Optional accessibility window title. */
+  readonly title?: string
+}
+
+/** Live handle to an open transparent desktop overlay window. */
+export interface DesktopOverlayHandle {
+  /** Unique overlay identifier. */
+  readonly id: string
+  /** Target display identifier. */
+  readonly displayId: string
+  /** Target display index. */
+  readonly screenIndex: number
+  /** Logical X origin of the overlay window. */
+  readonly x: number
+  /** Logical Y origin of the overlay window. */
+  readonly y: number
+  /** Logical width of the overlay window. */
+  readonly width: number
+  /** Logical height of the overlay window. */
+  readonly height: number
+  /** Display DPI scale factor. */
+  readonly scaleFactor: number
+  /**
+   * Toggles whether pointer events pass through the overlay window to underlying apps.
+   *
+   * @param ignore - `true` for click-through, `false` to receive pointer input (e.g. drawing).
+   */
+  setIgnoreMouse(ignore: boolean): Promise<void>
+  /**
+   * Moves and resizes the overlay to cover a different display.
+   *
+   * @param target - Target display identifier or zero-based screen index.
+   */
+  setDisplay(target: {
+    /** Optional target display identifier from `listDisplays`. */
+    readonly displayId?: string
+    /** Optional zero-based screen index fallback when `displayId` is omitted. */
+    readonly screenIndex?: number
+  }): Promise<DesktopDisplayInfo>
+  /**
+   * Sends a JSON-serializable payload to the overlay window (`window.piguOverlay.onMessage`).
+   *
+   * @param payload - Arbitrary JSON payload.
+   * @returns Whether the overlay's live WebSocket was connected and accepted the message.
+   */
+  send(payload: unknown): Promise<boolean>
+  /**
+   * Subscribes to messages sent from the overlay window via `window.piguOverlay.send(...)`.
+   *
+   * @param listener - Callback invoked for each incoming payload.
+   * @returns Unsubscribe function.
+   */
+  onMessage(listener: (payload: unknown) => void): () => void
+  /**
+   * Subscribes to the overlay window closing.
+   *
+   * @param listener - Callback invoked once the overlay window is destroyed.
+   * @returns Unsubscribe function.
+   */
+  onClose(listener: () => void): () => void
+  /** Closes the overlay window and releases its bridge resources. */
+  close(): Promise<void>
+}
+
+/** Transparent always-on-top desktop overlay window manager for plugins. */
+export interface DesktopOverlay {
+  /** Lists all connected host displays with their logical bounds. */
+  listDisplays(): Promise<readonly DesktopDisplayInfo[]>
+  /**
+   * Opens a frameless transparent overlay window over the selected display.
+   *
+   * @param options - Overlay HTML, target display, and click-through behavior.
+   */
+  open(options: DesktopOverlayOptions): Promise<DesktopOverlayHandle>
+}
+
+/** Reported host media capabilities on the current OS and WebView engine. */
+export interface DesktopMediaCapabilities {
+  /** Host operating system. */
+  readonly os: OS
+  /** Whether the main window directly supports native `navigator.mediaDevices.getUserMedia`. */
+  readonly nativeGetUserMedia: boolean
+  /** Whether the main window directly supports native `navigator.mediaDevices.getDisplayMedia`. */
+  readonly nativeGetDisplayMedia: boolean
+  /** Whether Pigu's native OS microphone bridge is active as a `MediaStream` fallback. */
+  readonly nativeMicBridge: boolean
+  /** Whether `ctx.desktop.capture` supports native OS screen/window capture. */
+  readonly nativeScreenCapture: boolean
+  /** Whether `ctx.desktop.overlay` supports transparent click-through overlay windows. */
+  readonly nativeOverlay: boolean
+  /** Whether `ctx.desktop.media.openSurface` can mount secure-origin `http://127.0.0.1` child webviews. */
+  readonly secureMediaSurface: boolean
+}
+
+/** Logical bounding rectangle for a native child media surface inside the main window. */
+export interface DesktopSurfaceBounds {
+  /** Left offset in logical window points. */
+  readonly x: number
+  /** Top offset in logical window points. */
+  readonly y: number
+  /** Width in logical window points. */
+  readonly width: number
+  /** Height in logical window points. */
+  readonly height: number
+}
+
+/** Visibility and geometry update for a secure-origin media surface. */
+export interface DesktopSurfaceLayout {
+  /** Whether the host container slot is currently visible. */
+  readonly visible: boolean
+  /** Measured bounds of the slot in logical window coordinates. */
+  readonly bounds?: DesktopSurfaceBounds
+}
+
+/** Options for opening an isolated secure-origin (`http://127.0.0.1` or `https://`) child WebView surface. */
+export interface DesktopMediaSurfaceOptions {
+  /** Self-contained HTML served from `http://127.0.0.1` with `window.piguSurface` injected automatically. */
+  readonly html?: string
+  /** Alternative `https://` or loopback `http://127.0.0.1` URL to load directly. */
+  readonly url?: string
+  /** Optional initial layout geometry in logical window coordinates. */
+  readonly layout?: DesktopSurfaceLayout
+  /** Whether to show the surface immediately once laid out. Defaults to `false`. */
+  readonly shown?: boolean
+}
+
+/** Live handle to an isolated secure-origin child WebView surface. */
+export interface DesktopMediaSurfaceHandle {
+  /** Unique surface identifier. */
+  readonly id: string
+  /** Native child WebView embed identifier. */
+  readonly embedId: string
+  /** Secure origin the surface runs under (e.g. `"http://127.0.0.1:54321"`). */
+  readonly origin: string
+  /** Authenticated loopback WebSocket URL when created from `html`. */
+  readonly wsUrl?: string
+  /**
+   * Updates the child WebView's visibility and logical window bounds.
+   *
+   * @param layout - Updated layout geometry, or `null` to hide.
+   */
+  setLayout(layout: DesktopSurfaceLayout | null): Promise<void>
+  /**
+   * Sets whether the surface wants to be shown when laid out.
+   *
+   * @param shown - Visibility flag.
+   */
+  setShown(shown: boolean): Promise<void>
+  /**
+   * Sends a JSON-serializable payload to the surface (`window.piguSurface.onMessage`).
+   *
+   * @param payload - Arbitrary JSON payload.
+   * @returns Whether the surface WebSocket was connected and accepted the message.
+   */
+  send(payload: unknown): Promise<boolean>
+  /**
+   * Subscribes to messages sent from the surface via `window.piguSurface.send(...)`.
+   *
+   * @param listener - Callback invoked for each incoming payload.
+   * @returns Unsubscribe function.
+   */
+  onMessage(listener: (payload: unknown) => void): () => void
+  /** Destroys the child WebView surface and cleans up its loopback bridge. */
+  close(): Promise<void>
+}
+
+/** Host media capability discovery and secure-origin child WebView surface API. */
+export interface DesktopMedia {
+  /** Reports which native media, capture, overlay, and secure-surface features are available on this host. */
+  capabilities(): Promise<DesktopMediaCapabilities>
+  /**
+   * Opens an isolated secure-origin child WebView surface (with full `getUserMedia` camera & hardware AEC on macOS).
+   *
+   * @param options - Surface HTML or URL and optional initial layout.
+   */
+  openSurface(options: DesktopMediaSurfaceOptions): Promise<DesktopMediaSurfaceHandle>
+}
+
+/** Options for `DesktopAuth.startOAuthLoopback`. */
+export interface DesktopOAuthLoopbackOptions {
+  /** Milliseconds before the pending loopback callback expires. Defaults to 180000 (3 minutes). */
+  readonly timeoutMs?: number
+}
+
+/** Callback payload delivered when the system browser redirects to the loopback OAuth endpoint. */
+export interface DesktopOAuthCallbackResult {
+  /** Single-use authorization code returned by the identity provider, if approved. */
+  readonly code?: string
+  /** OAuth `state` parameter echoed by the identity provider. */
+  readonly state: string
+  /** OAuth error code when authorization was denied, cancelled, or timed out. */
+  readonly error?: string
+  /** Optional human-readable description accompanying `error`. */
+  readonly errorDescription?: string
+  /** True when the loopback flow expired before any browser redirect arrived. */
+  readonly timedOut?: boolean
+}
+
+/** Active single-use RFC 8252 loopback OAuth 2.0 + PKCE session created by `DesktopAuth.startOAuthLoopback`. */
+export interface DesktopOAuthLoopbackFlow {
+  /** Unique flow identifier matching `state`. */
+  readonly flowId: string
+  /** Local loopback redirect URI (`http://127.0.0.1:<port>/oauth/callback`) to pass as `redirect_uri`. */
+  readonly redirectUri: string
+  /** High-entropy random `state` token bound to this loopback listener. */
+  readonly state: string
+  /** High-entropy PKCE `code_verifier` to send during token exchange. */
+  readonly codeVerifier: string
+  /** Base64url-encoded SHA-256 PKCE `code_challenge` to send on the authorization URL. */
+  readonly codeChallenge: string
+  /** PKCE challenge method; always `"S256"`. */
+  readonly codeChallengeMethod: "S256"
+  /** Resolves once the browser redirects to `redirectUri` or the flow times out / is cancelled. */
+  waitForCallback(): Promise<DesktopOAuthCallbackResult>
+  /** Cancels the pending loopback listener and frees its slot immediately. */
+  cancel(): Promise<void>
+}
+
+/** Generic RFC 8252 loopback OAuth 2.0 + PKCE helper exposed on `Desktop.auth`. */
+export interface DesktopAuth {
+  /**
+   * Starts a single-use `http://127.0.0.1:<port>/oauth/callback` listener and generates CSPRNG `state` and PKCE
+   * (`S256`) parameters in the native desktop host.
+   *
+   * @param options - Optional timeout settings.
+   */
+  startOAuthLoopback(options?: DesktopOAuthLoopbackOptions): Promise<DesktopOAuthLoopbackFlow>
+}
+
+/** Options for `DesktopRecording.startSession`. */
+export interface DesktopRecordingStartOptions {
+  /** Safe relative root directory under the user's home folder (e.g. `"PiguMeet/Recordings"`). */
+  readonly rootDir?: string
+  /** Base folder name for this bundle; numeric suffixes are added automatically on collision. */
+  readonly folderName: string
+  /** Optional safe single-segment subdirectories to create inside the bundle (e.g. `["snapshots", "audio_segments"]`). */
+  readonly subdirs?: readonly string[]
+  /** Optional initial UTF-8 text files (such as a draft `"manifest.json"`) to write immediately. */
+  readonly initialFiles?: Readonly<Record<string, string>>
+}
+
+/** Result returned by `DesktopRecordingSession.finalize`. */
+export interface DesktopRecordingFinalized {
+  /** Allocated bundle directory name. */
+  readonly bundleId: string
+  /** Absolute path to the saved bundle directory on disk. */
+  readonly bundleDir: string
+  /** Byte sizes of top-level files written inside the bundle. */
+  readonly fileSizes: Readonly<Record<string, number>>
+}
+
+/** Summary entry returned by `DesktopRecording.listBundles`. */
+export interface DesktopRecordingBundleInfo {
+  /** Bundle directory name. */
+  readonly bundleId: string
+  /** Absolute path to the bundle directory. */
+  readonly bundleDir: string
+  /** Parsed `manifest.json` payload when present, or `null`. */
+  readonly manifest: unknown
+}
+
+/** Active local recording bundle session created by `DesktopRecording.startSession`. */
+export interface DesktopRecordingSession {
+  /** Unique host session identifier. */
+  readonly sessionId: string
+  /** Allocated bundle directory name. */
+  readonly bundleId: string
+  /** Absolute path to the bundle directory. */
+  readonly bundleDir: string
+  /** Absolute path to the parent recordings root directory. */
+  readonly rootDir: string
+  /**
+   * Appends a base64-encoded binary chunk (such as `MediaRecorder` output) to a top-level file in the bundle.
+   *
+   * @param file - Safe single-segment filename (e.g. `"meeting.webm"` or `"audio.webm"`).
+   * @param dataBase64 - Base64-encoded chunk bytes (optional data-URL prefix allowed).
+   */
+  appendChunk(file: string, dataBase64: string): Promise<number>
+  /**
+   * Writes a single file inside the bundle (up to 2 segments deep, e.g. `"snapshots/snap_0001_0ms.webp"`).
+   *
+   * @param relativePath - Bundle-relative path.
+   * @param content - Base64 binary bytes (`dataBase64`) or UTF-8 string (`text`).
+   */
+  writeFile(
+    relativePath: string,
+    content: {
+      /** Base64-encoded binary content (optional data-URL prefix allowed). */
+      readonly dataBase64?: string
+      /** Plain UTF-8 text content. */
+      readonly text?: string
+    },
+  ): Promise<{
+    /** Normalized forward-slash relative path inside the bundle. */
+    readonly relativePath: string
+    /** Total bytes written. */
+    readonly bytes: number
+  }>
+  /**
+   * Flushes and closes all open media writers, writes optional final text/JSON files, and marks the bundle complete.
+   *
+   * @param textFiles - Final bundle-relative UTF-8 files such as `manifest.json`, `timeline.json`, and `speaker_script.md`.
+   */
+  finalize(textFiles?: Readonly<Record<string, string>>): Promise<DesktopRecordingFinalized>
+}
+
+/** Sandboxed local recording bundle API exposed on `Desktop.recording`. */
+export interface DesktopRecording {
+  /**
+   * Allocates a new local recording bundle directory under the user's home folder and opens a streaming session.
+   *
+   * @param options - Root folder, bundle name, subdirectories, and initial draft files.
+   */
+  startSession(options: DesktopRecordingStartOptions): Promise<DesktopRecordingSession>
+  /**
+   * Lists recently saved recording bundles under `rootDir` (newest first).
+   *
+   * @param options - Optional root directory and maximum item count.
+   */
+  listBundles(options?: {
+    /** Safe relative root directory under the user's home folder. */
+    readonly rootDir?: string
+    /** Maximum number of bundles to return (1..100). Defaults to 20. */
+    readonly limit?: number
+  }): Promise<readonly DesktopRecordingBundleInfo[]>
+}
+
+/** Native OS secret storage backend active on this desktop host. */
+export type DesktopSecretBackend = "keychain" | "dpapi" | "secret-service" | "local-file"
+
+/** Native OS secret storage isolated to the calling plugin via `Desktop.secrets`. */
+export interface DesktopSecrets {
+  /** Reports which native secret backend is active on this system. */
+  backend(): Promise<DesktopSecretBackend>
+  /**
+   * Reads a secret previously stored under this plugin's isolated namespace.
+   *
+   * @param key - Safe key identifier (1-128 chars from `[a-zA-Z0-9._:/-]`).
+   * @returns The stored UTF-8 string, or `null` when not found.
+   */
+  get(key: string): Promise<string | null>
+  /**
+   * Stores or overwrites a secret under this plugin's isolated OS credential namespace.
+   *
+   * @param key - Safe key identifier (1-128 chars from `[a-zA-Z0-9._:/-]`).
+   * @param value - UTF-8 secret value (up to 64 KiB).
+   * @returns The OS backend that persisted the secret.
+   */
+  set(key: string, value: string): Promise<DesktopSecretBackend>
+  /**
+   * Deletes a stored secret under this plugin's namespace.
+   *
+   * @param key - Safe key identifier to remove.
+   * @returns `true` if a secret existed and was removed; `false` if none was stored.
+   */
+  delete(key: string): Promise<boolean>
+}
+
+/** Cross-platform OS Dock / Taskbar unread badge controller exposed on `Desktop.badge`. */
+export interface DesktopBadge {
+  /**
+   * Sets this plugin's unread count contribution to the OS application badge. Pass `0` or `null` to clear.
+   *
+   * @param count - Non-negative integer count for this plugin, or `null` to clear.
+   * @returns The updated aggregated total across all plugins.
+   */
+  setCount(count: number | null): Promise<number>
+  /** Returns the current aggregated total unread count across all plugins. */
+  getCount(): Promise<number>
+  /** Clears this plugin's unread badge contribution and returns the remaining global total. */
+  clear(): Promise<number>
 }
 
 /** What `Desktop.pick` asks for. */
@@ -1523,6 +2056,16 @@ export interface NotifyOptions {
     readonly server: string
     /** The session's id on that server. */
     readonly id: string
+  }
+  /**
+   * Optional plugin Workspace route to open when the notification is clicked (used when `session` is omitted).
+   * Ideal for chat, meeting, or inbox plugins that want OS notifications to jump straight to a thread or room.
+   */
+  readonly workspace?: {
+    /** Target Workspace route id or plugin id. Defaults to the calling plugin's id. */
+    readonly id?: string
+    /** Optional subpath inside the workspace (e.g. `"room/123-456-789"` or `"channel/general"`). */
+    readonly subpath?: string
   }
   /** Plays the sound the user chose for `variant`, when its sound is on. False never plays one. Defaults to true. */
   readonly sound?: boolean
@@ -2333,4 +2876,203 @@ export interface Ui {
    * ```
    */
   SettingsRow(props: UiSettingsRowProps): JSX.Element
+}
+
+/**
+ * A structured context item published by a Workspace plugin to the Companion AI Chat and Floating AI Composer Bar.
+ * Shown as a removable chip above the composer and serialized into the prompt context when sent.
+ */
+export interface WorkspaceContextItem {
+  /** Stable id within the publishing plugin; publishing with the same id updates the chip in place. */
+  readonly id: string
+  /** Short label shown on the chip (e.g. "Node · Pump P-101"). */
+  readonly label: string
+  /** Optional secondary detail shown in tooltip or subtitle. */
+  readonly detail?: string
+  /** Optional icon from the app's icon catalog. */
+  readonly icon?: IconName
+  /** Optional semantic kind tag (e.g. "selection", "entity", "view", "document"). */
+  readonly kind?: string
+  /** Structured plain-text or JSON context injected into the AI prompt while this chip is attached. */
+  readonly promptContext: string
+  /** Optional subpath inside the workspace to jump to when the chip is clicked. */
+  readonly subpath?: string
+  /** Target workspace id; defaults to the publishing plugin's primary workspace when omitted. */
+  readonly workspaceId?: string
+}
+
+/** Options for `WorkspaceApi.sendToChat`. */
+export interface WorkspaceSendOptions {
+  /** Whether to expand the symmetric Companion AI third pane when sending. Defaults to true. */
+  readonly openCompanion?: boolean
+  /** Start a fresh session instead of continuing the active companion session. */
+  readonly newSession?: boolean
+  /** Additional workspace context items attached specifically to this prompt. */
+  readonly context?: readonly WorkspaceContextItem[]
+}
+
+/** The active workspace route snapshot. */
+export interface ActiveWorkspace {
+  /** Full workspace route id (e.g. "acme.canvas" or "acme.canvas:board"). */
+  readonly id: string
+  /** Owning plugin id. */
+  readonly plugin: string
+  /** Subpath under `/workspace/:id/*`, without leading slash. */
+  readonly subpath: string
+}
+
+/**
+ * Host API for full-screen Workspace plugins, the symmetric Companion AI third pane, and the bidirectional
+ * Workspace ↔ AI context bridge.
+ */
+export interface WorkspaceApi {
+  /** Active workspace route info, or undefined when viewing Chat, Home, or Settings. Reactive. */
+  active(): ActiveWorkspace | undefined
+  /**
+   * Opens a registered Workspace route (`/workspace/:id` or `/workspace/:id/:subpath`).
+   *
+   * @param id - Workspace route id or owning plugin id.
+   * @param subpath - Optional subpath inside the workspace.
+   */
+  open(id: string, subpath?: string): void
+  /** Returns to the Chat / Sessions view. */
+  openChat(): void
+  /**
+   * Publishes or replaces this plugin's Workspace context items shown as removable chips in the Companion AI Chat
+   * and Floating AI Composer Bar. Pass `null` or an empty array to clear this plugin's items.
+   *
+   * @param items - One item, a list of items, or `null` to clear this plugin's published context.
+   */
+  setContext(items: WorkspaceContextItem | readonly WorkspaceContextItem[] | null): void
+  /**
+   * Removes a single published Workspace context item by id.
+   *
+   * @param id - The context item id previously passed to `setContext`.
+   */
+  removeContext(id: string): void
+  /** All active Workspace context items across plugins. Reactive. */
+  context(): readonly WorkspaceContextItem[]
+  /**
+   * Sends a prompt into the Companion AI Chat with active workspace context attached.
+   *
+   * @param prompt - Plain-text user instruction to send.
+   * @param options - Optional companion visibility, session, and context overrides.
+   */
+  sendToChat(prompt: string, options?: WorkspaceSendOptions): Promise<void>
+  /** Whether the symmetric Companion AI third pane is currently open. Reactive. */
+  companionOpen(): boolean
+  /**
+   * Opens, closes, or toggles the symmetric Companion AI third pane.
+   *
+   * @param open - Explicit target state; omit to toggle.
+   */
+  toggleCompanion(open?: boolean): void
+  /**
+   * Updates the live badge shown beside this plugin's entry in the left App Switcher (for example an unread message
+   * count or short status label). Numeric values also sync automatically with the OS Dock / Taskbar badge on desktop.
+   * Pass `0`, `""`, or `null` to clear.
+   *
+   * @param badge - Unread count, short label, or `null` to clear.
+   */
+  setBadge(badge: number | string | null): void
+}
+
+/** A tenant, organization, or space available under an `AuthProvider`. */
+export interface ActorSpace {
+  /** Unique space identifier within the provider. */
+  readonly id: string
+  /** Human-readable space name. */
+  readonly name: string
+  /** Optional role label in this space (e.g. "Admin", "Member"). */
+  readonly role?: string
+  /** Optional short badge (e.g. "Pro", "Team"). */
+  readonly badge?: string
+}
+
+/**
+ * Sanitized active user & space identity exposed to the renderer and plugins. Raw access tokens and secrets never
+ * appear here — they remain exclusively in the native backend credential store.
+ */
+export interface CurrentActor {
+  /** Stable actor identifier ("local" in offline local mode). */
+  readonly id: string
+  /** Display name shown in the Unified Account Center. */
+  readonly displayName: string
+  /** Optional email or handle. */
+  readonly email?: string
+  /** Optional avatar image URL. */
+  readonly avatarUrl?: string
+  /** Owning AuthProvider id ("local" for offline local space). */
+  readonly providerId: string
+  /** Human-readable provider name. */
+  readonly providerName: string
+  /** Active space / tenant identifier. */
+  readonly workspaceId: string
+  /** Human-readable space / tenant name. */
+  readonly workspaceName: string
+  /** Granted role names within the active space. */
+  readonly roles: readonly string[]
+  /** True when signed in via an external AuthProvider; false in offline local mode. */
+  readonly authenticated: boolean
+  /** Operating mode: offline "local" or authenticated "cloud". */
+  readonly mode: "local" | "cloud"
+}
+
+/** Summary of a registered `AuthProvider` exposed via `ActorApi.providers()`. */
+export interface ActorProviderInfo {
+  /** Provider id. */
+  readonly id: string
+  /** Display title. */
+  readonly title: string
+  /** True when the provider currently holds an active authenticated actor. */
+  readonly authenticated: boolean
+}
+
+/** Parameters passed to `ActorApi.getToken` and `AuthProvider.getToken` for cross-plugin SSO. */
+export interface AuthTokenRequest {
+  /** Optional OAuth or API scopes requested by the calling plugin (e.g. `["meet:access"]`). */
+  readonly scopes?: readonly string[]
+  /** When true, allows triggering an interactive sign-in flow if the provider is currently signed out. */
+  readonly interactive?: boolean
+  /** When true, asks the provider to refresh any cached token before returning. */
+  readonly forceRefresh?: boolean
+}
+
+/** Shared scoped credential returned by `AuthProvider.getToken` / `ActorApi.getToken`. */
+export interface AuthTokenGrant {
+  /** Opaque access token or scoped credential issued by the provider. */
+  readonly token: string
+  /** Optional authorization scheme (typically `"Bearer"`). */
+  readonly tokenType?: string
+  /** Optional space-delimited scope string granted on this token. */
+  readonly scope?: string
+  /** Optional Unix timestamp in seconds when the token expires. */
+  readonly expiresAt?: number
+  /** Optional sanitized actor profile associated with the token. */
+  readonly actor?: CurrentActor
+}
+
+/** Host API exposing the sanitized current actor and Unified Account Center state. */
+export interface ActorApi {
+  /** The active sanitized actor (defaults to Local Space offline mode). Reactive. */
+  current(): CurrentActor
+  /** Summary of available AuthProviders including built-in Local Space. Reactive. */
+  providers(): readonly ActorProviderInfo[]
+  /**
+   * Switches active identity provider by id (e.g. "local" or a plugin AuthProvider id).
+   *
+   * @param providerId - Provider identifier to activate.
+   */
+  selectProvider(providerId: string): Promise<void>
+  /**
+   * Requests a scoped credential from a registered `AuthProvider` for cross-plugin single sign-on without
+   * exposing raw secrets from another plugin's Keychain namespace.
+   *
+   * @param providerId - Registered `AuthProvider.id` to request a token from.
+   * @param request - Optional scope, interactivity, and refresh preferences.
+   * @returns The issued token grant, or `null` when unavailable, signed out, or declined.
+   */
+  getToken(providerId: string, request?: AuthTokenRequest): Promise<AuthTokenGrant | null>
+  /** Refreshes the persisted actor state from the backend server. */
+  refresh(): Promise<void>
 }

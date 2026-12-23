@@ -10,6 +10,19 @@ test.each(["settings", "connect"] as const)("%s has its own layout route", (type
   expect(currentRoute(`/${type}`, "")).toEqual({ type })
 })
 
+test("workspace route parses plugin id and nested subpath", () => {
+  expect(currentRoute("/workspace/acme.canvas", "")).toEqual({
+    type: "workspace",
+    workspaceId: "acme.canvas",
+    subpath: "",
+  })
+  expect(currentRoute("/workspace/acme.canvas/nodes/P-101", "")).toEqual({
+    type: "workspace",
+    workspaceId: "acme.canvas",
+    subpath: "nodes/P-101",
+  })
+})
+
 describe("layout persistence", () => {
   const schema = Persistence.withInitial(layoutPersistence, initialLayout(ServerConnection.Key.make("local")))
   const decode = Schema.decodeUnknownSync(schema)

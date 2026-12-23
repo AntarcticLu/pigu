@@ -382,6 +382,10 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
         .route("/api/command", get(phase4_handlers::command_list))
         .route("/api/plugin", get(phase4_handlers::plugin_list))
         .route("/api/plugin/check", post(phase4_handlers::plugin_check))
+        .route(
+            "/api/actor",
+            get(phase4_handlers::actor_get).put(phase4_handlers::actor_update),
+        )
         .route("/api/integration", get(phase4_handlers::integration_list))
         .route(
             "/api/integration/{integration_id}",
@@ -1195,6 +1199,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(creds_json["data"].as_array().unwrap().len(), 1);
+
+        // 5. Unified Actor identity endpoint (`GET /api/actor`, `PUT /api/actor`)
+        let actor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/actor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actor_resp.status(), StatusCode::OK);
+        let default_actor: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(actor_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_actor["id"], "local");
+        assert_eq!(default_actor["mode"], "local");
+        assert_eq!(default_actor["authenticated"], false);
+
+        let update_actor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/actor")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "displayName": "Alice",
+                            "workspaceName": "Field Ops"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_actor_resp.status(), StatusCode::OK);
+        let updated_actor: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(update_actor_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_actor["displayName"], "Alice");
+        assert_eq!(updated_actor["workspaceName"], "Field Ops");
+
+        let reread_actor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/actor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reread_actor: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reread_actor_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reread_actor["displayName"], "Alice");
+        assert_eq!(reread_actor["workspaceName"], "Field Ops");
 
         state.shutdown_async().await;
     }

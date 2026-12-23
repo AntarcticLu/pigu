@@ -1,7 +1,16 @@
 import type { JSX } from "solid-js"
 import type { IconName } from "./icon-name.js"
 import { Registry } from "./core.js"
-import type { SessionRef, MountedSession, SessionScreen } from "./host-apis.js"
+import type {
+  ActorSpace,
+  AuthTokenGrant,
+  AuthTokenRequest,
+  CurrentActor,
+  MountedSession,
+  SessionRef,
+  SessionScreen,
+  WorkspaceContextItem,
+} from "./host-apis.js"
 
 /** The name of a shared icon; derived from the dependency-free UI artwork catalog, not a component's props. */
 export type { IconName }
@@ -1082,3 +1091,211 @@ export const Style = Registry.define<string>("style")
  * ```
  */
 export const Theme = Registry.define<Theme>("theme")
+
+/** Props handed to a `Workspace` plugin's `renderMain` and `renderSidebar` views. */
+export interface WorkspaceProps {
+  /** Subpath under `/workspace/:id/*` without a leading slash. Reactive getter. */
+  readonly subpath: string
+  /** Current sanitized actor from the Unified Account Center. Reactive getter. */
+  readonly actor: CurrentActor
+  /** Active workspace context items published to AI. Reactive getter. */
+  readonly context: readonly WorkspaceContextItem[]
+  /**
+   * Navigates to another subpath within this workspace.
+   *
+   * @param subpath - Target subpath inside this workspace (empty string for root).
+   */
+  navigate(subpath: string): void
+}
+
+/**
+ * A full-screen Workspace application contributed by a plugin. Appears in the top-left App Switcher only while at
+ * least one Workspace is registered, renders in the main pane at `/workspace/:id/*`, and pairs automatically with
+ * Pigu's symmetric Companion AI third pane and bottom Floating AI Composer Bar.
+ */
+export interface Workspace {
+  /**
+   * Workspace id within the plugin. `"main"`, `"default"`, or the plugin's own id resolves to route `/workspace/<plugin>`;
+   * any other id resolves to `/workspace/<plugin>:<id>`.
+   */
+  readonly id: string
+  /** Label shown in the top-left App Switcher and workspace header. */
+  readonly title: string
+  /** Optional icon from the app's icon catalog. Defaults to `"workspace"`. */
+  readonly icon?: IconName
+  /** Optional short description shown in tooltips. */
+  readonly description?: string
+  /** Optional badge text shown beside the title in the switcher. */
+  readonly badge?: string
+  /** Ascending sort order in the switcher. Defaults to 0. */
+  readonly order?: number
+  /** Whether to show the host title and subpath breadcrumb in the top bar. Defaults to true. */
+  readonly showTitle?: boolean
+  /** Whether to show the bottom Floating AI Composer Bar while the Companion AI pane is collapsed. Defaults to true. */
+  readonly floatingAiBar?: boolean
+  /**
+   * Optional shared `AuthProvider.id` associated with this workspace (for example `"pigutoken"`). Lets multiple
+   * plugins reuse one bottom-left Account Center entry instead of registering duplicate sign-in providers.
+   */
+  readonly authProvider?: string
+  /**
+   * Optional custom content rendered inside the top workspace header bar alongside the host Companion AI toggle.
+   *
+   * @param props - Reactive subpath, actor, context, and navigation props.
+   */
+  renderHeader?(props: WorkspaceProps): JSX.Element
+  /**
+   * Optional left-sidebar directory view rendered while this workspace is active.
+   *
+   * @param props - Reactive subpath, actor, context, and navigation props.
+   */
+  renderSidebar?(props: WorkspaceProps): JSX.Element
+  /**
+   * Full-width main workspace canvas rendered in the primary pane.
+   *
+   * @param props - Reactive subpath, actor, context, and navigation props.
+   */
+  renderMain(props: WorkspaceProps): JSX.Element
+}
+
+/** Props handed to an `InlineCard` renderer inside chat messages and companion AI timelines. */
+export interface InlineCardProps {
+  /** Normalized card kind (from JSON `kind`/`type` or fenced block language). */
+  readonly kind: string
+  /** Raw fenced block content. */
+  readonly raw: string
+  /** Parsed JSON object/value when `raw` is valid JSON; undefined otherwise. */
+  readonly data: unknown
+  /** Mounted session where the card appears, when rendered in a session timeline. */
+  readonly session?: MountedSession
+  /**
+   * Navigates directly to a registered Workspace route.
+   *
+   * @param workspaceId - Workspace route id or owning plugin id.
+   * @param subpath - Optional subpath inside the workspace.
+   */
+  openWorkspace(workspaceId: string, subpath?: string): void
+  /**
+   * Sends a follow-up confirmation or action reply back into the active chat session.
+   *
+   * @param text - Reply message text to send.
+   */
+  sendReply(text: string): void
+}
+
+/** Input handed to `InlineCard.match` for payload-level matching. */
+export interface InlineCardMatchInput {
+  /** Normalized card kind (from JSON `kind`/`type` or fenced block language). */
+  readonly kind: string
+  /** Parsed JSON value when the block contains valid JSON; undefined otherwise. */
+  readonly data: unknown
+  /** Raw fenced block content. */
+  readonly raw: string
+}
+
+/**
+ * An interactive card renderer displayed inline inside AI chat messages for structured fenced payloads
+ * (```` ```pigu-card ````, ```` ```mcp-app ````, or plugin-declared block kinds).
+ */
+export interface InlineCard {
+  /** Local id within the plugin. */
+  readonly id: string
+  /** Card kinds or fenced block language names handled by this renderer. */
+  readonly kinds: readonly string[]
+  /** Ascending priority order when multiple cards match. Defaults to 0. */
+  readonly order?: number
+  /**
+   * Optional predicate for payload-level matching.
+   *
+   * @param input - Normalized kind, parsed payload, and raw source text.
+   */
+  match?(input: InlineCardMatchInput): boolean
+  /**
+   * Renders the interactive card; return undefined/null to fall back to the host default card or code block.
+   *
+   * @param props - Card payload, session reference, and workspace/reply helpers.
+   */
+  render(props: InlineCardProps): JSX.Element | undefined | null
+}
+
+/**
+ * A pluggable identity and space provider surfaced in the bottom-left Unified Account Center. Raw tokens must remain
+ * inside native/server storage; only sanitized `CurrentActor` data is returned here.
+ */
+export interface AuthProvider {
+  /** Unique provider identifier (e.g. `"oidc"`, `"acme-sso"`). `"local"` is reserved for the built-in offline mode. */
+  readonly id: string
+  /** Display title in the Account Center popover. */
+  readonly title: string
+  /** Optional icon from the app's icon catalog. */
+  readonly icon?: IconName
+  /** Optional subtitle shown in the provider list. */
+  readonly description?: string
+  /** Ascending display order. Defaults to 0. */
+  readonly order?: number
+  /** Reactive accessor returning the sanitized signed-in actor, or undefined while signed out. */
+  actor(): CurrentActor | undefined
+  /** Optional reactive list of switchable spaces/tenants under this provider. */
+  spaces?(): readonly ActorSpace[]
+  /** Triggers the plugin's sign-in flow (dialog, OAuth browser handoff, etc.). */
+  signIn(): Promise<void> | void
+  /** Signs out of this provider. */
+  signOut?(): Promise<void> | void
+  /**
+   * Switches the active space/tenant under this provider.
+   *
+   * @param spaceId - Target space id from `spaces()`.
+   */
+  switchSpace?(spaceId: string): Promise<void> | void
+  /**
+   * Optional shared credential issuer enabling cross-plugin single sign-on via `ctx.actor.getToken(...)`.
+   *
+   * @param request - Requested scopes and interactivity options.
+   * @returns A scoped token grant, or `null` when signed out or unavailable.
+   */
+  getToken?(request?: AuthTokenRequest): Promise<AuthTokenGrant | null>
+}
+
+/**
+ * The registry of full-screen Workspace applications mounted at `/workspace/:id/*`.
+ *
+ * @example
+ * ```tsx
+ * ctx.add(Workspace, {
+ *   id: "main",
+ *   title: "Canvas",
+ *   icon: "workspace",
+ *   renderMain: (props) => <MyCanvas subpath={props.subpath} />,
+ * })
+ * ```
+ */
+export const Workspace = Registry.define<Workspace>("workspace")
+
+/**
+ * The registry of interactive inline cards rendered inside chat messages.
+ *
+ * @example
+ * ```tsx
+ * ctx.add(InlineCard, {
+ *   id: "approval",
+ *   kinds: ["approval"],
+ *   render: (props) => <ApprovalCard data={props.data} onJump={() => props.openWorkspace("acme")} />,
+ * })
+ * ```
+ */
+export const InlineCard = Registry.define<InlineCard>("inline-card")
+
+/**
+ * The registry of pluggable identity/space providers shown in the bottom-left Unified Account Center.
+ *
+ * @example
+ * ```ts
+ * ctx.add(AuthProvider, {
+ *   id: "acme-sso",
+ *   title: "Acme Cloud",
+ *   actor: () => currentActor(),
+ *   signIn: () => startSignIn(),
+ * })
+ * ```
+ */
+export const AuthProvider = Registry.define<AuthProvider>("auth-provider")

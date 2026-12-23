@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.2.1 (2026-12-23)
+
+### 🧩 通用桌面插件工作台底座、8 大原生系统能力与 Pi 历史会话标题修复
+
+- **🛠️ 修复 Pi Session 历史会话标题与内容恢复**：
+  - 修复升级后旧版 Pi Session 历史对话全部显示为默认 `Pi Session` 的问题，完整还原真实会话标题、相对路径标识与消息内容，兼容已有本地历史数据无损升级。
+- **🧩 通用外部插件工作台与伴随 AI 协同架构（零业务耦合）**：
+  - 完整支持外部全屏 `Workspace` 桌面插件（自动监听 `~/.config/pigu/plugins/` 目录变化实现热安装、热重载与卸载，支持自定义左栏 `renderSidebar`、顶栏合并槽位 `renderHeader`、全屏主画布 `renderMain`、聊天内嵌 `InlineCard` 卡片以及与右侧伴随 AI 栏双向上下文联动）。
+  - 新增按需展示的左下角统一账号中心（默认 AI 对话视图完全隐藏不打扰，仅在需要账号的插件工作区显示），支持 `Workspace.authProvider` 与 `AuthProvider.getToken` / `ctx.actor.getToken` 跨插件单点登录（SSO）凭据复用与自动去重。
+  - 左侧导航支持工作区动态未读红点（`ctx.workspace.setBadge`），优化左栏收起时的窗口控制区避让与简洁导航布局。
+- **⚡ 扩展 8 大通用桌面原生能力（支撑音视频会议、聊天 IM、控制台、文档与嵌入式画布插件）**：
+  - **屏幕与窗口采集（`desktop.capture`）**：原生 macOS ScreenCaptureKit / Windows DXGI 屏幕与窗口枚举及实时采集流。
+  - **透明穿透悬浮层（`desktop.overlay`）**：全屏置顶、支持鼠标穿透与交互切换的桌面批注/悬浮 HUD 窗口。
+  - **安全域原生子 WebView（`desktop.media`）**：支持加载本机 `http://127.0.0.1:*` 或 `https://` 隔离承载面（硬件回声消除摄像头及嵌入式画布）。
+  - **浏览器安全授权（`desktop.auth`）**：通用 RFC 8252 回环 OAuth 2.0 + PKCE 回调服务，告别手贴高权限密钥。
+  - **受控本地流式录制（`desktop.recording`）**：路径隔离防穿越的本地音视频分片与关键帧目录落盘服务。
+  - **系统钥匙串密钥存储（`desktop.secrets`）**：按插件 ID 严格隔离的原生凭据存储（macOS 登录钥匙串 stdin 写入、Windows DPAPI `CurrentUser`、Linux Secret Service）。
+  - **系统通知直达与 OS 角标聚合（`NotifyOptions.workspace` + `desktop.badge`）**：点击系统通知直达目标插件子路由，并跨插件聚合未读数同步至 macOS/Linux Dock 与 Windows 任务栏叠加角标。
+  - **桌面插件一键安装与在线更新（`desktop.plugins` +「设置 → 拓展 → 插件」）**：支持 HTTPS 清单链接与本地目录导入、SHA-256 校验与原子替换、自定义目录源订阅检查更新、一键重载与磁盘彻底卸载。
+
+---
+
 ## v1.2.0 (2026-12-22)
 
 ### 🦀 全面纯 Rust 化重构（Tauri v2 桌面壳 + 纯 Rust 后端引擎与 CLI）与工业级流式网络容错

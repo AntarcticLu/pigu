@@ -543,6 +543,9 @@ pub async fn session_remove(
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
     engine.remove_session(&session_id).await?;
+    if session_id.starts_with("ses_ext_") {
+        pigu_pty::external::mark_external_session_deleted(&state.config().home_dir, &session_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

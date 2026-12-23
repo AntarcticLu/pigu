@@ -268,6 +268,15 @@ impl DesktopStorage {
         Ok(())
     }
 
+    /// Removes a plugin's saved enable-state row (used when uninstalling an external plugin).
+    pub fn remove_plugin_state(&self, id: &str) -> DesktopResult<()> {
+        let guard = self.lock()?;
+        guard
+            .conn
+            .execute("DELETE FROM plugin WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Reads a single key from the legacy Electron Pigu SQLite store (`drafts.sqlite`) read-only.
     ///
     /// Used for one-time non-destructive migration of saved SSH hosts when `pigu-tauri.db` has

@@ -1,0 +1,148 @@
+import { createMemo, For, Show } from "solid-js"
+import type { Workspace, WorkspaceProps } from "@opencode/plugin/gui"
+import { Icon } from "@opencode/ui/icon"
+import { Tooltip } from "@opencode/ui/tooltip"
+import { useLanguage } from "@/runtime/i18n/language"
+import { usePluginAttachment } from "@/runtime/plugin/host-apis"
+import { Contribution } from "@/runtime/plugin/render"
+import { resolveWorkspaceItem, workspaceRouteId } from "@/runtime/plugin/workspace-host"
+import { useLayout } from "@/shell/state/layout"
+
+/**
+ * Flat top-left primary navigation rows rendered directly beneath Settings in the vertical sidebar:
+ * "对话 / Chats" first, followed by any plugin-registered `Workspace` entries when present.
+ */
+export function SidebarAppSwitcher() {
+  const language = useLanguage()
+  const layout = useLayout()
+  const attachment = usePluginAttachment()
+
+  const workspaces = () => attachment.workspace.items()
+  const activeRoute = () => layout.route()
+
+  const activeWorkspaceId = () => {
+    const route = activeRoute()
+
+    return route.type === "workspace" ? route.workspaceId : undefined
+  }
+
+  const onChat = () => activeRoute().type !== "workspace" && activeRoute().type !== "settings"
+
+  return (
+    <>
+      <button
+        type="button"
+        data-titlebar-tab-action
+        data-action="app-switcher-chat"
+        data-state={onChat() ? "pressed" : undefined}
+        aria-pressed={onChat()}
+        class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
+        onClick={() => attachment.workspace.openChat()}
+      >
+        <Icon name="speech-bubble" class="shrink-0" />
+        <span class="min-w-0 truncate">{language.tr("对话", "Chats")}</span>
+      </button>
+      <For each={workspaces()}>
+        {(entry) => {
+          const routeId = () => workspaceRouteId(entry.plugin, entry.value.id)
+          const active = () => activeWorkspaceId() === routeId()
+          const liveBadge = () => attachment.workspace.badge(entry.plugin) ?? entry.value.badge
+          const numericBadge = () => {
+            const val = liveBadge()
+
+            return typeof val === "number" && val > 0 ? val : undefined
+          }
+
+          return (
+            <Tooltip value={entry.value.description ?? entry.value.title} placement="right">
+              <button
+                type="button"
+                data-titlebar-tab-action
+                data-action={`app-switcher-workspace-${routeId()}`}
+                data-state={active() ? "pressed" : undefined}
+                aria-pressed={active()}
+                class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
+                onClick={() => attachment.workspace.open(routeId())}
+              >
+                <Icon name={entry.value.icon ?? "workspace"} class="shrink-0" />
+                <span class="min-w-0 flex-1 truncate text-left">{entry.value.title}</span>
+                <Show when={liveBadge() !== undefined}>
+                  <span
+                    class={
+                      numericBadge() !== undefined
+                        ? "shrink-0 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white tabular-nums"
+                        : "shrink-0 rounded-full bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] leading-none text-v2-text-text-muted"
+                    }
+                  >
+                    {(() => {
+                      const num = numericBadge()
+
+                      if (num !== undefined) return num > 99 ? "99+" : String(num)
+
+                      return String(liveBadge() ?? "")
+                    })()}
+                  </span>
+                </Show>
+              </button>
+            </Tooltip>
+          )
+        }}
+      </For>
+    </>
+  )
+}
+
+/**
+ * Returns the active Workspace plugin's custom left-sidebar directory view when routed to `/workspace/:id/*`
+ * and the plugin supplies `renderSidebar`; otherwise returns undefined so the default Chats/Projects list renders.
+ */
+export function useActiveWorkspaceSidebar() {
+  const layout = useLayout()
+  const attachment = usePluginAttachment()
+
+  return createMemo(() => {
+    const route = layout.route()
+
+    if (route.type !== "workspace") return undefined
+    const match = resolveWorkspaceItem(attachment.workspace.items(), route.workspaceId)
+
+    if (!match?.item.value.renderSidebar) return undefined
+
+    return {
+      plugin: match.item.plugin,
+      routeId: match.routeId,
+      renderSidebar: match.item.value.renderSidebar,
+      subpath: route.subpath,
+    }
+  })
+}
+
+export function WorkspaceSidebarView(props: {
+  plugin: string
+  routeId: string
+  subpath: string
+  renderSidebar: NonNullable<Workspace["renderSidebar"]>
+}) {
+  const attachment = usePluginAttachment()
+
+  const workspaceProps: WorkspaceProps = {
+    get subpath() {
+      return props.subpath
+    },
+    get actor() {
+      return attachment.actor.current()
+    },
+    get context() {
+      return attachment.workspace.context()
+    },
+    navigate(nextSubpath: string) {
+      attachment.workspace.open(props.routeId, nextSubpath)
+    },
+  }
+
+  return (
+    <div data-slot="workspace-sidebar-view" class="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <Contribution plugin={props.plugin}>{() => props.renderSidebar(workspaceProps)}</Contribution>
+    </div>
+  )
+}

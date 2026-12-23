@@ -8,16 +8,16 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use pigu_core::{SessionEngine, SessionEngineConfig};
-use pigu_db::{ExternalSessionUpsert, MigrationOutcome, OpenOptions, PiguDb, PiguPaths};
+use pigu_db::{MigrationOutcome, OpenOptions, PiguDb, PiguPaths};
 use pigu_mobile::{MobileManager, MobileManagerConfig};
 use pigu_providers::ProviderRegistry;
-use pigu_pty::external::sync_external_sessions_with;
 use pigu_pty::skill::{SkillDiscoveryConfig, discover_skills};
 use pigu_schema::api::LocationRef;
 use pigu_schema::event::event_types;
 use pigu_schema::mobile::ImportRobotPayload;
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{SessionCreateInput, SessionPromptInput};
+use pigu_server::state::run_external_sync_and_repair;
 use pigu_server::{PiguServerConfig, PiguServerState};
 use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
 use pigu_tools::McpManager;
@@ -472,28 +472,14 @@ fn run_db(action: DbCommands) -> Result<()> {
 
 fn run_external(action: ExternalCommands) -> Result<()> {
     let paths = PiguPaths::resolve();
+    let legacy_db = paths.legacy_db_path.clone();
     let db = PiguDb::open(&OpenOptions::with_legacy_migration(
         paths.db_path,
         paths.legacy_db_path,
     ))?;
     match action {
         ExternalCommands::Sync { json } => {
-            let report = sync_external_sessions_with(&paths.home_dir, |summary| {
-                db.upsert_external_session(&ExternalSessionUpsert {
-                    id: summary.id.clone(),
-                    source: summary.source.as_str().to_owned(),
-                    external_id: summary.external_id.clone(),
-                    directory: summary.cwd.clone(),
-                    title: summary.title.clone(),
-                    model: summary.model.clone(),
-                    created_at: summary.created_at,
-                    updated_at: summary.updated_at,
-                    synced_file_size: summary.file_size,
-                    synced_mtime_ms: summary.updated_at,
-                    file_path: summary.file_path.clone(),
-                })
-                .map_err(|e| e.to_string())
-            })?;
+            let report = run_external_sync_and_repair(&db, &paths.home_dir, legacy_db.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

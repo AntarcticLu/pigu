@@ -3,6 +3,10 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Pigu uses the microphone for voice input and speech-to-text in chat.</string>
+  <string>Pigu and installed plugins use the microphone for voice input and real-time audio calls.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Pigu and installed plugins use the camera for video calls and media capture.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Pigu and installed plugins use screen recording to share your screen or capture window previews.</string>
 </dict>
 </plist>

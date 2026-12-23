@@ -41,11 +41,13 @@ export async function pluginDefinition(id: string, code: string): Promise<Entry>
     evaluatePluginBundle(code, {
       process: "window",
       require: (name) => {
-        const module = loaded.get(name)
+        const normalized =
+          name === "@pigu/plugin/gui" || name === "@pigu/plugin/gui/main" ? "@opencode/plugin/gui" : name
+        const module = loaded.get(normalized)
 
         if (module) return module
 
-        if (mainOnlyModule(name)) return inertModule(name)
+        if (mainOnlyModule(normalized)) return inertModule(normalized)
 
         throw new Error(`Plugin GUI bundle requires a module the app does not share: ${name}`)
       },

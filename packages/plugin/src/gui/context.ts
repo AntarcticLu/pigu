@@ -15,6 +15,7 @@ import type {
   TokenValue,
 } from "./core.js"
 import type {
+  ActorApi,
   Appearance,
   Attention,
   Commands,
@@ -35,6 +36,7 @@ import type {
   Tabs,
   Toasts,
   Ui,
+  WorkspaceApi,
   Workspaces,
 } from "./host-apis.js"
 
@@ -287,6 +289,24 @@ export interface Context extends BaseContext {
    * ```
    */
   readonly workspaces: Workspaces
+  /**
+   * Full-screen Workspace navigation, Companion AI third-pane control, and bidirectional Workspace ↔ AI context chips.
+   *
+   * @example
+   * ```ts
+   * ctx.workspace.setContext({ id: "sel", label: "Node A", promptContext: "Selected node A" })
+   * ```
+   */
+  readonly workspace: WorkspaceApi
+  /**
+   * Sanitized active user and space identity from the bottom-left Unified Account Center.
+   *
+   * @example
+   * ```ts
+   * const actor = ctx.actor.current()
+   * ```
+   */
+  readonly actor: ActorApi
 }
 
 type Handle<S> =

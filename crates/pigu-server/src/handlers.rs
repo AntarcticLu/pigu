@@ -16,8 +16,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use pigu_db::ExternalSessionUpsert;
-use pigu_pty::external::sync_external_sessions_with;
+use pigu_db::PiguPaths;
 use pigu_pty::fs::{
     find_entries, list_directory, resolve_confined_file, resolve_location_root, write_file,
 };
@@ -934,23 +933,9 @@ pub async fn external_sync_handler(
 ) -> HandlerResult<Json<pigu_schema::session::ExternalSyncReport>> {
     let db = require_db(&state)?;
     let home = state.config().home_dir.clone();
+    let legacy_db = PiguPaths::resolve().legacy_db_path;
     let report = tokio::task::spawn_blocking(move || {
-        sync_external_sessions_with(&home, |summary| {
-            db.upsert_external_session(&ExternalSessionUpsert {
-                id: summary.id.clone(),
-                source: summary.source.as_str().to_owned(),
-                external_id: summary.external_id.clone(),
-                directory: summary.cwd.clone(),
-                title: summary.title.clone(),
-                model: summary.model.clone(),
-                created_at: summary.created_at,
-                updated_at: summary.updated_at,
-                synced_file_size: summary.file_size,
-                synced_mtime_ms: summary.updated_at,
-                file_path: summary.file_path.clone(),
-            })
-            .map_err(|e| e.to_string())
-        })
+        crate::state::run_external_sync_and_repair(&db, &home, legacy_db.as_deref())
     })
     .await
     .map_err(|e| ApiError::unavailable("external-sync", e.to_string()))??;

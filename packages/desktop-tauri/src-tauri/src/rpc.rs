@@ -793,6 +793,21 @@ pub(crate) async fn desktop_rpc(
                 }
                 "ssh" => state.ssh.handle_call(&app, &method, input).await,
                 "wsl" => state.wsl.handle_call(&app, &method, input).await,
+                "desktop.capture" => state.capture.handle_call(&method, input).await,
+                "desktop.overlay" => state.overlay.handle_call(&app, &method, input).await,
+                "desktop.media" => {
+                    state
+                        .media
+                        .handle_call(&app, &state.embeds, &method, input)
+                        .await
+                }
+                "desktop.auth" => handle_desktop_auth_call(&app, &state, &method, &input).await,
+                "desktop.recording" => state.recording.handle_call(&method, input),
+                "desktop.badge" => state.badge.handle_call(&app, &method, &input),
+                "desktop.secrets" => state.secrets.handle_call(&method, input).await,
+                "desktop.plugins" => {
+                    crate::plugins::handle_desktop_plugins_call(&app, &state, &method, input).await
+                }
                 other => Err(DesktopError::Plugin {
                     code: "unavailable".into(),
                     message: format!("main plugin IPC `{other}` is not hosted in Tauri yet"),
@@ -810,7 +825,9 @@ pub(crate) async fn desktop_rpc(
                     "available": true,
                     "state": state.wsl.state_snapshot(),
                 })),
-                "vscode.pane" => Ok(json!({ "available": true })),
+                "vscode.pane" | "desktop.capture" | "desktop.overlay" | "desktop.media"
+                | "desktop.auth" | "desktop.recording" | "desktop.badge" | "desktop.secrets"
+                | "desktop.plugins" => Ok(json!({ "available": true })),
                 _ => Ok(json!({ "available": false })),
             }
         }
@@ -827,28 +844,27 @@ pub(crate) async fn desktop_rpc(
         "PluginCapture" => Ok(Value::Null),
         "PluginMenubarItem" | "PluginConfigure" => Ok(Value::Null),
         "PluginMenubarItems" => Ok(json!([])),
-        "PluginGuis" => Ok(json!({ "plugins": [], "reserved": [] })),
-        "PluginList" => Ok(Value::Array(build_plugin_list(&state)?)),
+        "PluginGuis" => {
+            let guis = crate::plugins::build_plugin_guis();
+            Ok(serde_json::to_value(guis)?)
+        }
+        "PluginList" => Ok(Value::Array(crate::plugins::build_plugin_list(
+            &state.storage,
+        )?)),
         "PluginEnable" => {
             let id = str_field(&payload, "id")?;
             state.storage.set_plugin_enabled(&id, true)?;
-            if let Ok(list) = build_plugin_list(&state) {
-                emit_event(&app, json!({ "_tag": "PluginsChanged", "list": list }));
-            }
+            emit_plugin_updates(&app, &state);
             Ok(Value::Null)
         }
         "PluginDisable" => {
             let id = str_field(&payload, "id")?;
             state.storage.set_plugin_enabled(&id, false)?;
-            if let Ok(list) = build_plugin_list(&state) {
-                emit_event(&app, json!({ "_tag": "PluginsChanged", "list": list }));
-            }
+            emit_plugin_updates(&app, &state);
             Ok(Value::Null)
         }
         "PluginReload" => {
-            if let Ok(list) = build_plugin_list(&state) {
-                emit_event(&app, json!({ "_tag": "PluginsChanged", "list": list }));
-            }
+            emit_plugin_updates(&app, &state);
             Ok(Value::Null)
         }
 
@@ -859,6 +875,102 @@ pub(crate) async fn desktop_rpc(
 fn emit_event(app: &AppHandle, event: Value) {
     if let Err(err) = app.emit_to("main", "desktop-event", event) {
         warn!("failed emitting desktop event: {err}");
+    }
+}
+
+async fn handle_desktop_auth_call(
+    app: &AppHandle,
+    state: &AppState,
+    method: &str,
+    input: &Value,
+) -> DesktopResult<Value> {
+    match method {
+        "startLoopback" => {
+            let timeout_ms = input
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(180_000)
+                .clamp(15_000, 600_000);
+            let (oauth_state, code_verifier, code_challenge) =
+                crate::native_hub::generate_oauth_pkce_params();
+            let (redirect_uri, rx) = state
+                .native_hub
+                .register_oauth_callback(&oauth_state)
+                .await?;
+
+            let flow_id = oauth_state.clone();
+            let app_handle = app.clone();
+            let hub = std::sync::Arc::clone(&state.native_hub);
+            tokio::spawn(async move {
+                let wait =
+                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await;
+                match wait {
+                    Ok(Ok(cb)) => {
+                        if let Some(win) = app_handle.get_window("main-window") {
+                            let _ = win.set_focus();
+                        } else if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.set_focus();
+                        }
+                        emit_event(
+                            &app_handle,
+                            json!({
+                                "_tag": "PluginEvent",
+                                "ipc": "desktop.auth",
+                                "name": "callback",
+                                "data": {
+                                    "id": flow_id,
+                                    "state": cb.state,
+                                    "code": cb.code,
+                                    "error": cb.error,
+                                    "errorDescription": cb.error_description,
+                                    "timedOut": false,
+                                },
+                            }),
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        // Canceled explicitly before callback arrived.
+                    }
+                    Err(_) => {
+                        hub.unregister_oauth_callback(&flow_id);
+                        emit_event(
+                            &app_handle,
+                            json!({
+                                "_tag": "PluginEvent",
+                                "ipc": "desktop.auth",
+                                "name": "callback",
+                                "data": {
+                                    "id": flow_id,
+                                    "state": flow_id,
+                                    "code": Value::Null,
+                                    "error": "timeout",
+                                    "errorDescription": "OAuth callback timed out",
+                                    "timedOut": true,
+                                },
+                            }),
+                        );
+                    }
+                }
+            });
+
+            Ok(json!({
+                "flowId": oauth_state,
+                "redirectUri": redirect_uri,
+                "state": oauth_state,
+                "codeVerifier": code_verifier,
+                "codeChallenge": code_challenge,
+                "codeChallengeMethod": "S256",
+            }))
+        }
+        "cancelLoopback" => {
+            let flow_id = str_field(input, "flowId")?;
+            state.native_hub.unregister_oauth_callback(&flow_id);
+            Ok(Value::Null)
+        }
+        other => Err(DesktopError::Plugin {
+            code: "unknown_method".into(),
+            message: format!("unknown desktop.auth method `{other}`"),
+        }),
     }
 }
 
@@ -1377,13 +1489,9 @@ async fn handle_read_clipboard_image() -> DesktopResult<Value> {
     Ok(encoded.unwrap_or(Value::Null))
 }
 
-fn build_plugin_list(state: &AppState) -> DesktopResult<Vec<Value>> {
-    let rows = state.storage.plugin_states()?;
-    let list: Vec<Value> = rows
-        .into_iter()
-        .map(|r| json!({ "id": r.id, "builtin": true, "enabled": r.enabled }))
-        .collect();
-    Ok(list)
+fn emit_plugin_updates(app: &AppHandle, state: &AppState) {
+    state.plugins.record_current();
+    crate::plugins::emit_all_plugin_updates(app, &state.storage);
 }
 
 fn snap_zoom_level(raw: f64) -> f64 {

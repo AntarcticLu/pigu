@@ -17,6 +17,7 @@ import { ServerConnection } from "@/runtime/server/registry"
 import { useMcpToggle } from "@/providers/connect/mcp"
 import { DialogMcp } from "@/providers/connect/mcp-dialog"
 import { builtins } from "@/runtime/plugin/builtins"
+import { createDesktopPluginInstaller, type DesktopPluginCatalogEntry } from "@/runtime/plugin/desktop-native"
 import { usePluginHost } from "@/runtime/plugin/host"
 import { usePlatform } from "@/runtime/platform/platform"
 import { SettingsList } from "@/settings/list"
@@ -59,6 +60,9 @@ type PluginDisplayRow = {
   enabled: boolean
   custom: boolean
   detected?: boolean
+  desktopGui?: boolean
+  version?: string
+  manifestUrl?: string
 }
 
 export const SettingsExtensions: Component<{
@@ -73,6 +77,7 @@ export const SettingsExtensions: Component<{
   const dialog = useDialog()
   const platform = usePlatform()
   const host = usePluginHost()
+  const installer = createDesktopPluginInstaller(platform.plugins)
   const scopeStore = useExtensionScopeStore()
   const providers = useProviders(() => props.directory)
   const location = () => (props.directory ? { directory: props.directory } : data.location.default())
@@ -106,6 +111,38 @@ export const SettingsExtensions: Component<{
     description: "",
     query: "",
     scanning: false,
+  })
+
+  const [desktopInstall, setDesktopInstall] = createStore<{
+    open: boolean
+    manifestUrl: string
+    catalogUrl: string
+    busy: boolean
+    catalogBusy: boolean
+    updatingId: string
+    error: string
+    catalog: readonly DesktopPluginCatalogEntry[]
+  }>({
+    open: false,
+    manifestUrl: "",
+    catalogUrl: "",
+    busy: false,
+    catalogBusy: false,
+    updatingId: "",
+    error: "",
+    catalog: [],
+  })
+
+  createEffect(() => {
+    if (!installer || !desktopInstall.open || desktopInstall.catalogUrl) return
+    void installer
+      .getCatalogUrl()
+      .then((saved) => {
+        if (!saved) return
+        setDesktopInstall("catalogUrl", saved)
+        void refreshPluginCatalog(saved)
+      })
+      .catch(() => undefined)
   })
 
   const [skillForm, setSkillForm] = createStore({
@@ -341,14 +378,17 @@ export const SettingsExtensions: Component<{
 
     if (own()) {
       for (const inst of host.installed()) {
-        if (inst.builtin || builtinSet.has(inst.id) || byID.has(inst.id) || scopeStore.isPluginRemoved(inst.id)) continue
+        if (inst.builtin || builtinSet.has(inst.id) || byID.has(inst.id)) continue
         byID.set(inst.id, {
           id: inst.id,
-          name: inst.id,
+          name: inst.name || inst.id,
           target: inst.id,
-          description: inst.error ?? "",
+          description: inst.error ?? inst.description ?? "",
           enabled: inst.enabled,
           custom: false,
+          desktopGui: true,
+          version: inst.version,
+          manifestUrl: inst.manifestUrl,
         })
       }
     }
@@ -357,6 +397,7 @@ export const SettingsExtensions: Component<{
       if (scopeStore.isPluginRemoved(custom.id)) continue
       const builtinLocal = BUILTIN_LOCAL_AGENT_PLUGINS.find((item) => item.id === custom.id)
       const existing = byID.get(custom.id)
+      if (existing?.desktopGui) continue
       const isDsh = custom.id.startsWith("dsh:")
       const cleanedName = builtinLocal ? stripLegacyLocalPluginSuffix(custom.name) : custom.name
 
@@ -515,6 +556,15 @@ export const SettingsExtensions: Component<{
         .catch(() => undefined)
     }
 
+    if (item.desktopGui) {
+      const manager = platform.plugins?.manager
+      if (manager) {
+        void (enabled ? manager.enable(item.id) : manager.disable(item.id)).catch(() => undefined)
+      }
+
+      return
+    }
+
     if (item.custom) {
       scopeStore.saveCustomPlugin({
         id: item.id,
@@ -542,8 +592,135 @@ export const SettingsExtensions: Component<{
     })
   }
 
-  const deletePlugin = (id: string) => {
-    scopeStore.removePlugin(id)
+  const refreshPluginCatalog = async (overrideUrl?: string) => {
+    if (!installer) return
+    const targetUrl = (overrideUrl ?? desktopInstall.catalogUrl).trim()
+    setDesktopInstall({ catalogBusy: true, error: "" })
+    const result = await installer.fetchCatalog(targetUrl || undefined).catch((err: unknown) => {
+      setDesktopInstall("error", err instanceof Error ? err.message : String(err))
+
+      return undefined
+    })
+    setDesktopInstall("catalogBusy", false)
+    if (!result) return
+    setDesktopInstall({
+      catalogUrl: result.catalogUrl ?? targetUrl,
+      catalog: result.plugins,
+    })
+  }
+
+  const saveAndLoadCatalog = async () => {
+    if (!installer) return
+    const nextUrl = desktopInstall.catalogUrl.trim()
+    setDesktopInstall({ catalogBusy: true, error: "" })
+    const saved = await installer.setCatalogUrl(nextUrl).catch((err: unknown) => {
+      setDesktopInstall("error", err instanceof Error ? err.message : String(err))
+
+      return undefined
+    })
+    if (saved === undefined) {
+      setDesktopInstall("catalogBusy", false)
+
+      return
+    }
+    if (!saved) {
+      setDesktopInstall({ catalogBusy: false, catalogUrl: "", catalog: [] })
+      showToast({ title: language.tr("已清除插件目录源", "Plugin catalog URL cleared") })
+
+      return
+    }
+    await refreshPluginCatalog(saved)
+  }
+
+  const installDesktopPluginFromUrl = async (url?: string, sha256?: string) => {
+    if (!installer) return
+    const targetUrl = (url ?? desktopInstall.manifestUrl).trim()
+    if (!targetUrl) return
+    setDesktopInstall({ busy: true, error: "" })
+    const installed = await installer.installFromUrl(targetUrl, sha256).catch((err: unknown) => {
+      setDesktopInstall("error", err instanceof Error ? err.message : String(err))
+
+      return undefined
+    })
+    setDesktopInstall("busy", false)
+    if (!installed) return
+    if (!url) setDesktopInstall("manifestUrl", "")
+    showToast({
+      variant: "success",
+      title: language.tr(`已安装插件 ${installed.name ?? installed.id}`, `Installed ${installed.name ?? installed.id}`),
+      description: installed.version ? `v${installed.version}` : undefined,
+    })
+    if (desktopInstall.catalogUrl) void refreshPluginCatalog()
+  }
+
+  const installDesktopPluginFromDir = async () => {
+    if (!installer || platform.platform !== "desktop") return
+    const picked = await platform
+      .openDirectoryPickerDialog({ title: language.tr("选择插件目录（含 plugin.json）", "Select plugin folder (with plugin.json)") })
+      .catch(() => null)
+    const dir = Array.isArray(picked) ? picked[0] : picked
+    if (!dir) return
+    setDesktopInstall({ busy: true, error: "" })
+    const installed = await installer.installFromDir(dir).catch((err: unknown) => {
+      setDesktopInstall("error", err instanceof Error ? err.message : String(err))
+
+      return undefined
+    })
+    setDesktopInstall("busy", false)
+    if (!installed) return
+    showToast({
+      variant: "success",
+      title: language.tr(`已安装本地插件 ${installed.name ?? installed.id}`, `Installed ${installed.name ?? installed.id}`),
+    })
+  }
+
+  const updateDesktopPlugin = async (id: string) => {
+    if (!installer) return
+    setDesktopInstall({ updatingId: id, error: "" })
+    const res = await installer.update(id).catch((err: unknown) => {
+      showToast({
+        variant: "error",
+        title: language.tr("检查更新失败", "Update failed"),
+        description: err instanceof Error ? err.message : String(err),
+      })
+
+      return undefined
+    })
+    setDesktopInstall("updatingId", "")
+    if (!res) return
+    showToast({
+      variant: "success",
+      title: res.updated
+        ? language.tr(`插件 ${id} 已更新${res.version ? `至 v${res.version}` : ""}`, `Updated ${id}${res.version ? ` to v${res.version}` : ""}`)
+        : language.tr(`插件 ${id} 已是最新版本`, `${id} is already up to date`),
+    })
+    if (desktopInstall.catalogUrl) void refreshPluginCatalog()
+  }
+
+  const reloadDesktopPlugin = (id: string) => {
+    host.reload(id)
+    void platform.plugins?.manager.reload(id).catch(() => undefined)
+    showToast({ title: language.tr(`已重载插件 ${id}`, `Reloaded ${id}`) })
+  }
+
+  const deletePlugin = async (item: PluginDisplayRow) => {
+    if (item.desktopGui && installer) {
+      const ok = await installer.uninstall(item.id).catch((err: unknown) => {
+        showToast({
+          variant: "error",
+          title: language.tr("卸载插件失败", "Uninstall failed"),
+          description: err instanceof Error ? err.message : String(err),
+        })
+
+        return false
+      })
+      if (!ok) return
+      showToast({ variant: "success", title: language.tr(`已卸载插件 ${item.name}`, `Uninstalled ${item.name}`) })
+      if (desktopInstall.catalogUrl) void refreshPluginCatalog()
+
+      return
+    }
+    scopeStore.removePlugin(item.id)
     showToast({ variant: "success", title: language.tr("插件已删除", "Plugin deleted") })
   }
 
@@ -842,6 +1019,17 @@ export const SettingsExtensions: Component<{
                   />
                 </div>
                 <div class="flex items-center gap-1.5">
+                  <Show when={own() && installer}>
+                    <Button
+                      size="small"
+                      variant={desktopInstall.open ? "ghost" : "outline"}
+                      onClick={() => setDesktopInstall("open", (v) => !v)}
+                    >
+                      {desktopInstall.open
+                        ? language.tr("收起安装", "Close Installer")
+                        : language.tr("安装桌面插件", "Install Plugin")}
+                    </Button>
+                  </Show>
                   <Button
                     size="small"
                     variant="ghost"
@@ -873,6 +1061,119 @@ export const SettingsExtensions: Component<{
                   </Button>
                 </div>
               </div>
+
+              <Show when={own() && installer && desktopInstall.open}>
+                <div class="flex flex-col gap-3 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 p-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-12-medium text-v2-text-text-base">
+                      {language.tr("安装或更新外部桌面插件", "Install or Update External Desktop Plugins")}
+                    </span>
+                    <Button
+                      size="small"
+                      variant="outline"
+                      disabled={desktopInstall.busy}
+                      onClick={() => void installDesktopPluginFromDir()}
+                    >
+                      {language.tr("从本地目录安装...", "Install from Folder...")}
+                    </Button>
+                  </div>
+
+                  <Show when={desktopInstall.error}>
+                    <div class="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-11-regular text-red-500">
+                      {desktopInstall.error}
+                    </div>
+                  </Show>
+
+                  <div class="flex items-center gap-2">
+                    <div class="min-w-0 flex-1">
+                      <TextInput
+                        class="!w-full self-stretch"
+                        value={desktopInstall.manifestUrl}
+                        onInput={(event) => setDesktopInstall("manifestUrl", event.currentTarget.value)}
+                        placeholder={language.tr(
+                          "插件清单链接（https://.../plugin.json）",
+                          "Plugin manifest URL (https://.../plugin.json)",
+                        )}
+                      />
+                    </div>
+                    <Button
+                      size="small"
+                      variant="contrast"
+                      disabled={desktopInstall.busy || !desktopInstall.manifestUrl.trim()}
+                      onClick={() => void installDesktopPluginFromUrl()}
+                    >
+                      {desktopInstall.busy ? language.tr("安装中...", "Installing...") : language.tr("安装", "Install")}
+                    </Button>
+                  </div>
+
+                  <div class="flex flex-col gap-2 border-t border-v2-border-border-muted/60 pt-2.5">
+                    <span class="text-11-medium text-v2-text-text-muted">
+                      {language.tr("插件目录源（可选，支持一键安装与版本更新）", "Plugin Catalog Feed (optional, one-click install & updates)")}
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <div class="min-w-0 flex-1">
+                        <TextInput
+                          class="!w-full self-stretch"
+                          value={desktopInstall.catalogUrl}
+                          onInput={(event) => setDesktopInstall("catalogUrl", event.currentTarget.value)}
+                          placeholder={language.tr(
+                            "目录索引链接（https://.../catalog.json）",
+                            "Catalog JSON URL (https://.../catalog.json)",
+                          )}
+                        />
+                      </div>
+                      <Button
+                        size="small"
+                        variant="outline"
+                        disabled={desktopInstall.catalogBusy}
+                        onClick={() => void saveAndLoadCatalog()}
+                      >
+                        {desktopInstall.catalogBusy
+                          ? language.tr("拉取中...", "Loading...")
+                          : language.tr("保存并拉取", "Load Catalog")}
+                      </Button>
+                    </div>
+
+                    <Show when={desktopInstall.catalog.length > 0}>
+                      <div class="flex flex-col gap-1.5 pt-1">
+                        <For each={desktopInstall.catalog}>
+                          {(entry) => (
+                            <div class="flex items-center justify-between gap-2 rounded-md border border-v2-border-border-muted/70 bg-v2-background-bg-base/70 px-2.5 py-2">
+                              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <div class="flex items-center gap-1.5">
+                                  <span class="truncate text-12-medium text-v2-text-text-base">{entry.name}</span>
+                                  <Show when={entry.version}>
+                                    {(ver) => (
+                                      <span class="shrink-0 rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] leading-none text-v2-text-text-muted">
+                                        v{ver()}
+                                      </span>
+                                    )}
+                                  </Show>
+                                </div>
+                                <Show when={entry.description}>
+                                  <span class="truncate text-11-regular text-v2-text-text-faint">{entry.description}</span>
+                                </Show>
+                              </div>
+                              <Button
+                                size="small"
+                                variant={entry.installed && !entry.updateAvailable ? "ghost-muted" : "contrast"}
+                                disabled={desktopInstall.busy || (entry.installed && !entry.updateAvailable)}
+                                onClick={() => void installDesktopPluginFromUrl(entry.manifestUrl, entry.sha256 ?? undefined)}
+                              >
+                                {entry.installed
+                                  ? entry.updateAvailable
+                                    ? language.tr("更新", "Update")
+                                    : language.tr("已安装", "Installed")
+                                  : language.tr("一键安装", "Install")}
+                              </Button>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
 
               <Show when={pluginForm.open}>
                 <div class="flex flex-col gap-2.5 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 p-3">
@@ -919,6 +1220,18 @@ export const SettingsExtensions: Component<{
                         <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                           <div class="flex items-center gap-1.5">
                             <span class="settings-extension-name truncate">{item.name}</span>
+                            <Show when={item.desktopGui}>
+                              <span class="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] leading-none font-medium text-violet-500 dark:text-violet-400">
+                                {language.tr("桌面插件", "Desktop Plugin")}
+                              </span>
+                            </Show>
+                            <Show when={item.version}>
+                              {(ver) => (
+                                <span class="shrink-0 rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] leading-none text-v2-text-text-muted">
+                                  v{ver()}
+                                </span>
+                              )}
+                            </Show>
                             <Show when={item.id.startsWith("dsh:")}>
                               <span class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-600 dark:text-sky-400">
                                 {language.tr("DSH 插件", "DSH Plugin")}
@@ -945,12 +1258,38 @@ export const SettingsExtensions: Component<{
                         </div>
                       </div>
                       <div class="settings-extension-trailing flex items-center gap-1.5">
-                        <Button size="small" variant="ghost-muted" onClick={() => openEditPlugin(item)}>
-                          {language.tr("编辑", "Edit")}
-                        </Button>
-                        <Button size="small" variant="ghost-muted" onClick={() => deletePlugin(item.id)}>
-                          {language.tr("删除", "Delete")}
-                        </Button>
+                        <Show
+                          when={item.desktopGui}
+                          fallback={
+                            <>
+                              <Button size="small" variant="ghost-muted" onClick={() => openEditPlugin(item)}>
+                                {language.tr("编辑", "Edit")}
+                              </Button>
+                              <Button size="small" variant="ghost-muted" onClick={() => void deletePlugin(item)}>
+                                {language.tr("删除", "Delete")}
+                              </Button>
+                            </>
+                          }
+                        >
+                          <Show when={item.manifestUrl}>
+                            <Button
+                              size="small"
+                              variant="ghost-muted"
+                              disabled={desktopInstall.updatingId === item.id}
+                              onClick={() => void updateDesktopPlugin(item.id)}
+                            >
+                              {desktopInstall.updatingId === item.id
+                                ? language.tr("更新中...", "Updating...")
+                                : language.tr("更新", "Update")}
+                            </Button>
+                          </Show>
+                          <Button size="small" variant="ghost-muted" onClick={() => reloadDesktopPlugin(item.id)}>
+                            {language.tr("重载", "Reload")}
+                          </Button>
+                          <Button size="small" variant="ghost-muted" onClick={() => void deletePlugin(item)}>
+                            {language.tr("卸载", "Uninstall")}
+                          </Button>
+                        </Show>
                         <Switch
                           hideLabel
                           checked={item.enabled}

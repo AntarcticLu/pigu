@@ -1,19 +1,28 @@
 //! Thread-safe SQLite repository operations for projects, worktrees, KV, and sessions.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use pigu_schema::project::{
     ProjectCommands, ProjectIcon, ProjectInfo, ProjectTime, ProjectUpdateInput,
 };
-use pigu_schema::session::SessionSummary;
+use pigu_schema::provider::ModelRef;
+use pigu_schema::session::{
+    AssistantContent, AssistantTime, CreatedTime, ExternalSessionSummary, ExternalSourceApp,
+    ExternalTranscriptEntry, SessionMessage, SessionSummary, TokenUsage,
+};
 use pigu_schema::worktree::WorktreeDirectory;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
 
 use crate::error::{DbError, DbResult};
 use crate::migrate::{MigrationOutcome, OpenOptions, now_millis, open_and_prepare};
 use crate::paths::PiguPaths;
+
+const EXTERNAL_PARSER_VERSION: i64 = 8;
+const EXTERNAL_MESSAGE_SEQ_BASE: i64 = 1_000_000;
 
 /// High-level diagnostic counters for `pigu db status`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -53,8 +62,10 @@ pub struct ProjectUpsert {
 pub struct ExternalSessionUpsert {
     /// Deterministic Pigu session ID (`ses_ext_<source>_<sha1>`).
     pub id: String,
-    /// Source engine slug (`codex`, `claude`, `agy`, `deepseek-harness`, etc.).
+    /// Source engine slug (`codex`, `claude`, `agy`, `pi`, `deepseek-harness`, etc.).
     pub source: String,
+    /// Human-readable source label stored in `metadata.sourceLabel` (`Codex`, `Claude`, `AGY`, `Pi`, `DSH`, ...).
+    pub source_label: String,
     /// Raw upstream conversation ID.
     pub external_id: String,
     /// Working directory path.
@@ -73,6 +84,41 @@ pub struct ExternalSessionUpsert {
     pub synced_mtime_ms: i64,
     /// Transcript file path on disk.
     pub file_path: String,
+    /// Parsed conversation turns from the external transcript.
+    pub entries: Vec<ExternalTranscriptEntry>,
+}
+
+impl ExternalSessionUpsert {
+    /// Builds an [`ExternalSessionUpsert`] directly from a discovered [`ExternalSessionSummary`].
+    #[must_use]
+    pub fn from_summary(summary: &ExternalSessionSummary) -> Self {
+        Self {
+            id: summary.id.clone(),
+            source: summary.source.as_str().to_owned(),
+            source_label: summary.source_label.clone(),
+            external_id: summary.external_id.clone(),
+            directory: summary.cwd.clone(),
+            title: summary.title.clone(),
+            model: summary.model.clone(),
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+            synced_file_size: summary.file_size,
+            synced_mtime_ms: summary.updated_at,
+            file_path: summary.file_path.clone(),
+            entries: summary.entries.clone(),
+        }
+    }
+}
+
+/// Summary counters produced by [`PiguDb::repair_v120_corrupted_external_sessions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalRepairReport {
+    /// Number of empty/duplicate `v1.2.0` ghost rows removed.
+    pub deleted_ghosts: usize,
+    /// Number of corrupted rows restored from legacy DB or metadata/messages.
+    pub repaired_rows: usize,
+    /// Number of orphaned fallback `~/.pigu/projects/*` entries cleaned up.
+    pub cleaned_projects: usize,
 }
 
 /// Pure Pigu SQLite database handle.
@@ -453,73 +499,762 @@ impl PiguDb {
         })
     }
 
-    /// Upserts a discovered external CLI session if it is new or its transcript mtime/size changed.
+    /// Returns the set of external session IDs and transcript file paths owned by active
+    /// Pigu native/external sessions via `kv` (`plugin:%:session:%`), so external sync never
+    /// resurrects Pigu-owned child CLI rollouts as standalone sessions.
+    pub fn list_owned_external_child_refs(&self) -> DbResult<(HashSet<String>, HashSet<String>)> {
+        self.with_conn(|conn| {
+            let mut active_owners = HashSet::new();
+            let mut owner_stmt = conn.prepare("SELECT id FROM session_v2")?;
+            for id in owner_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+            {
+                active_owners.insert(id);
+            }
+
+            let mut owned_ids = HashSet::new();
+            let mut owned_paths = HashSet::new();
+            let mut stmt =
+                conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'plugin:%:session:%'")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (key, raw_val) in rows.flatten() {
+                let Some(idx) = key.find(":session:") else {
+                    continue;
+                };
+                let owner_id = &key[idx + ":session:".len()..];
+                if owner_id.is_empty() || !active_owners.contains(owner_id) {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&raw_val) else {
+                    continue;
+                };
+                extract_owned_child_refs_from_kv(&val, owner_id, &mut owned_ids, &mut owned_paths);
+            }
+            Ok((owned_ids, owned_paths))
+        })
+    }
+
+    /// Upserts a discovered external CLI session if it is new, corrupted by `v1.2.0`,
+    /// missing messages, or its transcript mtime/size changed.
     /// Returns `true` when the row was inserted or updated, `false` when skipped as unchanged.
     pub fn upsert_external_session(&self, item: &ExternalSessionUpsert) -> DbResult<bool> {
-        self.with_conn(|conn| {
-            let existing_meta: Option<String> = conn
+        self.with_conn_mut(|conn| {
+            let existing: Option<ExistingExternalSessionRow> = conn
                 .query_row(
-                    "SELECT metadata FROM session_v2 WHERE id = ?1",
+                    "SELECT project_id, directory, title, metadata, model, time_updated
+                     FROM session_v2
+                     WHERE id = ?1",
                     params![item.id],
-                    |row| row.get(0),
+                    |row| {
+                        Ok(ExistingExternalSessionRow {
+                            project_id: row.get(0)?,
+                            directory: row.get(1)?,
+                            title: row.get(2)?,
+                            metadata: row.get(3)?,
+                            model: row.get(4)?,
+                            time_updated: row.get(5)?,
+                        })
+                    },
                 )
                 .optional()?;
 
-            if let Some(raw_meta) = existing_meta
-                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_meta)
-            {
-                let same_size = parsed
-                    .get("syncedFileSize")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(item.synced_file_size);
-                let same_mtime = parsed
-                    .get("syncedMtimeMs")
-                    .and_then(serde_json::Value::as_i64)
-                    == Some(item.synced_mtime_ms);
-                if same_size && same_mtime {
-                    return Ok(false);
+            let (existing_msg_count, has_native_msgs): (i64, bool) = if existing.is_some() {
+                let total: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_message WHERE session_id = ?1",
+                    params![item.id],
+                    |r| r.get(0),
+                )?;
+                let native: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_message WHERE session_id = ?1 AND id NOT LIKE 'msg_ext_%'",
+                    params![item.id],
+                    |r| r.get(0),
+                )?;
+                (total, native > 0)
+            } else {
+                (0, false)
+            };
+
+            let mut existing_meta_obj: Map<String, Value> = Map::new();
+            let mut is_corrupted_v120 = false;
+            if let Some(ref prev) = existing {
+                if let Some(meta_str) = prev.metadata.as_deref()
+                    && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(meta_str)
+                {
+                    let is_v120 = is_corrupted_v120_metadata(&map);
+                    is_corrupted_v120 =
+                        is_v120 || prev.title.as_deref().is_some_and(is_broken_fallback_title);
+
+                    let same_size = map.get("syncedFileSize").and_then(Value::as_u64)
+                        == Some(item.synced_file_size);
+                    let same_mtime = map.get("syncedMtimeMs").and_then(Value::as_i64)
+                        == Some(item.synced_mtime_ms);
+                    let needs_messages = !item.entries.is_empty() && existing_msg_count == 0;
+                    if !is_corrupted_v120 && same_size && same_mtime && !needs_messages {
+                        return Ok(false);
+                    }
+                    existing_meta_obj = map;
+                } else {
+                    is_corrupted_v120 = true;
                 }
             }
 
-            let project_id = ensure_project_for_directory(conn, &item.directory)?;
-            let metadata = serde_json::json!({
-                "externalSource": item.source,
-                "externalID": item.external_id,
-                "externalFilePath": item.file_path,
-                "syncedFileSize": item.synced_file_size,
-                "syncedMtimeMs": item.synced_mtime_ms,
-                "parserEngine": "pigu-rust"
-            });
-            let metadata_str = serde_json::to_string(&metadata)?;
+            // Preserve non-fallback existing directory if the newly discovered one is a fallback dir.
+            let (final_project_id, final_directory) = if let Some(ref prev) = existing
+                && !is_fallback_project_dir(&prev.directory)
+                && Path::new(&prev.directory).is_dir()
+                && is_fallback_project_dir(&item.directory)
+            {
+                (prev.project_id.clone(), prev.directory.clone())
+            } else {
+                let pid = ensure_project_for_directory(conn, &item.directory)?;
+                (pid, item.directory.clone())
+            };
+
+            // Preserve intentional non-fallback titles on already healthy rows; repair broken fallback titles.
+            let final_title = if let Some(ref prev) = existing
+                && let Some(ref prev_title) = prev.title
+                && !is_corrupted_v120
+                && !prev_title.trim().is_empty()
+                && !is_broken_fallback_title(prev_title)
+            {
+                prev_title.clone()
+            } else {
+                item.title.clone()
+            };
+
+            let canonical_source_label = if item.source_label.trim().is_empty() {
+                ExternalSourceApp::from_slug(&item.source)
+                    .map_or_else(|| item.source.clone(), |s| s.source_label().to_owned())
+            } else {
+                item.source_label.clone()
+            };
+
+            // Build canonical TS-compatible `metadata` (stripping broken v1.2.0 keys).
+            existing_meta_obj.remove("externalSource");
+            existing_meta_obj.remove("externalFilePath");
+            existing_meta_obj.remove("parserEngine");
+            existing_meta_obj.insert("source".to_owned(), Value::String(item.source.clone()));
+            existing_meta_obj.insert(
+                "sourceLabel".to_owned(),
+                Value::String(canonical_source_label),
+            );
+            existing_meta_obj.insert(
+                "externalID".to_owned(),
+                Value::String(item.external_id.clone()),
+            );
+            existing_meta_obj.insert("filePath".to_owned(), Value::String(item.file_path.clone()));
+            existing_meta_obj.insert(
+                "parserVersion".to_owned(),
+                Value::Number(EXTERNAL_PARSER_VERSION.into()),
+            );
+            existing_meta_obj.insert(
+                "syncedFileSize".to_owned(),
+                Value::Number(item.synced_file_size.into()),
+            );
+            existing_meta_obj.insert(
+                "syncedMtimeMs".to_owned(),
+                Value::Number(item.synced_mtime_ms.into()),
+            );
+            let metadata_str = serde_json::to_string(&Value::Object(existing_meta_obj))?;
+
+            let model_ref = build_local_model_ref(&item.source, item.model.as_deref());
+            let model_json = serde_json::to_string(&model_ref)?;
+            let final_model_json = if let Some(ref prev) = existing
+                && let Some(ref prev_model_raw) = prev.model
+                && !is_corrupted_v120
+                && serde_json::from_str::<ModelRef>(prev_model_raw)
+                    .is_ok_and(|m| m.provider_id != "default" && m.provider_id != "native-cli")
+            {
+                prev_model_raw.clone()
+            } else {
+                model_json
+            };
+
+            let final_updated = if let Some(ref prev) = existing {
+                if has_native_msgs {
+                    prev.time_updated.max(item.updated_at)
+                } else if is_corrupted_v120 {
+                    item.updated_at
+                } else {
+                    prev.time_updated.max(item.updated_at)
+                }
+            } else {
+                item.updated_at
+            };
+
             let slug = format!("ext-{}", item.id.chars().take(24).collect::<String>());
             let version = env!("CARGO_PKG_VERSION");
 
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO session_v2 (
-                    id, project_id, slug, directory, title, version, metadata, model, time_created, time_updated
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    id, project_id, slug, directory, title, version, metadata, agent, model,
+                    time_created, time_updated, time_idle, time_viewed, idle_outcome
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'build', ?8, ?9, ?10, ?10, ?10, 'succeeded')
                  ON CONFLICT(id) DO UPDATE SET
                     project_id = excluded.project_id,
                     directory = excluded.directory,
                     title = excluded.title,
                     metadata = excluded.metadata,
-                    model = COALESCE(excluded.model, session_v2.model),
-                    time_updated = MAX(session_v2.time_updated, excluded.time_updated)",
+                    model = excluded.model,
+                    time_updated = excluded.time_updated,
+                    time_idle = COALESCE(session_v2.time_idle, excluded.time_idle)",
                 params![
                     item.id,
-                    project_id,
+                    final_project_id,
                     slug,
-                    item.directory,
-                    item.title,
+                    final_directory,
+                    final_title,
                     version,
                     metadata_str,
-                    item.model,
+                    final_model_json,
                     item.created_at,
-                    item.updated_at,
+                    final_updated,
                 ],
             )?;
+
+            // Populate `session_message` when missing or when a purely external session grew on disk.
+            if !item.entries.is_empty() && (existing_msg_count == 0 || !has_native_msgs) {
+                if existing_msg_count > 0 && !has_native_msgs {
+                    tx.execute(
+                        "DELETE FROM session_part WHERE session_id = ?1 AND message_id LIKE 'msg_ext_%'",
+                        params![item.id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM session_message WHERE session_id = ?1 AND id LIKE 'msg_ext_%'",
+                        params![item.id],
+                    )?;
+                }
+                insert_external_entries_in_tx(&tx, &item.id, &item.source, &model_ref, &item.entries)?;
+            }
+
+            tx.execute(
+                "UPDATE project
+                 SET time_active = MAX(COALESCE(time_active, 0), ?1)
+                 WHERE id = ?2",
+                params![final_updated, final_project_id],
+            )?;
+
+            tx.commit()?;
             Ok(true)
         })
+    }
+
+    /// Automatically heals any `session_v2` rows damaged by the initial `v1.2.0` external scanner:
+    /// 1. Removes empty duplicate `v1.2.0` ghost rows (e.g. wrong-hash `"Pi Session"` rows with 0 messages)
+    ///    not present in `valid_discovered_ids`.
+    /// 2. Restores remaining corrupted rows (which still hold messages) from `legacy_db_path` when available,
+    ///    otherwise repairs `metadata.source`/`sourceLabel`/`filePath`, JSON `model`, and recovers titles
+    ///    from the first user message in `session_message`.
+    /// 3. Cleans up orphaned `~/.pigu/projects/*` fallback projects left with zero sessions.
+    pub fn repair_v120_corrupted_external_sessions(
+        &self,
+        valid_discovered_ids: &HashSet<String>,
+        legacy_db_path: Option<&Path>,
+    ) -> DbResult<ExternalRepairReport> {
+        let mut report = ExternalRepairReport::default();
+
+        // Collect all rows that still look damaged by v1.2.0 (missing `metadata.source` or `parserEngine = pigu-rust`).
+        let damaged: Vec<DamagedExternalSessionRow> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title, s.metadata,
+                        (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id) AS msg_cnt
+                 FROM session_v2 s
+                 WHERE s.id LIKE 'ses_ext_%'
+                   AND (
+                     json_extract(s.metadata, '$.parserEngine') = 'pigu-rust'
+                     OR json_extract(s.metadata, '$.source') IS NULL
+                     OR (
+                       json_extract(s.metadata, '$.externalSource') IS NOT NULL
+                       AND json_extract(s.metadata, '$.source') IS NULL
+                     )
+                   )",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(DamagedExternalSessionRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    metadata: r.get(2)?,
+                    msg_count: r.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                out.push(row);
+            }
+            Ok(out)
+        })?;
+
+        if damaged.is_empty() {
+            return Ok(report);
+        }
+
+        // Preload intact original rows from `opencode.db` (read-only) if present.
+        let need_legacy_ids: Vec<String> = damaged
+            .iter()
+            .filter(|row| row.msg_count > 0 || valid_discovered_ids.contains(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
+        let legacy_rows = legacy_db_path
+            .filter(|p| p.is_file() && !need_legacy_ids.is_empty())
+            .map(|p| load_legacy_session_rows(p, &need_legacy_ids))
+            .unwrap_or_default();
+
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+
+            for row in &damaged {
+                let id = &row.id;
+                let title_opt = &row.title;
+                let raw_meta_opt = &row.metadata;
+                let msg_count = row.msg_count;
+                let meta_obj: Option<Map<String, Value>> = raw_meta_opt
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.as_object().cloned());
+                let is_v120_rust = meta_obj
+                    .as_ref()
+                    .and_then(|m| m.get("parserEngine").and_then(Value::as_str))
+                    == Some("pigu-rust");
+
+                // 1. Delete empty ghost rows created by broken v1.2.0 scanner (e.g. wrong-hash Pi Session).
+                if is_v120_rust && msg_count == 0 && !valid_discovered_ids.contains(id) {
+                    tx.execute("DELETE FROM session_v2 WHERE id = ?1", params![id])?;
+                    report.deleted_ghosts += 1;
+                    continue;
+                }
+
+                // 2. Restore intact row from untouched legacy DB (`opencode.db`) if present.
+                if let Some(orig) = legacy_rows.get(id) {
+                    let project_id = ensure_project_for_directory(&tx, &orig.directory)?;
+                    tx.execute(
+                        "UPDATE session_v2
+                         SET project_id = ?1,
+                             directory = ?2,
+                             path = ?3,
+                             title = ?4,
+                             metadata = ?5,
+                             model = COALESCE(?6, model),
+                             time_updated = ?7
+                         WHERE id = ?8",
+                        params![
+                            project_id,
+                            orig.directory,
+                            orig.path,
+                            orig.title,
+                            orig.metadata,
+                            orig.model,
+                            orig.time_updated,
+                            id,
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE project SET time_active = MAX(COALESCE(time_active, 0), ?1) WHERE id = ?2",
+                        params![orig.time_updated, project_id],
+                    )?;
+                    report.repaired_rows += 1;
+                    continue;
+                }
+
+                // 3. Fallback in-place repair: fix metadata keys, model JSON, and recover title from messages.
+                let inferred_source = meta_obj
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("source")
+                            .or_else(|| m.get("externalSource"))
+                            .and_then(Value::as_str)
+                    })
+                    .and_then(ExternalSourceApp::from_slug)
+                    .or_else(|| ExternalSourceApp::from_session_id(id));
+
+                if let Some(src) = inferred_source {
+                    let mut next_meta = meta_obj.unwrap_or_default();
+                    let prev_file_path = next_meta
+                        .get("filePath")
+                        .or_else(|| next_meta.get("externalFilePath"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    next_meta.remove("externalSource");
+                    next_meta.remove("externalFilePath");
+                    next_meta.remove("parserEngine");
+                    next_meta.insert("source".to_owned(), Value::String(src.as_str().to_owned()));
+                    next_meta.insert(
+                        "sourceLabel".to_owned(),
+                        Value::String(src.source_label().to_owned()),
+                    );
+                    if let Some(fp) = prev_file_path {
+                        next_meta.insert("filePath".to_owned(), Value::String(fp));
+                    }
+                    next_meta.insert(
+                        "parserVersion".to_owned(),
+                        Value::Number(EXTERNAL_PARSER_VERSION.into()),
+                    );
+                    let meta_str = serde_json::to_string(&Value::Object(next_meta))?;
+
+                    let repaired_title = if title_opt
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty() || is_broken_fallback_title(t))
+                    {
+                        recover_title_from_first_user_message(&tx, id)
+                            .or_else(|| title_opt.clone())
+                    } else {
+                        title_opt.clone()
+                    };
+
+                    let model_json = serde_json::to_string(&build_local_model_ref(src.as_str(), None))?;
+                    tx.execute(
+                        "UPDATE session_v2
+                         SET title = ?1,
+                             metadata = ?2,
+                             model = CASE
+                               WHEN model IS NULL OR model = '' OR substr(trim(model), 1, 1) != '{' THEN ?3
+                               ELSE model
+                             END
+                         WHERE id = ?4",
+                        params![repaired_title, meta_str, model_json, id],
+                    )?;
+                    report.repaired_rows += 1;
+                }
+            }
+
+            // 4. Clean up orphaned fallback `~/.pigu/projects/*` entries left empty after ghost removal / restore.
+            let orphan_projects: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT p.id FROM project p
+                     WHERE (p.worktree LIKE '%/.pigu/projects/%' OR p.worktree LIKE '%\\.pigu\\projects\\%')
+                       AND NOT EXISTS (SELECT 1 FROM session_v2 s WHERE s.project_id = p.id)",
+                )?;
+                stmt.query_map([], |r| r.get::<_, String>(0))?
+                    .flatten()
+                    .collect()
+            };
+            for pid in orphan_projects {
+                tx.execute("DELETE FROM project WHERE id = ?1", params![pid])?;
+                report.cleaned_projects += 1;
+            }
+
+            tx.commit()?;
+            Ok(report)
+        })
+    }
+}
+
+struct ExistingExternalSessionRow {
+    project_id: String,
+    directory: String,
+    title: Option<String>,
+    metadata: Option<String>,
+    model: Option<String>,
+    time_updated: i64,
+}
+
+struct DamagedExternalSessionRow {
+    id: String,
+    title: Option<String>,
+    metadata: Option<String>,
+    msg_count: i64,
+}
+
+struct LegacySessionBackupRow {
+    directory: String,
+    path: Option<String>,
+    title: Option<String>,
+    metadata: String,
+    model: Option<String>,
+    time_updated: i64,
+}
+
+fn load_legacy_session_rows(
+    legacy_db_path: &Path,
+    ids: &[String],
+) -> HashMap<String, LegacySessionBackupRow> {
+    let Ok(conn) = Connection::open_with_flags(
+        legacy_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT directory, path, title, metadata, model, time_updated
+         FROM session_v2
+         WHERE id = ?1",
+    ) else {
+        return out;
+    };
+    for id in ids {
+        let row = stmt
+            .query_row(params![id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((directory, path, title, Some(metadata), model, time_updated)) = row
+            && serde_json::from_str::<Value>(&metadata)
+                .ok()
+                .and_then(|v| v.get("source").and_then(Value::as_str).map(str::to_owned))
+                .is_some()
+        {
+            out.insert(
+                id.clone(),
+                LegacySessionBackupRow {
+                    directory,
+                    path,
+                    title,
+                    metadata,
+                    model,
+                    time_updated,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn recover_title_from_first_user_message(conn: &Connection, session_id: &str) -> Option<String> {
+    let raw: String = conn
+        .query_row(
+            "SELECT data FROM session_message
+             WHERE session_id = ?1 AND type = 'user'
+             ORDER BY seq ASC
+             LIMIT 1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let text = val.get("text").and_then(Value::as_str)?;
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('<') && !l.starts_with("```"))?;
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title: String = collapsed.chars().take(64).collect();
+    (!title.is_empty()).then_some(title)
+}
+
+fn build_local_model_ref(source: &str, detected_model: Option<&str>) -> ModelRef {
+    let clean = detected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "<synthetic>");
+    let model_id = match clean {
+        Some(m) if m.starts_with(&format!("{source}/")) => m.to_owned(),
+        Some(m) => format!("{source}/{m}"),
+        None => source.to_owned(),
+    };
+    ModelRef {
+        provider_id: "local".to_owned(),
+        id: model_id,
+        variant: None,
+    }
+}
+
+fn is_corrupted_v120_metadata(map: &Map<String, Value>) -> bool {
+    map.get("parserEngine").and_then(Value::as_str) == Some("pigu-rust")
+        || map
+            .get("source")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+}
+
+fn is_broken_fallback_title(title: &str) -> bool {
+    matches!(
+        title.trim(),
+        "Pi Session"
+            | "Antigravity Session"
+            | "Codex Session"
+            | "Claude Code Session"
+            | "Claude Session"
+            | "DSH Session"
+            | "OpenCode Session"
+            | "Cursor Session"
+            | "Grok Session"
+            | "WorkBuddy Session"
+    )
+}
+
+fn is_fallback_project_dir(dir: &str) -> bool {
+    let norm = dir.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.pigu/projects/")
+}
+
+fn make_external_message_id(session_id: &str, seq: i64) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{session_id}:{seq}").as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("msg_ext_{digest}_{seq}")
+}
+
+fn insert_external_entries_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    source: &str,
+    default_model: &ModelRef,
+    entries: &[ExternalTranscriptEntry],
+) -> DbResult<()> {
+    for (idx, entry) in entries.iter().enumerate() {
+        let seq = EXTERNAL_MESSAGE_SEQ_BASE + i64::try_from(idx).unwrap_or(0) + 1;
+        let msg_id = make_external_message_id(session_id, seq);
+        let msg = match entry {
+            ExternalTranscriptEntry::User { text, time } => SessionMessage::User {
+                id: msg_id.clone(),
+                session_id: session_id.to_owned(),
+                text: text.clone(),
+                files: Vec::new(),
+                metadata: None,
+                time: CreatedTime { created: *time },
+            },
+            ExternalTranscriptEntry::Assistant {
+                text,
+                thinking,
+                model,
+                time,
+            } => {
+                let mut content = Vec::new();
+                if let Some(th) = thinking.as_ref().filter(|s| !s.trim().is_empty()) {
+                    content.push(AssistantContent::Reasoning {
+                        text: th.clone(),
+                        created: Some(*time),
+                        completed: Some(*time),
+                    });
+                }
+                if let Some(txt) = text.as_ref().filter(|s| !s.trim().is_empty()) {
+                    content.push(AssistantContent::Text {
+                        text: txt.clone(),
+                        created: Some(*time),
+                        completed: Some(*time),
+                    });
+                }
+                if content.is_empty() {
+                    continue;
+                }
+                let item_model = model.as_deref().map_or_else(
+                    || default_model.clone(),
+                    |m| build_local_model_ref(source, Some(m)),
+                );
+                SessionMessage::Assistant {
+                    id: msg_id.clone(),
+                    session_id: session_id.to_owned(),
+                    agent: "build".to_owned(),
+                    model: item_model,
+                    content,
+                    finish: Some("stop".to_owned()),
+                    error: None,
+                    cost: 0.0,
+                    tokens: TokenUsage::default(),
+                    time: AssistantTime {
+                        created: *time,
+                        streamed: Some(*time),
+                        completed: Some(*time),
+                    },
+                }
+            }
+        };
+
+        let data_json = serde_json::to_string(&msg)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                msg.id(),
+                session_id,
+                msg.message_type(),
+                seq,
+                msg.created_at(),
+                data_json,
+            ],
+        )?;
+
+        if let SessionMessage::Assistant { content, time, .. } = &msg {
+            for (ordinal_idx, part) in content.iter().enumerate() {
+                let ordinal = i64::try_from(ordinal_idx).unwrap_or(0);
+                let part_type = match part {
+                    AssistantContent::Text { .. } => "text",
+                    AssistantContent::Reasoning { .. } => "reasoning",
+                    AssistantContent::Tool { .. } => "tool",
+                };
+                let part_json = serde_json::to_string(part)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
+                    params![msg_id, session_id, ordinal, part_type, time.created, part_json],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_owned_child_refs_from_kv(
+    val: &Value,
+    owner_id: &str,
+    owned_ids: &mut HashSet<String>,
+    owned_paths: &mut HashSet<String>,
+) {
+    let mut push = |source_slug: &str, child_id: Option<&str>, child_path: Option<&str>| {
+        let ext_id = child_id.and_then(|cid| {
+            let src = ExternalSourceApp::from_slug(source_slug)?;
+            let mut hasher = Sha1::new();
+            hasher.update(format!("{}:{cid}", src.as_str()).as_bytes());
+            Some(format!(
+                "ses_ext_{}_{}",
+                src.as_str(),
+                hex::encode(hasher.finalize())
+            ))
+        });
+        if let Some(ref eid) = ext_id
+            && eid != owner_id
+        {
+            owned_ids.insert(eid.clone());
+        }
+        if let Some(fp) = child_path.map(str::trim).filter(|s| !s.is_empty())
+            && ext_id.as_deref() != Some(owner_id)
+        {
+            owned_paths.insert(fp.to_owned());
+        }
+    };
+
+    push(
+        "claude",
+        val.get("claudeSessionId").and_then(Value::as_str),
+        val.get("claudeFilePath").and_then(Value::as_str),
+    );
+    push(
+        "codex",
+        val.get("codexSessionId").and_then(Value::as_str),
+        val.get("codexFilePath").and_then(Value::as_str),
+    );
+    if let Some(retired) = val.get("retiredChildSessions").and_then(Value::as_array) {
+        for item in retired {
+            if let Some(src) = item.get("source").and_then(Value::as_str) {
+                push(
+                    src,
+                    item.get("sessionId").and_then(Value::as_str),
+                    item.get("filePath").and_then(Value::as_str),
+                );
+            }
+        }
+    }
+    if let Some(engines) = val.get("engines").and_then(Value::as_object) {
+        for (src, rec) in engines {
+            push(
+                src,
+                rec.get("sessionId").and_then(Value::as_str),
+                rec.get("filePath").and_then(Value::as_str),
+            );
+        }
     }
 }
 
@@ -757,34 +1492,150 @@ mod tests {
     }
 
     #[test]
-    fn external_session_upsert_skips_unchanged_mtime_and_size() {
+    fn external_session_upsert_skips_unchanged_and_writes_canonical_metadata_and_messages() {
         let dir = TempDir::new().unwrap();
         let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
 
         let item = ExternalSessionUpsert {
-            id: "ses_ext_codex_abc".into(),
-            source: "codex".into(),
-            external_id: "thread-1".into(),
+            id: "ses_ext_pi_abc".into(),
+            source: "pi".into(),
+            source_label: "Pi".into(),
+            external_id: "--Users-al-pipe-net--/2026-12-20_abc.jsonl".into(),
             directory: dir.path().display().to_string(),
             title: "Build rust backend".into(),
-            model: Some("gpt-5.4".into()),
+            model: Some("claude-sonnet-4".into()),
             created_at: 1000,
             updated_at: 2000,
             synced_file_size: 4096,
             synced_mtime_ms: 2000,
             file_path: "/tmp/rollout.jsonl".into(),
+            entries: vec![
+                ExternalTranscriptEntry::User {
+                    text: "Build rust backend".into(),
+                    time: 1000,
+                },
+                ExternalTranscriptEntry::Assistant {
+                    text: Some("Working on it!".into()),
+                    thinking: None,
+                    model: Some("claude-sonnet-4".into()),
+                    time: 1500,
+                },
+            ],
         };
 
         assert!(db.upsert_external_session(&item).unwrap());
         assert!(!db.upsert_external_session(&item).unwrap());
 
+        let info = db.get_session("ses_ext_pi_abc").unwrap().unwrap();
+        assert_eq!(info.title.as_deref(), Some("Build rust backend"));
+        let meta = info.metadata.unwrap();
+        assert_eq!(meta["source"], "pi");
+        assert_eq!(meta["sourceLabel"], "Pi");
+        assert_eq!(meta["filePath"], "/tmp/rollout.jsonl");
+        assert!(meta.get("externalSource").is_none());
+        let model = info.model.unwrap();
+        assert_eq!(model.provider_id, "local");
+        assert_eq!(model.id, "pi/claude-sonnet-4");
+
+        let (msgs, _) = db.list_messages("ses_ext_pi_abc", 20, 0, false).unwrap();
+        assert_eq!(msgs.len(), 2);
+
         let mut updated = item;
         updated.synced_file_size = 8192;
         updated.updated_at = 3000;
         assert!(db.upsert_external_session(&updated).unwrap());
+    }
 
-        let sessions = db.list_sessions(None, 10).unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].title.as_deref(), Some("Build rust backend"));
+    #[test]
+    fn repair_v120_removes_empty_pi_ghosts_and_heals_corrupted_rows() {
+        let dir = TempDir::new().unwrap();
+        let legacy_path = dir.path().join("opencode.db");
+        let pigu_path = dir.path().join("pigu.db");
+
+        // Build legacy opencode.db with intact AGY session.
+        {
+            let legacy = PiguDb::open(&OpenOptions::fresh(legacy_path.clone())).unwrap();
+            let intact = ExternalSessionUpsert {
+                id: "ses_ext_agy_old1".into(),
+                source: "agy".into(),
+                source_label: "AGY".into(),
+                external_id: "conv-old1".into(),
+                directory: dir.path().display().to_string(),
+                title: "Original Intact AGY Title".into(),
+                model: None,
+                created_at: 1000,
+                updated_at: 2000,
+                synced_file_size: 100,
+                synced_mtime_ms: 2000,
+                file_path: "/tmp/old.jsonl".into(),
+                entries: vec![ExternalTranscriptEntry::User {
+                    text: "Original Intact AGY Title".into(),
+                    time: 1000,
+                }],
+            };
+            legacy.upsert_external_session(&intact).unwrap();
+        }
+
+        // Open pigu.db migrated from legacy, then simulate v1.2.0 damage:
+        // 1) Corrupted existing AGY row (overwritten with "Antigravity Session" & externalSource)
+        // 2) Duplicate empty v1.2.0 Pi ghost row ("Pi Session" with 0 messages)
+        let db = PiguDb::open(&OpenOptions::with_legacy_migration(
+            pigu_path,
+            Some(legacy_path.clone()),
+        ))
+        .unwrap();
+
+        let fallback_dir = dir.path().join(".pigu/projects/历史会话");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        let fallback_str = fallback_dir.display().to_string();
+
+        db.with_conn(|conn| {
+            let fb_pid = ensure_project_for_directory(conn, &fallback_str)?;
+            let broken_agy_meta = serde_json::json!({
+                "externalSource": "agy",
+                "externalID": "conv-old1",
+                "externalFilePath": "/tmp/old.jsonl",
+                "parserEngine": "pigu-rust"
+            })
+            .to_string();
+            conn.execute(
+                "UPDATE session_v2 SET project_id = ?1, directory = ?2, title = 'Antigravity Session', metadata = ?3 WHERE id = 'ses_ext_agy_old1'",
+                params![fb_pid, fallback_str, broken_agy_meta],
+            )?;
+
+            let broken_pi_meta = serde_json::json!({
+                "externalSource": "pi",
+                "externalID": "2026-12-20_ghost",
+                "externalFilePath": "/tmp/ghost.jsonl",
+                "parserEngine": "pigu-rust"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, metadata, time_created, time_updated)
+                 VALUES ('ses_ext_pi_ghost', ?1, 'ext-ghost', ?2, 'Pi Session', '1.2.0', ?3, 1000, 2000)",
+                params![fb_pid, fallback_str, broken_pi_meta],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let report = db
+            .repair_v120_corrupted_external_sessions(&HashSet::new(), Some(&legacy_path))
+            .unwrap();
+        assert_eq!(report.deleted_ghosts, 1);
+        assert_eq!(report.repaired_rows, 1);
+        assert_eq!(report.cleaned_projects, 1);
+
+        // Ghost Pi row is gone.
+        assert!(db.get_session("ses_ext_pi_ghost").unwrap().is_none());
+
+        // AGY row is completely restored to original title, directory, and metadata.source!
+        let restored = db.get_session("ses_ext_agy_old1").unwrap().unwrap();
+        assert_eq!(restored.title.as_deref(), Some("Original Intact AGY Title"));
+        assert_eq!(
+            restored.location.directory,
+            dir.path().display().to_string()
+        );
+        assert_eq!(restored.metadata.unwrap()["source"], "agy");
     }
 }

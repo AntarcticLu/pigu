@@ -38,6 +38,8 @@ import { RecentlyClosedTabsMenu } from "./recently-closed-tabs-menu"
 import { useSettingsDialog } from "@/settings/command"
 import { TitlebarItems, useTitlebarItems } from "@/runtime/plugin/titlebar-items"
 import { createRouteTabSync } from "./route-sync"
+import { AccountCenter } from "./account-center"
+import { SidebarAppSwitcher, useActiveWorkspaceSidebar, WorkspaceSidebarView } from "./app-switcher"
 
 export const newTabCommand = { id: "tab.new", keybind: "mod+t,mod+n" }
 
@@ -253,6 +255,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
             const preparing = routeSync.preparing
             const session = routeSync.session
             const currentTab = routeSync.currentTab
+            const activeWorkspaceSidebar = useActiveWorkspaceSidebar()
 
             makeEventListener(window, SESSION_TABS_REMOVED_EVENT, (event) => {
               const detail = readSessionTabsRemovedDetail(event)
@@ -310,6 +313,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 case "settings":
                 case "connect":
                 case "components":
+                case "workspace":
                 case "home": {
                   const selection = layout.home.selection()
 
@@ -888,22 +892,37 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                             </Show>
                             <div class="flex w-full shrink-0 flex-col gap-[3px]">
                               <Show when={!homeInSidebarHeader()}>{homeButton(true)}</Show>
-                              {searchButton(true)}
+                              <SidebarAppSwitcher />
                             </div>
                             <div class="h-4 w-full shrink-0" aria-hidden="true" />
                             <div class="flex min-h-0 flex-1 flex-col gap-1">
                               <Show
-                                when={settings.appearance.tabLayout() === "inbox"}
+                                when={activeWorkspaceSidebar()}
+                                keyed
                                 fallback={
                                   <Show
-                                    when={settings.general.sidebarOrganize() === "projects"}
-                                    fallback={verticalTabStrip()}
+                                    when={settings.appearance.tabLayout() === "inbox"}
+                                    fallback={
+                                      <Show
+                                        when={settings.general.sidebarOrganize() === "projects"}
+                                        fallback={verticalTabStrip()}
+                                      >
+                                        <SidebarOrganized currentTab={currentTab()}>{verticalTabStrip}</SidebarOrganized>
+                                      </Show>
+                                    }
                                   >
-                                    <SidebarOrganized currentTab={currentTab()}>{verticalTabStrip}</SidebarOrganized>
+                                    <SidebarInbox />
                                   </Show>
                                 }
                               >
-                                <SidebarInbox />
+                                {(sidebar) => (
+                                  <WorkspaceSidebarView
+                                    plugin={sidebar.plugin}
+                                    routeId={sidebar.routeId}
+                                    subpath={sidebar.subpath}
+                                    renderSidebar={sidebar.renderSidebar}
+                                  />
+                                )}
                               </Show>
                             </div>
                             <Show when={titlebarItems.ids().length > 0}>
@@ -911,6 +930,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                 <TitlebarItems items={titlebarItems} vertical />
                               </div>
                             </Show>
+                            <AccountCenter />
                           </Portal>
                         )}
                       </Show>

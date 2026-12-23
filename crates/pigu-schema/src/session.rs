@@ -72,6 +72,48 @@ impl ExternalSourceApp {
         }
     }
 
+    /// Canonical `metadata.sourceLabel` stored in `session_v2` (matching desktop UI & TS spec).
+    #[must_use]
+    pub const fn source_label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Agy => "AGY",
+            Self::Pi => "Pi",
+            Self::OpenCode => "OpenCode",
+            Self::Cursor => "Cursor",
+            Self::Grok => "Grok",
+            Self::DeepSeekHarness => "DSH",
+            Self::WorkBuddy => "WorkBuddy",
+        }
+    }
+
+    /// Parses a wire slug (e.g. `"pi"`, `"agy"`, `"deepseek-harness"`) into an [`ExternalSourceApp`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            "agy" | "antigravity" => Some(Self::Agy),
+            "pi" => Some(Self::Pi),
+            "opencode" => Some(Self::OpenCode),
+            "cursor" => Some(Self::Cursor),
+            "grok" => Some(Self::Grok),
+            "deepseek-harness" | "dsh" => Some(Self::DeepSeekHarness),
+            "workbuddy" => Some(Self::WorkBuddy),
+            _ => None,
+        }
+    }
+
+    /// Infers the source app from a deterministic external session ID (`ses_ext_<source>_<sha1>`).
+    #[must_use]
+    pub fn from_session_id(session_id: &str) -> Option<Self> {
+        let rest = session_id.strip_prefix("ses_ext_")?;
+        Self::all().iter().copied().find(|src| {
+            rest.starts_with(src.as_str()) && rest[src.as_str().len()..].starts_with('_')
+        })
+    }
+
     /// All 9 supported native CLI engines in canonical discovery order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
@@ -87,6 +129,33 @@ impl ExternalSourceApp {
             Self::OpenCode,
         ]
     }
+}
+
+/// Single parsed user/assistant turn extracted from an external CLI transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExternalTranscriptEntry {
+    /// Visible human prompt turn.
+    User {
+        /// Cleaned prompt text.
+        text: String,
+        /// Turn timestamp (Unix ms).
+        time: i64,
+    },
+    /// Assistant reply turn.
+    Assistant {
+        /// Visible reply text.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Optional reasoning/thinking block.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        /// Optional model ID reported on this turn.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Turn timestamp (Unix ms).
+        time: i64,
+    },
 }
 
 /// Summary of one discovered external CLI session on disk.
@@ -121,6 +190,9 @@ pub struct ExternalSessionSummary {
     /// File byte size at scan time.
     #[serde(rename = "fileSize")]
     pub file_size: u64,
+    /// Parsed conversation turns extracted from the transcript (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ExternalTranscriptEntry>,
 }
 
 /// Aggregate result returned by an external session discovery/sync pass.

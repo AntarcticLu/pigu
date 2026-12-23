@@ -21,6 +21,10 @@ const DraftRoute = lazy(() => import("@/new-session/route").then((module) => ({ 
 
 const SettingsScreen = lazy(() => import("@/settings/shell").then((module) => ({ default: module.SettingsScreen })))
 
+const WorkspaceRoute = lazy(() =>
+  import("@/shell/workspace/workspace-route").then((module) => ({ default: module.WorkspaceRoute })),
+)
+
 const ConnectServerScreen = lazy(() =>
   import("@/servers/connect/screen").then((module) => ({ default: module.ConnectServerScreen })),
 )
@@ -42,6 +46,8 @@ export function preloadRoute(url: string) {
   if (pathname === "/new-session") return DraftRoute.preload().then(() => undefined)
 
   if (pathname === "/settings") return SettingsScreen.preload().then(() => undefined)
+
+  if (pathname.startsWith("/workspace/")) return WorkspaceRoute.preload().then(() => undefined)
 
   if (/^\/server\/[^/]+\/session\/[^/]+$/.test(pathname))
     return TargetSessionRouteContent.preload().then(() => undefined)
@@ -73,6 +79,8 @@ export function AppRoutes() {
         )}
       />
       <Route path="/new-session" component={DraftRoute} />
+      <Route path="/workspace/:workspaceId" component={WorkspaceRoute} />
+      <Route path="/workspace/:workspaceId/*subpath" component={WorkspaceRoute} />
       {ComponentsLab && <Route path="/components" component={ComponentsLab} />}
     </Route>
   )

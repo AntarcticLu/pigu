@@ -19,7 +19,14 @@ import { toaster } from "@opencode/ui/toast"
 import { base64Encode } from "@opencode/util/encode"
 import { uuid } from "@opencode/util/uuid"
 import {
+  AuthProvider,
+  Workspace,
+  type ActiveWorkspace,
+  type ActorProviderInfo,
   type App,
+  type AuthTokenGrant,
+  type AuthTokenRequest,
+  type CurrentActor,
   type Layout,
   type MountedSession,
   type NotifyOptions,
@@ -34,6 +41,7 @@ import {
   type Storage,
   type StorageScope,
   type Tabs,
+  type WorkspaceSendOptions,
 } from "@opencode/plugin/gui"
 import {
   BuiltinPanel,
@@ -59,11 +67,12 @@ import { terminalFontFamily, useSettings } from "@/settings/model"
 import { useSettingsSurface } from "@/settings/surface"
 import { formatKeybindParts, useCommand } from "@/shell/commands/command"
 import { createMediaQuery } from "@solid-primitives/media"
-import { useIsRouting, useLocation } from "@solidjs/router"
+import { useIsRouting, useLocation, useNavigate } from "@solidjs/router"
 import { useLanguage } from "@/runtime/i18n/language"
 import { closedEntry, createClosedTabs } from "./closed-tabs"
 import { panelsMoving } from "@/shell/panel-motion"
 import { createEmbeds } from "./embeds"
+import { createDesktopNativeCapabilities } from "./desktop-native"
 import { usePluginHost, type HostApiFactories } from "./host"
 import { createLocatedWrites } from "./located"
 import { createSessionPanelMenu } from "./panel-menu"
@@ -78,6 +87,15 @@ import {
   storeName,
 } from "./stores"
 import { ui } from "./ui"
+import {
+  activeWorkspaceInfo,
+  createWorkspaceHostState,
+  DEFAULT_LOCAL_ACTOR,
+  formatWorkspacePromptContext,
+  parseActorResponse,
+  workspaceRouteId,
+  workspaceUrl,
+} from "./workspace-host"
 
 type Attached = {
   sessions: Accessor<readonly SessionRef[]>
@@ -108,6 +126,20 @@ type Attached = {
   matches: (command: string, event: KeyboardEvent) => boolean
   servers: Accessor<readonly string[]>
   server: (id: string) => ServerRef | undefined
+  workspace: {
+    active: Accessor<ActiveWorkspace | undefined>
+    open: (id: string, subpath?: string) => void
+    openChat: () => void
+    sendToChat: (prompt: string, options?: WorkspaceSendOptions) => Promise<void>
+  }
+  actor: {
+    current: Accessor<CurrentActor>
+    providers: Accessor<readonly ActorProviderInfo[]>
+    selectProvider: (providerId: string) => Promise<void>
+    getToken: (providerId: string, request?: AuthTokenRequest) => Promise<AuthTokenGrant | null>
+    refresh: () => Promise<void>
+    updateLocal: (patch: { displayName?: string; workspaceName?: string }) => Promise<void>
+  }
 }
 
 /**
@@ -124,6 +156,7 @@ export function createHostApis() {
   const systemDark = createMediaQuery("(prefers-color-scheme: dark)")
   const [attached, setAttached] = createSignal<Attached>()
   const removed = new Set<(value: { server: string; directory: string }) => void>()
+  const workspaceHost = createWorkspaceHostState()
   const memory = new Map<string, ReturnType<Storage["memory"]>>()
   const current = () => attached()
   // Writes made while the app interface is not mounted, in call order.
@@ -284,7 +317,7 @@ export function createHostApis() {
         platform.openExternal(url)
       },
     }),
-    desktop: () =>
+    desktop: (plugin, _owner, _context, register) =>
       platform.platform === "desktop"
         ? {
             os: platform.os ?? "linux",
@@ -313,6 +346,7 @@ export function createHostApis() {
                 })) ?? []
               )
             },
+            ...createDesktopNativeCapabilities(platform.plugins, register, plugin),
           }
         : undefined,
     app: () => ({
@@ -353,6 +387,75 @@ export function createHostApis() {
         return register(() => {
           removed.delete(handler)
         })
+      },
+    }),
+    workspace: (plugin, _owner, _context, register) => {
+      register(() => {
+        workspaceHost.clearPluginContext(plugin)
+        workspaceHost.clearPluginBadge(plugin)
+        void platform.plugins
+          ?.call({ ipc: "desktop.badge", method: "clear", input: { source: plugin } })
+          .catch(() => undefined)
+      })
+
+      return {
+        active: () => current()?.workspace.active(),
+        open: (id, subpath) => write((value) => value.workspace.open(id, subpath)),
+        openChat: () => write((value) => value.workspace.openChat()),
+        setContext: (items) => workspaceHost.setPluginContext(plugin, items),
+        removeContext: (id) => workspaceHost.removeContext(id, plugin),
+        context: () => workspaceHost.contextItems(),
+        sendToChat: (prompt, options) => {
+          const attachedNow = untrack(attached)
+
+          if (attachedNow) return attachedNow.workspace.sendToChat(prompt, options)
+
+          return new Promise<void>((resolve) => {
+            write((value) => {
+              void value.workspace.sendToChat(prompt, options).finally(resolve)
+            })
+          })
+        },
+        companionOpen: () => workspaceHost.companionOpen(),
+        toggleCompanion: (open) => workspaceHost.toggleCompanion(open),
+        setBadge: (badge) => {
+          workspaceHost.setPluginBadge(plugin, badge)
+
+          if (!platform.plugins) return
+          const numericCount =
+            typeof badge === "number" && Number.isFinite(badge) && badge > 0 ? Math.trunc(badge) : 0
+          void platform.plugins
+            .call({ ipc: "desktop.badge", method: "set", input: { source: plugin, count: numericCount } })
+            .catch(() => undefined)
+        },
+      }
+    },
+    actor: () => ({
+      current: () => current()?.actor.current() ?? workspaceHost.localActor(),
+      providers: () =>
+        current()?.actor.providers() ?? [{ id: "local", title: "Local Space", authenticated: false }],
+      selectProvider: async (providerId) => {
+        const attachedNow = untrack(attached)
+
+        if (attachedNow) {
+          await attachedNow.actor.selectProvider(providerId)
+
+          return
+        }
+
+        workspaceHost.setSelectedProviderId(providerId)
+      },
+      getToken: async (providerId, request) => {
+        const attachedNow = untrack(attached)
+
+        if (!attachedNow) return null
+
+        return attachedNow.actor.getToken(providerId, request)
+      },
+      refresh: async () => {
+        const attachedNow = untrack(attached)
+
+        if (attachedNow) await attachedNow.actor.refresh()
       },
     }),
     sessions: () => ({
@@ -444,6 +547,7 @@ export function createHostApis() {
 
   return {
     apis,
+    workspaceHost,
     /**
      * Runs `run` now while the app interface is mounted and no write waits; otherwise after the interface's first
      * render, behind the writes made before it. The returned function cancels a run that still waits.
@@ -489,6 +593,7 @@ export function createPluginAttachment(apis: HostApis) {
   const host = usePluginHost()
   const command = useCommand()
   const location = useLocation()
+  const navigate = useNavigate()
   const platform = usePlatform()
   const theme = useTheme()
   const menu = createSessionPanelMenu()
@@ -1068,6 +1173,12 @@ export function createPluginAttachment(apis: HostApis) {
     const key = `plugin:${plugin}\0${options.id ?? uuid()}`
     const result = { notification: false, sound: false }
     const session = options.session
+    const workspaceTarget = options.workspace
+    const onClick = session
+      ? () => openSession(session, { focus: true })
+      : workspaceTarget
+        ? () => openWorkspace(workspaceTarget.id || plugin, workspaceTarget.subpath)
+        : undefined
 
     await Promise.allSettled([
       allowed.sound &&
@@ -1080,15 +1191,244 @@ export function createPluginAttachment(apis: HostApis) {
         global.notifications.system(key, () => {
           result.notification = true
 
-          return platform.notify(
-            options.title,
-            options.message,
-            session && (() => openSession(session, { focus: true })),
-          )
+          return platform.notify(options.title, options.message, onClick)
         }),
     ])
 
     return result
+  }
+
+  const primaryServerCtx = () => {
+    const builtin = global.servers.list().find(ServerConnection.builtin)
+    const localConn = global.servers.list().find((item) => servers.local(item))
+    const chosen = builtin ?? localConn ?? global.servers.list()[0]
+
+    return chosen ? global.serverCtx(ServerConnection.key(chosen)) : undefined
+  }
+
+  const actorFetch = async (method: "GET" | "PUT", body?: Record<string, unknown>) => {
+    const ctx = primaryServerCtx()
+
+    if (!ctx) return undefined
+    const http = ctx.sdk.http
+
+    if (!http.url || http.url.endsWith(":0")) return undefined
+    const fetchFn = platform.fetch ?? globalThis.fetch
+    const headers: Record<string, string> = { accept: "application/json" }
+
+    if (body) headers["content-type"] = "application/json"
+
+    if (http.password) {
+      headers.authorization = `Basic ${btoa(`opencode:${http.password}`)}`
+    }
+
+    const response = await fetchFn(`${http.url.replace(/\/+$/, "")}/api/actor`, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    }).catch(() => undefined)
+
+    if (!response?.ok) return undefined
+
+    return parseActorResponse(await response.json().catch(() => undefined))
+  }
+
+  const refreshActor = async () => {
+    const fetched = await actorFetch("GET")
+
+    if (!fetched) return
+    apis.workspaceHost.setLocalActor(fetched)
+  }
+
+  const updateLocalActor = async (patch: { displayName?: string; workspaceName?: string }) => {
+    const updated = await actorFetch("PUT", {
+      ...patch,
+      providerId: "local",
+      providerName: "Local Space",
+      authenticated: false,
+      mode: "local",
+    })
+
+    if (updated) {
+      apis.workspaceHost.setLocalActor(updated)
+      apis.workspaceHost.setSelectedProviderId("local")
+
+      return
+    }
+
+    apis.workspaceHost.setLocalActor((previous) => ({
+      ...previous,
+      displayName: patch.displayName?.trim() || previous.displayName,
+      workspaceName: patch.workspaceName?.trim() || previous.workspaceName,
+    }))
+  }
+
+  // Hydrate persisted actor metadata once the local server connects.
+  createEffect(() => {
+    const ctx = primaryServerCtx()
+
+    if (ctx?.sdk.connection.status() !== "connected") return
+    void refreshActor()
+  })
+
+  const workspaceItems = createMemo(() =>
+    host.items(Workspace).toSorted((a, b) => (a.value.order ?? 0) - (b.value.order ?? 0)),
+  )
+
+  const activeWorkspace = createMemo(() => {
+    const currentRoute = route()
+
+    if (currentRoute.type !== "workspace") return undefined
+
+    return activeWorkspaceInfo(workspaceItems(), currentRoute.workspaceId, currentRoute.subpath)
+  })
+
+  const authProviderItems = createMemo(() =>
+    host.items(AuthProvider).toSorted((a, b) => (a.value.order ?? 0) - (b.value.order ?? 0)),
+  )
+
+  const currentActor = createMemo<CurrentActor>(() => {
+    const selected = apis.workspaceHost.selectedProviderId()
+
+    if (selected !== "local") {
+      const provider = authProviderItems().find((entry) => entry.value.id === selected)
+      const provided = provider?.value.actor()
+
+      if (provided?.authenticated) return provided
+    }
+
+    const activePlugin = activeWorkspace()?.plugin
+    if (activePlugin) {
+      const activePluginActor = authProviderItems()
+        .filter((entry) => entry.plugin === activePlugin)
+        .map((entry) => entry.value.actor())
+        .find((item): item is CurrentActor => !!item?.authenticated)
+
+      if (activePluginActor) return activePluginActor
+    }
+
+    const firstAuthenticated = authProviderItems()
+      .map((entry) => entry.value.actor())
+      .find((item): item is CurrentActor => !!item?.authenticated)
+
+    if (firstAuthenticated) return firstAuthenticated
+
+    return apis.workspaceHost.localActor() ?? DEFAULT_LOCAL_ACTOR
+  })
+
+  const actorProviders = createMemo<readonly ActorProviderInfo[]>(() => [
+    { id: "local", title: "Local Space", authenticated: false },
+    ...authProviderItems().map((entry) => ({
+      id: entry.value.id,
+      title: entry.value.title,
+      authenticated: !!entry.value.actor()?.authenticated,
+    })),
+  ])
+
+  const selectActorProvider = async (providerId: string) => {
+    if (providerId === "local") {
+      apis.workspaceHost.setSelectedProviderId("local")
+
+      return
+    }
+
+    const provider = authProviderItems().find((entry) => entry.value.id === providerId)
+
+    if (!provider) return
+    apis.workspaceHost.setSelectedProviderId(providerId)
+
+    if (!provider.value.actor()?.authenticated) {
+      await Promise.try(() => provider.value.signIn())
+    }
+  }
+
+  const getActorToken = async (providerId: string, request?: AuthTokenRequest): Promise<AuthTokenGrant | null> => {
+    const matching = authProviderItems().filter((entry) => entry.value.id === providerId)
+    const provider = matching.find((entry) => entry.value.actor()?.authenticated) ?? matching[0]
+
+    if (!provider) return null
+
+    if (!provider.value.actor()?.authenticated && request?.interactive) {
+      await Promise.try(() => provider.value.signIn())
+    }
+
+    if (!provider.value.getToken) return null
+
+    return Promise.try(() => provider.value.getToken!(request)).catch(() => null)
+  }
+
+  const openWorkspace = (id: string, subpath?: string) => {
+    const items = untrack(workspaceItems)
+    const exact = items.find((entry) => workspaceRouteId(entry.plugin, entry.value.id) === id)
+    const byPlugin = items.find((entry) => entry.plugin === id)
+    const routeId = exact
+      ? workspaceRouteId(exact.plugin, exact.value.id)
+      : byPlugin
+        ? workspaceRouteId(byPlugin.plugin, byPlugin.value.id)
+        : id
+    navigate(workspaceUrl(routeId, subpath))
+  }
+
+  const openChat = () => {
+    const recent = tabs.recentKey()
+    const target = (recent ? tabs.store.find((tab) => tabKey(tab) === recent) : undefined) ?? tabs.store.at(-1)
+
+    if (target) {
+      tabs.select(target)
+
+      return
+    }
+
+    navigate("/")
+  }
+
+  const sendWorkspacePrompt = async (prompt: string, options?: WorkspaceSendOptions) => {
+    const trimmed = prompt.trim()
+
+    if (!trimmed) return
+
+    if (options?.openCompanion !== false) apis.workspaceHost.toggleCompanion(true)
+    const handler = untrack(apis.workspaceHost.sendHandler)
+
+    if (handler) {
+      await handler(trimmed, options)
+
+      return
+    }
+
+    // Fallback when called outside a mounted workspace companion pane: open or create a real session draft.
+    const ctx = primaryServerCtx()
+
+    if (!ctx) return
+    const items = options?.context ?? untrack(apis.workspaceHost.contextItems)
+    const contextBlock = formatWorkspacePromptContext(items)
+    const fullText = contextBlock ? `${contextBlock}\n\n${trimmed}` : trimmed
+    const directory =
+      layout.home.selection().directory ?? ctx.projects.last()?.worktree ?? ctx.projects.list()[0]?.worktree ?? "."
+
+    const existingId = options?.newSession ? undefined : untrack(apis.workspaceHost.activeSessionId)
+    const sessionId = existingId && ctx.data.session.get(existingId) ? existingId : undefined
+
+    if (sessionId) {
+      await ctx.data.session.prompt({
+        sessionID: sessionId,
+        delivery: "steer",
+        text: fullText,
+        metadata: { displayText: trimmed },
+      })
+
+      return
+    }
+
+    const created = ctx.data.session.create({ location: { directory }, title: trimmed.slice(0, 60) })
+    apis.workspaceHost.setActiveSessionId(created.id)
+    await created.request
+    await ctx.data.session.prompt({
+      sessionID: created.id,
+      delivery: "steer",
+      text: fullText,
+      metadata: { displayText: trimmed },
+    })
   }
 
   const mounted: Attached = {
@@ -1115,6 +1455,20 @@ export function createPluginAttachment(apis: HostApis) {
     matches: command.matches,
     servers: () => global.servers.list().map(ServerConnection.key),
     server,
+    workspace: {
+      active: activeWorkspace,
+      open: openWorkspace,
+      openChat,
+      sendToChat: sendWorkspacePrompt,
+    },
+    actor: {
+      current: currentActor,
+      providers: actorProviders,
+      selectProvider: selectActorProvider,
+      getToken: getActorToken,
+      refresh: refreshActor,
+      updateLocal: updateLocalActor,
+    },
     // SAFETY: a plugin names a page it contributed through `SettingsPage`, which settings lists as a plugin tab.
     settings: (page) => surface.open(page as Parameters<typeof surface.open>[0]),
     layout: {
@@ -1240,6 +1594,33 @@ export function createPluginAttachment(apis: HostApis) {
     /** Starts loading every plugin's declared session stores for a session the screen routes. */
     preload(view: MountedSession) {
       untrack(() => host.preload(view))
+    },
+    /** Full-screen Workspace navigation, companion AI pane state, and published context bridge. */
+    workspace: {
+      items: workspaceItems,
+      active: activeWorkspace,
+      open: openWorkspace,
+      openChat,
+      sendToChat: sendWorkspacePrompt,
+      badge: apis.workspaceHost.badgeFor,
+      context: apis.workspaceHost.contextItems,
+      removeContext: apis.workspaceHost.removeContext,
+      companionOpen: apis.workspaceHost.companionOpen,
+      toggleCompanion: apis.workspaceHost.toggleCompanion,
+      activeSessionId: apis.workspaceHost.activeSessionId,
+      setActiveSessionId: apis.workspaceHost.setActiveSessionId,
+      registerSendHandler: apis.workspaceHost.registerSendHandler,
+    },
+    /** Unified Account & Space Center state shared across sidebar footer and plugins. */
+    actor: {
+      current: currentActor,
+      providers: actorProviders,
+      authProviders: authProviderItems,
+      selectedProviderId: apis.workspaceHost.selectedProviderId,
+      selectProvider: selectActorProvider,
+      getToken: getActorToken,
+      refresh: refreshActor,
+      updateLocal: updateLocalActor,
     },
   }
 }

@@ -1,10 +1,18 @@
 //! Pigu AI Desktop Workspace — Rust + Tauri v2 shell library crate.
 
 mod audio;
+mod badge;
+mod capture;
 mod embeds;
 mod error;
+mod media_host;
+mod native_hub;
+mod overlay;
+mod plugins;
 mod proxy;
+mod recording;
 mod rpc;
+mod secrets;
 mod sidecar;
 mod ssh;
 mod storage;
@@ -28,8 +36,16 @@ use tauri::{
 use tracing::{error, info, warn};
 
 use crate::audio::AudioRecorder;
+use crate::badge::BadgeHost;
+use crate::capture::CaptureHost;
 use crate::embeds::EmbedManager;
+use crate::media_host::MediaHost;
+use crate::native_hub::NativeHub;
+use crate::overlay::OverlayHost;
+use crate::plugins::PluginWatcherState;
+use crate::recording::RecordingHost;
 use crate::rpc::ShellSessionState;
+use crate::secrets::SecretsHost;
 use crate::sidecar::SidecarManager;
 use crate::ssh::SshHost;
 use crate::storage::DesktopStorage;
@@ -55,6 +71,22 @@ pub struct AppState {
     pub updater: SelfUpdateManager,
     /// Native OS microphone recorder for composer voice input.
     pub audio: Arc<AudioRecorder>,
+    /// Shared authenticated loopback hub for capture streams, overlays, and media surfaces.
+    pub native_hub: Arc<NativeHub>,
+    /// Cross-platform native screen/window enumeration and live capture host.
+    pub capture: CaptureHost,
+    /// Transparent always-on-top click-through desktop overlay window manager.
+    pub overlay: OverlayHost,
+    /// Secure-origin (`http://127.0.0.1`) child `WebView` media surface manager.
+    pub media: MediaHost,
+    /// Sandboxed local media recording bundle writer for desktop plugins.
+    pub recording: RecordingHost,
+    /// Cross-platform OS Dock / Taskbar unread badge aggregator.
+    pub badge: BadgeHost,
+    /// Native OS Keychain / DPAPI / Secret Service store for plugin credentials.
+    pub secrets: SecretsHost,
+    /// External GUI plugin directory watcher state for live hot-add/remove/reload sync.
+    pub(crate) plugins: PluginWatcherState,
     /// In-memory per-session window, sleep blocker & picker state.
     pub session: ShellSessionState,
 }
@@ -95,6 +127,10 @@ pub fn run(context: tauri::Context) {
             let initial_zoom = session.initial_zoom();
             let ssh = SshHost::new(Arc::clone(&storage));
             let wsl = WslHost::new(Arc::clone(&storage));
+            let native_hub = Arc::new(NativeHub::new());
+            let capture = CaptureHost::new(Arc::clone(&native_hub));
+            let overlay = OverlayHost::new(Arc::clone(&native_hub));
+            let media = MediaHost::new(Arc::clone(&native_hub));
 
             app.manage(AppState {
                 storage,
@@ -105,6 +141,14 @@ pub fn run(context: tauri::Context) {
                 vscode: VsCodeHost::new(),
                 updater: SelfUpdateManager::new(),
                 audio: Arc::new(AudioRecorder::new()),
+                native_hub,
+                capture,
+                overlay,
+                media,
+                recording: RecordingHost::new(),
+                badge: BadgeHost::new(),
+                secrets: SecretsHost::new(),
+                plugins: PluginWatcherState::new(),
                 session,
             });
 
@@ -112,6 +156,7 @@ pub fn run(context: tauri::Context) {
             app.state::<AppState>()
                 .wsl
                 .start_configured_servers(app.handle());
+            plugins::spawn_plugin_watcher(app.handle().clone());
 
             let width = 1360.0;
             let height = 820.0;
@@ -189,6 +234,10 @@ pub fn run(context: tauri::Context) {
                     }
                 }
                 WindowEvent::Focused(focused) => {
+                    if *focused {
+                        let state = app_handle.state::<AppState>();
+                        state.plugins.sync_if_changed(&app_handle, &state.storage);
+                    }
                     let _ = app_handle.emit_to(
                         "main",
                         "desktop-event",
@@ -223,8 +272,13 @@ pub fn run(context: tauri::Context) {
         if matches!(event, RunEvent::Exit) {
             let state = handle.state::<AppState>();
             state.audio.stop();
+            state.recording.close_all();
+            state.overlay.shutdown(handle);
+            state.media.shutdown(handle, &state.embeds);
             state.session.shutdown();
             tauri::async_runtime::block_on(async {
+                state.capture.shutdown().await;
+                state.native_hub.shutdown().await;
                 state.wsl.shutdown().await;
                 state.ssh.shutdown().await;
                 state.vscode.shutdown().await;
