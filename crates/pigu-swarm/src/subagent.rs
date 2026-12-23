@@ -1,6 +1,7 @@
 //! `SubAgent` role catalog, project/global overrides, local & cross-SSH delegation, and `subagent` tool.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -73,12 +74,28 @@ impl SubagentManager {
         })
     }
 
+    /// Returns all `SubAgent` tools (`subagent`, `subagent_create`, `subagent_list`) for `ToolRegistry`.
+    #[must_use]
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(SubagentTool {
+                manager: self.clone(),
+            }),
+            Arc::new(SubagentCreateTool {
+                manager: self.clone(),
+            }),
+            Arc::new(SubagentListTool {
+                manager: self.clone(),
+            }),
+        ]
+    }
+
     /// Computes a full [`SubagentSnapshot`] for `(directory, session_id)`.
     #[must_use]
     pub fn snapshot(&self, input: &SubagentSnapshotInput) -> SubagentSnapshot {
         let dir = normalize_directory(input.directory.as_deref());
         let store = read_subagent_store(&self.inner.config_dir, &self.inner.home_dir);
-        let roles = build_role_catalog(&dir, &store);
+        let roles = build_role_catalog(&dir, &store, &self.inner.config_dir, &self.inner.home_dir);
 
         let mut runs = Vec::new();
         if let Ok(guard) = self.inner.runs.read() {
@@ -234,6 +251,127 @@ impl SubagentManager {
         Ok(snap)
     }
 
+    /// Creates or updates a persistent custom `SubAgent` role definition (project or global scope)
+    /// via natural language, optionally binding a default model and/or remote SSH execution target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_role(
+        &self,
+        parent_dir: &str,
+        raw_id: &str,
+        display_name: Option<&str>,
+        description: &str,
+        system_prompt: &str,
+        model: Option<&str>,
+        read_only: bool,
+        scope: SubagentScope,
+        server: Option<&str>,
+        target_directory: Option<&str>,
+    ) -> SwarmResult<Value> {
+        let agent_id = sanitize_subagent_id(raw_id)?;
+        let dir = normalize_directory(Some(parent_dir));
+        let clean_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&agent_id);
+        let clean_desc = description.trim();
+        let clean_sys = system_prompt.trim();
+
+        let agents_dir = match scope {
+            SubagentScope::Global => self.inner.config_dir.join("agents"),
+            SubagentScope::Project => {
+                if dir.is_empty() {
+                    return Err(SwarmError::InvalidInput(
+                        "project directory is required for project-scoped subagent".to_owned(),
+                    ));
+                }
+                Path::new(&dir).join(".pigu").join("agents")
+            }
+        };
+
+        let mut file_path_str: Option<String> = None;
+        if !is_builtin_subagent(&agent_id) {
+            std::fs::create_dir_all(&agents_dir)?;
+            let file_path = agents_dir.join(format!("{agent_id}.md"));
+            let mut md = String::from("---\n");
+            let _ = writeln!(md, "name: {}", yaml_quote(clean_name));
+            if !clean_desc.is_empty() {
+                let _ = writeln!(md, "description: {}", yaml_quote(clean_desc));
+            }
+            if read_only {
+                md.push_str("readOnly: true\n");
+            }
+            md.push_str("---\n\n");
+            if !clean_sys.is_empty() {
+                md.push_str(clean_sys);
+                md.push('\n');
+            } else if !clean_desc.is_empty() {
+                md.push_str(clean_desc);
+                md.push('\n');
+            }
+            std::fs::write(&file_path, md)?;
+            file_path_str = Some(file_path.display().to_string());
+        }
+
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.set_model(&SubagentSetModelInput {
+                agent_id: agent_id.clone(),
+                model: m.to_owned(),
+                scope,
+                directory: (!dir.is_empty()).then_some(dir.clone()),
+            })?;
+        }
+
+        if let Some(srv) = server.map(str::trim).filter(|s| !s.is_empty())
+            && !dir.is_empty()
+        {
+            let resolved = self.resolve_remote_key_and_name(srv);
+            let (skey, sname) = resolved.unwrap_or_else(|| (srv.to_owned(), srv.to_owned()));
+            let _ = self.set_target(&SubagentSetTargetInput {
+                agent_id: agent_id.clone(),
+                directory: Some(dir.clone()),
+                server_key: Some(skey),
+                server_name: Some(sname),
+                target_directory: target_directory
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            })?;
+        }
+
+        let snap = self.snapshot(&SubagentSnapshotInput {
+            directory: (!dir.is_empty()).then_some(dir.clone()),
+            session_id: None,
+        });
+        self.emit_changed(&dir, &snap);
+
+        Ok(json!({
+            "id": agent_id,
+            "name": clean_name,
+            "description": clean_desc,
+            "readOnly": read_only,
+            "scope": match scope { SubagentScope::Global => "global", SubagentScope::Project => "project" },
+            "filePath": file_path_str,
+            "model": model,
+            "server": server,
+        }))
+    }
+
+    fn resolve_remote_key_and_name(&self, query: &str) -> Option<(String, String)> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let list = self.inner.remotes.list();
+        list.iter()
+            .find(|r| r.key.eq_ignore_ascii_case(trimmed) || r.name.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                list.iter()
+                    .find(|r| r.key.to_ascii_lowercase().contains(&lower))
+            })
+            .map(|r| (r.key.clone(), r.name.clone()))
+    }
+
     /// Executes one local or cross-SSH `SubAgent` delegation (foreground or background).
     #[allow(clippy::too_many_arguments)]
     pub async fn run_subagent(
@@ -247,10 +385,43 @@ impl SubagentManager {
         existing_session_id: Option<&str>,
         background: bool,
     ) -> SwarmResult<Value> {
+        self.run_subagent_with_options(
+            parent_session_id,
+            parent_dir,
+            agent_id,
+            description,
+            prompt,
+            model_override,
+            existing_session_id,
+            background,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Executes one local or cross-SSH `SubAgent` delegation with optional ad-hoc system prompt
+    /// and remote server overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_subagent_with_options(
+        &self,
+        parent_session_id: &str,
+        parent_dir: &str,
+        agent_id: &str,
+        description: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+        existing_session_id: Option<&str>,
+        background: bool,
+        system_override: Option<&str>,
+        server_override: Option<&str>,
+        target_dir_override: Option<&str>,
+    ) -> SwarmResult<Value> {
         let dir = normalize_directory(Some(parent_dir));
         let store = read_subagent_store(&self.inner.config_dir, &self.inner.home_dir);
-        let roles = build_role_catalog(&dir, &store);
-        let role = roles
+        let roles = build_role_catalog(&dir, &store, &self.inner.config_dir, &self.inner.home_dir);
+        let mut role = roles
             .into_iter()
             .find(|r| r.id.eq_ignore_ascii_case(agent_id))
             .unwrap_or_else(|| SubagentRole {
@@ -269,8 +440,11 @@ impl SubagentManager {
                 configured_model: None,
                 target: None,
             });
+        if let Some(sys) = system_override.map(str::trim).filter(|s| !s.is_empty()) {
+            role.system = Some(sys.to_owned());
+        }
 
-        // Check if existing run or role target routes to a remote SSH server.
+        // Check if existing run, explicit server override, or role target routes to a remote SSH server.
         let existing_run = existing_session_id.and_then(|sid| {
             self.inner
                 .runs
@@ -278,9 +452,17 @@ impl SubagentManager {
                 .ok()
                 .and_then(|g| g.get(sid).cloned())
         });
+        let explicit_server_key = server_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|srv| {
+                self.resolve_remote_key_and_name(srv)
+                    .map_or_else(|| srv.to_owned(), |(k, _)| k)
+            });
         let target_server_key = existing_run
             .as_ref()
             .and_then(|r| r.server_key.clone())
+            .or(explicit_server_key)
             .or_else(|| role.target.as_ref().map(|t| t.server_key.clone()));
 
         let model_str = model_override
@@ -288,13 +470,17 @@ impl SubagentManager {
             .or(role.effective_model.as_deref());
 
         if let Some(server_key) = target_server_key {
+            let remote_dir = target_dir_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| role.target.as_ref().and_then(|t| t.directory.as_deref()));
             return self
                 .run_remote_subagent(
                     parent_session_id,
                     &dir,
                     &role,
                     &server_key,
-                    role.target.as_ref().and_then(|t| t.directory.as_deref()),
+                    remote_dir,
                     description,
                     prompt,
                     model_str,
@@ -728,7 +914,12 @@ fn is_builtin_subagent(agent_id: &str) -> bool {
     matches!(agent_id, "explore" | "general")
 }
 
-fn build_role_catalog(directory: &str, store: &SubagentModelStore) -> Vec<SubagentRole> {
+fn build_role_catalog(
+    directory: &str,
+    store: &SubagentModelStore,
+    config_dir: &Path,
+    home_dir: &Path,
+) -> Vec<SubagentRole> {
     let mut roles = Vec::new();
     let project_models = store.projects.get(directory);
     let enabled_builtins = store.project_enabled_builtins.get(directory);
@@ -813,53 +1004,111 @@ fn build_role_catalog(directory: &str, store: &SubagentModelStore) -> Vec<Subage
         });
     }
 
-    // Discover project-local custom agents in `.pigu/agents/*.md` and `.opencode/agents/*.md`.
+    // Discover project-local and global custom agents in `.pigu/agents/*.md`, `.opencode/agents/*.md`,
+    // `~/.config/pigu/agents/*.md`, and `~/.config/opencode/agents/*.md`.
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     if !directory.is_empty() {
         let base = Path::new(directory);
-        for rel in [".pigu/agents", ".opencode/agents"] {
-            let agents_dir = base.join(rel);
-            let Ok(entries) = std::fs::read_dir(&agents_dir) else {
+        candidate_dirs.push(base.join(".pigu").join("agents"));
+        candidate_dirs.push(base.join(".opencode").join("agents"));
+    }
+    candidate_dirs.push(config_dir.join("agents"));
+    candidate_dirs.push(home_dir.join(".config").join("opencode").join("agents"));
+
+    for agents_dir in candidate_dirs {
+        let Ok(entries) = std::fs::read_dir(&agents_dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if roles.iter().any(|r| r.id == stem) {
-                    continue;
-                }
-                let content = std::fs::read_to_string(&path).unwrap_or_default();
-                let desc = extract_frontmatter_field(&content, "description")
-                    .unwrap_or_else(|| format!("Custom project agent `{stem}`"));
-                let global_model = store.global.get(stem).cloned();
-                let project_model = project_models.and_then(|m| m.get(stem)).cloned();
-                let effective_model = project_model.clone().or_else(|| global_model.clone());
-                let enabled = !disabled_custom.is_some_and(|list| list.iter().any(|x| x == stem));
-                roles.push(SubagentRole {
-                    id: stem.to_owned(),
-                    name: stem.to_owned(),
-                    description: desc,
-                    builtin: false,
-                    enabled,
-                    read_only: false,
-                    system: Some(content),
-                    steps: Some(30),
-                    permissions: Vec::new(),
-                    global_model,
-                    project_model,
-                    effective_model,
-                    configured_model: None,
-                    target: targets.and_then(|t| t.get(stem)).cloned(),
-                });
+            if roles.iter().any(|r| r.id == stem) {
+                continue;
             }
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let display_name =
+                extract_frontmatter_field(&content, "name").unwrap_or_else(|| stem.to_owned());
+            let desc = extract_frontmatter_field(&content, "description")
+                .unwrap_or_else(|| format!("Custom agent `{stem}`"));
+            let read_only = extract_frontmatter_field(&content, "readOnly")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            let global_model = store.global.get(stem).cloned();
+            let project_model = project_models.and_then(|m| m.get(stem)).cloned();
+            let effective_model = project_model.clone().or_else(|| global_model.clone());
+            let enabled = !disabled_custom.is_some_and(|list| list.iter().any(|x| x == stem));
+            roles.push(SubagentRole {
+                id: stem.to_owned(),
+                name: display_name,
+                description: desc,
+                builtin: false,
+                enabled,
+                read_only,
+                system: Some(content),
+                steps: Some(30),
+                permissions: if read_only {
+                    vec![
+                        PermissionRule {
+                            action: "write".to_owned(),
+                            pattern: "*".to_owned(),
+                            decision: PermissionDecision::Deny,
+                        },
+                        PermissionRule {
+                            action: "edit".to_owned(),
+                            pattern: "*".to_owned(),
+                            decision: PermissionDecision::Deny,
+                        },
+                        PermissionRule {
+                            action: "shell".to_owned(),
+                            pattern: "*".to_owned(),
+                            decision: PermissionDecision::Deny,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                },
+                global_model,
+                project_model,
+                effective_model,
+                configured_model: None,
+                target: targets.and_then(|t| t.get(stem)).cloned(),
+            });
         }
     }
 
     roles
+}
+
+fn sanitize_subagent_id(raw: &str) -> SwarmResult<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let mut slug = String::with_capacity(trimmed.len());
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            slug.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch.is_whitespace() || ch == '/') && !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let cleaned = slug.trim_matches('-').to_owned();
+    if cleaned.is_empty() || cleaned.len() > 48 {
+        return Err(SwarmError::InvalidInput(format!(
+            "invalid subagent role id `{raw}` (use 1-48 ASCII letters, digits, hyphens, or underscores)"
+        )));
+    }
+    Ok(cleaned)
+}
+
+fn yaml_quote(raw: &str) -> String {
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 fn extract_frontmatter_field(md: &str, key: &str) -> Option<String> {
@@ -899,10 +1148,13 @@ impl Tool for SubagentTool {
         json!({
             "type": "object",
             "properties": {
-                "agent": { "type": "string", "description": "SubAgent role ID (e.g. `explore`, `general`, or custom project agent)" },
+                "agent": { "type": "string", "description": "SubAgent role ID (e.g. `explore`, `general`, or any custom/ad-hoc role name)" },
                 "description": { "type": "string", "description": "Short 3-5 word label for the delegated task" },
                 "prompt": { "type": "string", "description": "Complete task prompt for the SubAgent" },
-                "model": { "type": "string", "description": "Optional `providerID/modelID` override" },
+                "system": { "type": "string", "description": "Optional ad-hoc role instructions / system prompt for this SubAgent" },
+                "model": { "type": "string", "description": "Optional `providerID/modelID` override (e.g. `local/codex/gpt-5.4` or `pigutoken/claude-sonnet-4-6`)" },
+                "server": { "type": "string", "description": "Optional remote SSH server name or key to run this SubAgent remotely" },
+                "targetDirectory": { "type": "string", "description": "Optional remote working directory when `server` is specified" },
                 "sessionID": { "type": "string", "description": "Optional existing SubAgent sessionID to continue" },
                 "background": { "type": "boolean", "description": "Run asynchronously and report back automatically" }
             },
@@ -926,7 +1178,10 @@ impl Tool for SubagentTool {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::InvalidInput("missing `prompt`".to_owned()))?;
+        let system = input.get("system").and_then(Value::as_str);
         let model = input.get("model").and_then(Value::as_str);
+        let server = input.get("server").and_then(Value::as_str);
+        let target_dir = input.get("targetDirectory").and_then(Value::as_str);
         let session_id = input.get("sessionID").and_then(Value::as_str);
         let background = input
             .get("background")
@@ -936,7 +1191,7 @@ impl Tool for SubagentTool {
         let dir = ctx.cwd.display().to_string();
         let res = self
             .manager
-            .run_subagent(
+            .run_subagent_with_options(
                 &ctx.session_id,
                 &dir,
                 agent,
@@ -945,6 +1200,9 @@ impl Tool for SubagentTool {
                 model,
                 session_id,
                 background,
+                system,
+                server,
+                target_dir,
             )
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -955,5 +1213,200 @@ impl Tool for SubagentTool {
             .unwrap_or_default()
             .to_owned();
         Ok(ToolOutput::text_with_meta(text, res))
+    }
+}
+
+/// Built-in `subagent_create` tool allowing natural-language creation & persistence of custom `SubAgent` roles.
+struct SubagentCreateTool {
+    manager: SubagentManager,
+}
+
+#[async_trait]
+impl Tool for SubagentCreateTool {
+    fn name(&self) -> &'static str {
+        "subagent_create"
+    }
+
+    fn description(&self) -> &'static str {
+        "Create and persist a reusable custom SubAgent role (stored in `.pigu/agents/<id>.md` or globally in `~/.config/pigu/agents/<id>.md`), with optional default model and remote SSH target. Immediately visible in Pigu's SubAgent panel and callable via `subagent`."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Role slug ID (e.g. `security-reviewer`, `ui-tester`, `rust-auditor`)" },
+                "name": { "type": "string", "description": "Optional human-readable display name" },
+                "description": { "type": "string", "description": "Short summary of when this SubAgent should be used" },
+                "system": { "type": "string", "description": "Detailed role instructions / system prompt for this SubAgent" },
+                "model": { "type": "string", "description": "Optional default `providerID/modelID` (e.g. `local/codex/gpt-5.4`, `local/claude/claude-sonnet-4-6`, `pigutoken/claude-sonnet-4-6`)" },
+                "readOnly": { "type": "boolean", "description": "Restrict this SubAgent to read-only inspection (no write/edit/shell)" },
+                "scope": { "type": "string", "enum": ["project", "global"], "description": "Save to current project (default) or global user config" },
+                "server": { "type": "string", "description": "Optional remote SSH server name or key for remote execution" },
+                "targetDirectory": { "type": "string", "description": "Optional remote directory when `server` is specified" }
+            },
+            "required": ["id", "description", "system"]
+        })
+    }
+
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ToolError::InvalidInput("missing `id`".to_owned()))?;
+        let name = input.get("name").and_then(Value::as_str);
+        let description = input
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let system = input
+            .get("system")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let model = input.get("model").and_then(Value::as_str);
+        let read_only = input
+            .get("readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let scope = match input.get("scope").and_then(Value::as_str) {
+            Some("global") => SubagentScope::Global,
+            _ => SubagentScope::Project,
+        };
+        let server = input.get("server").and_then(Value::as_str);
+        let target_dir = input.get("targetDirectory").and_then(Value::as_str);
+
+        let dir = ctx.cwd.display().to_string();
+        let res = self
+            .manager
+            .create_role(
+                &dir,
+                id,
+                name,
+                description,
+                system,
+                model,
+                read_only,
+                scope,
+                server,
+                target_dir,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned());
+        Ok(ToolOutput::text_with_meta(
+            format!("Created SubAgent role:\n{text}"),
+            res,
+        ))
+    }
+}
+
+/// Built-in `subagent_list` tool returning configured `SubAgent` roles, connected SSH remotes, and active runs.
+struct SubagentListTool {
+    manager: SubagentManager,
+}
+
+#[async_trait]
+impl Tool for SubagentListTool {
+    fn name(&self) -> &'static str {
+        "subagent_list"
+    }
+
+    fn description(&self) -> &'static str {
+        "List all available Pigu SubAgent roles (built-in and custom), their configured models and remote SSH targets, connected SSH servers, and runs in this session."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {}
+        })
+    }
+
+    async fn execute(&self, _input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
+        let dir = ctx.cwd.display().to_string();
+        let snap = self.manager.snapshot(&SubagentSnapshotInput {
+            directory: Some(dir),
+            session_id: Some(ctx.session_id.clone()),
+        });
+        let remotes = self.manager.inner.remotes.list();
+        let payload = json!({
+            "directory": snap.directory,
+            "roles": snap.roles,
+            "runs": snap.runs,
+            "remotes": remotes.iter().map(|r| json!({ "key": r.key, "name": r.name })).collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
+        Ok(ToolOutput::text_with_meta(text, payload))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use pigu_core::SessionEngineConfig;
+    use pigu_db::{OpenOptions, PiguDb};
+    use pigu_providers::ProviderRegistry;
+    use pigu_tools::McpManager;
+
+    use super::*;
+
+    #[test]
+    fn create_role_persists_markdown_and_model_override_and_appears_in_snapshot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("project");
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: workspace.clone(),
+                home_dir: dir.path().to_path_buf(),
+                config_dir: cfg.clone(),
+                memory_data_dir: dir.path().join("mem"),
+                auto_approve_permissions: true,
+            },
+            db,
+            ProviderRegistry::empty(),
+            McpManager::new(),
+        );
+        let mgr = SubagentManager::new(
+            engine,
+            RemoteServerRegistry::new(),
+            cfg,
+            dir.path().to_path_buf(),
+        );
+
+        let created = mgr
+            .create_role(
+                &workspace.display().to_string(),
+                "Security Reviewer",
+                Some("Security Reviewer"),
+                "Audits auth and crypto boundaries",
+                "You are a strict security auditor.",
+                Some("local/codex/gpt-5.4"),
+                true,
+                SubagentScope::Project,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(created["id"], "security-reviewer");
+        assert!(workspace.join(".pigu/agents/security-reviewer.md").is_file());
+
+        let snap = mgr.snapshot(&SubagentSnapshotInput {
+            directory: Some(workspace.display().to_string()),
+            session_id: None,
+        });
+        let role = snap
+            .roles
+            .iter()
+            .find(|r| r.id == "security-reviewer")
+            .expect("created role should appear in snapshot");
+        assert_eq!(role.name, "Security Reviewer");
+        assert!(role.read_only);
+        assert_eq!(role.effective_model.as_deref(), Some("local/codex/gpt-5.4"));
+        assert_eq!(mgr.tools().len(), 3);
     }
 }

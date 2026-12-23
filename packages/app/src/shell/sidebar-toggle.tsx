@@ -33,10 +33,11 @@ function UnreadBadge(props: { show: boolean; ring: "base" | "deep" }) {
 const macTrafficLightsBaseWidth = 74
 
 // Native buttons stay 14pt while their centers follow renderer zoom.
+// Matches `lib.rs` `LogicalPosition { x: 16.0, y: 28.0 }` -> left X = 16pt, center Y = 26pt.
 export function macVerticalTrafficLights(zoom: number) {
-  const x = 27 * zoom - 7
+  const x = 23 * zoom - 7
 
-  const y = 32 * zoom - 7
+  const y = 26 * zoom - 7
 
   return { x, y, width: x + macTrafficLightsBaseWidth - 14 }
 }
@@ -230,7 +231,7 @@ export function CollapsedSidebarToggle() {
       <div
         data-slot="collapsed-sidebar-toggle"
         style={{ width: `${slot.width()}px` }}
-        class={`absolute top-[calc(var(--shell-top-inset,8px)+10px)] start-[calc(var(--shell-inline-inset,8px)+10px)] z-40 flex shrink-0 justify-end`}
+        class={`absolute top-[calc(var(--shell-top-inset,8px)+4px)] start-[calc(var(--shell-inline-inset,8px)+10px)] z-40 flex shrink-0 justify-end`}
         inert={slot.open()}
       >
         <div class="flex shrink-0 pe-1">

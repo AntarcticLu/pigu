@@ -287,10 +287,17 @@ pub struct SessionError {
     /// Human-readable message.
     pub message: String,
     /// Optional upstream HTTP status code.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// Optional upstream response body payload (`{ body: string }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
     /// Optional retry delay hint (ms).
-    #[serde(rename = "retryAfterMs", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "retryAfterMs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub retry_after_ms: Option<u64>,
 }
 
@@ -493,20 +500,43 @@ impl InboxDelivery {
     }
 }
 
-/// File attachment supplied inside a prompt request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// File attachment supplied inside a prompt request or stored on a `user` message.
+///
+/// Supports both Pigu's lightweight `{ uri, mime, name }` form and TypeScript `OpenCode`'s
+/// `FileAttachment` (`{ data, mime, source, name?, description?, mention? }`) and
+/// `MediaFileAttachment` (`{ uri, mime, source, bytes?, width?, height? }`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptFileAttachment {
-    /// Data URI (`data:image/png;base64,...`), `file://` URI, or workspace path.
+    /// Data URI (`data:image/png;base64,...`), `media:<sha256>`, `file://` URI, or workspace path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uri: String,
+    /// Base64 payload when stored in inline `FileAttachment` format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Optional source descriptor (`{ type: "inline" }` or `{ type: "uri", uri: "..." }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Value>,
     /// Optional display file name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Optional MIME type or description.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Optional MIME type if provided explicitly.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
+    /// Optional inline prompt mention span (`{ start, end, text }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<Value>,
+    /// Optional blob byte size (for `MediaFileAttachment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Optional image width (for `MediaFileAttachment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Optional image height (for `MediaFileAttachment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 /// Skill reference attached to a prompt.
@@ -625,7 +655,7 @@ pub struct SessionInboxItem {
     pub time: CreatedTime,
 }
 
-/// Content item produced by a tool execution.
+/// Content item produced by a tool execution (`Tool.Content` + legacy image variant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ToolOutputContent {
@@ -633,6 +663,16 @@ pub enum ToolOutputContent {
     Text {
         /// Text content returned to the model.
         text: String,
+    },
+    /// File output reference (`Tool.FileContent`).
+    File {
+        /// File or data URI.
+        uri: String,
+        /// MIME type.
+        mime: String,
+        /// Optional display name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Base64-encoded image returned by a tool.
     Image {
@@ -643,39 +683,80 @@ pub enum ToolOutputContent {
     },
 }
 
-/// Lifecycle state of an assistant tool call part.
+fn default_empty_json_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+/// Timestamps nested under `AssistantContent::Tool.time` (`Session.Message.Assistant.Tool.time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTime {
+    /// Creation timestamp (Unix ms).
+    pub created: i64,
+    /// Execution start timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<i64>,
+    /// Execution completion timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<i64>,
+}
+
+/// Timestamps nested under `AssistantContent::Reasoning.time`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningTime {
+    /// Creation timestamp (Unix ms).
+    pub created: i64,
+    /// Completion timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<i64>,
+}
+
+/// Timestamps nested under `SessionMessage::Shell.time`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellTime {
+    /// Creation timestamp (Unix ms).
+    pub created: i64,
+    /// Completion timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<i64>,
+}
+
+/// Lifecycle state of an assistant tool call part (`Session.Message.ToolState`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum ToolCallState {
     /// Tool arguments are currently streaming from the LLM.
     Streaming {
         /// Raw partial JSON string accumulated so far.
-        #[serde(default)]
-        raw: String,
+        #[serde(default, alias = "raw")]
+        input: String,
     },
     /// Tool is currently executing.
     Running {
         /// Parsed input arguments.
         input: Value,
-        /// Optional live progress metadata.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<Value>,
-        /// Execution start time (Unix ms).
-        started: i64,
+        /// Live progress metadata (always an object in wire schema).
+        #[serde(default = "default_empty_json_object")]
+        metadata: Value,
+        /// Legacy Rust-only execution start time (optional on decode, omitted on new writes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started: Option<i64>,
     },
     /// Tool completed successfully.
     Completed {
         /// Parsed input arguments.
         input: Value,
         /// Canonical non-empty output blocks returned to the model.
+        #[serde(default)]
         content: Vec<ToolOutputContent>,
         /// Optional UI metadata.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
-        /// Execution start time (Unix ms).
-        started: i64,
-        /// Execution completion time (Unix ms).
-        completed: i64,
+        /// Legacy Rust-only execution start time (optional on decode, omitted on new writes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started: Option<i64>,
+        /// Legacy Rust-only execution completion time (optional on decode, omitted on new writes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed: Option<i64>,
     },
     /// Tool failed with a structured error.
     Error {
@@ -684,42 +765,54 @@ pub enum ToolCallState {
         /// Structured error detail.
         error: SessionError,
         /// Optional partial content blocks.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<Vec<ToolOutputContent>>,
         /// Optional UI metadata.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
-        /// Execution start time (Unix ms).
-        started: i64,
-        /// Execution failure time (Unix ms).
-        completed: i64,
+        /// Legacy Rust-only execution start time (optional on decode, omitted on new writes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started: Option<i64>,
+        /// Legacy Rust-only execution failure time (optional on decode, omitted on new writes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed: Option<i64>,
     },
 }
 
 /// Ordered content block within an `assistant` session message (`session_part`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
 pub enum AssistantContent {
     /// Visible assistant text output.
     Text {
         /// Accumulated text.
         text: String,
+        /// Optional provider-owned native replay metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
         /// Creation timestamp (Unix ms).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         created: Option<i64>,
         /// Completion timestamp (Unix ms).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<i64>,
     },
     /// Assistant chain-of-thought / reasoning block.
     Reasoning {
         /// Accumulated reasoning text.
         text: String,
+        /// Optional provider-owned native replay metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
+        /// Structured reasoning timestamps (`Session.Message.Assistant.Reasoning.time`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<ReasoningTime>,
         /// Creation timestamp (Unix ms).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         created: Option<i64>,
         /// Completion timestamp (Unix ms).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<i64>,
     },
     /// Assistant tool call and its settlement state.
@@ -728,8 +821,17 @@ pub enum AssistantContent {
         id: String,
         /// Tool name (e.g. `"read"`, `"shell"`, `"vscode_open_file"`).
         name: String,
+        /// Whether this tool was executed locally.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executed: Option<bool>,
+        /// Optional provider-owned native replay metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
         /// Execution state (`streaming`, `running`, `completed`, `error`).
         state: ToolCallState,
+        /// Tool lifecycle timestamps (`Session.Message.Assistant.Tool.time`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<ToolTime>,
     },
 }
 
@@ -739,31 +841,38 @@ pub struct AssistantTime {
     /// Step creation time (Unix ms).
     pub created: i64,
     /// When provider response body finished streaming (Unix ms).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streamed: Option<i64>,
     /// When step and all its tool calls completed (Unix ms).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed: Option<i64>,
 }
 
 /// Wire-compatible session timeline message stored in `session_message` + `session_part`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionMessage {
     /// Visible user prompt message.
     User {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Prompt text.
         text: String,
         /// Optional file attachments.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<PromptFileAttachment>,
+        /// Optional mentioned agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<Value>>,
+        /// Optional attached skills.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skills: Option<Vec<Value>>,
         /// Optional metadata.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
@@ -773,15 +882,15 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Synthetic text.
         text: String,
         /// Optional description.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         /// Optional metadata.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
@@ -791,10 +900,35 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// System content.
         text: String,
+        /// Optional short transcript description.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+        /// Creation timestamp wrapper.
+        time: CreatedTime,
+    },
+    /// Loaded skill injection message (`Session.Message.Skill`).
+    Skill {
+        /// Unique message ID.
+        id: String,
+        /// Owning session ID.
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        session_id: String,
+        /// Skill ID.
+        skill: String,
+        /// Skill display name.
+        name: String,
+        /// Injected skill text.
+        text: String,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
     },
@@ -803,20 +937,40 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Agent ID executing this step.
         agent: String,
         /// Model reference used for this step.
         model: ModelRef,
         /// Ordered text/reasoning/tool blocks.
+        #[serde(default)]
         content: Vec<AssistantContent>,
+        /// Optional filesystem snapshot metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<Value>,
         /// Step finish reason (`"stop"`, `"tool-calls"`, `"length"`, `"error"`, `"interrupted"`).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<String>,
+        /// Optional provider raw finish reason.
+        #[serde(
+            default,
+            rename = "rawFinish",
+            skip_serializing_if = "Option::is_none"
+        )]
+        raw_finish: Option<String>,
+        /// Optional provider-owned step native data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
         /// Structured step error when failed.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<SessionError>,
+        /// Optional active retry indicator (`{ attempt, at, error }`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<Value>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Step cost (USD).
         #[serde(default)]
         cost: f64,
@@ -831,20 +985,34 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Compaction status (`"running"`, `"completed"`, `"failed"`).
         status: String,
         /// Compaction trigger (`"auto"` or `"manual"`).
+        #[serde(default)]
         reason: String,
-        /// Summary text replacing older messages in subsequent steps.
+        /// Summary text replacing older messages in subsequent steps (empty on failed compactions).
+        #[serde(default)]
         summary: String,
         /// Optional model used for summarization.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ModelRef>,
+        /// Optional provider-native compaction payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Value>,
         /// Optional failure detail.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<SessionError>,
+        /// Optional compaction cost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
+        /// Optional compaction token usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<TokenUsage>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
     },
@@ -853,13 +1021,16 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Terminal outcome (`succeeded`, `failed`, `interrupted`).
         outcome: SessionOutcome,
         /// Optional error if `outcome == Failed`.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<SessionError>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
     },
@@ -868,10 +1039,16 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Newly selected agent ID.
         agent: String,
+        /// Previous agent ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
     },
@@ -880,10 +1057,44 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
         /// Newly selected model reference.
         model: ModelRef,
+        /// Previous model reference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<ModelRef>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+        /// Creation timestamp wrapper.
+        time: CreatedTime,
+    },
+    /// Working directory / worktree relocation marker (`Session.Message.LocationSwitched`).
+    LocationSwitched {
+        /// Unique message ID.
+        id: String,
+        /// Owning session ID.
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        session_id: String,
+        /// Target location (`{ directory, workspaceID? }`).
+        location: LocationRef,
+        /// Target project ID.
+        #[serde(
+            default,
+            rename = "projectID",
+            skip_serializing_if = "Option::is_none"
+        )]
+        project_id: Option<String>,
+        /// Target relative subpath.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
+        /// Previous location snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<Value>,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
         /// Creation timestamp wrapper.
         time: CreatedTime,
     },
@@ -892,17 +1103,32 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(rename = "sessionID")]
+        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
         session_id: String,
+        /// Optional TS wire shell ID (`shl_...`).
+        #[serde(default, rename = "shellID", skip_serializing_if = "Option::is_none")]
+        shell_id: Option<String>,
         /// Command executed.
         command: String,
-        /// Captured stdout/stderr output.
-        output: String,
+        /// Execution status (`running`, `completed`, `error`, etc.).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        /// Captured stdout/stderr output (string or structured `Shell.Output`).
+        #[serde(default)]
+        output: Value,
         /// Process exit code.
-        #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "exit",
+            rename = "exitCode",
+            skip_serializing_if = "Option::is_none"
+        )]
         exit_code: Option<i32>,
-        /// Creation timestamp wrapper.
-        time: CreatedTime,
+        /// Optional metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+        /// Creation / completion timestamps.
+        time: ShellTime,
     },
 }
 
@@ -914,11 +1140,13 @@ impl SessionMessage {
             Self::User { id, .. }
             | Self::Synthetic { id, .. }
             | Self::System { id, .. }
+            | Self::Skill { id, .. }
             | Self::Assistant { id, .. }
             | Self::Compaction { id, .. }
             | Self::Idle { id, .. }
             | Self::AgentSwitched { id, .. }
             | Self::ModelSwitched { id, .. }
+            | Self::LocationSwitched { id, .. }
             | Self::Shell { id, .. } => id,
         }
     }
@@ -930,11 +1158,13 @@ impl SessionMessage {
             Self::User { .. } => "user",
             Self::Synthetic { .. } => "synthetic",
             Self::System { .. } => "system",
+            Self::Skill { .. } => "skill",
             Self::Assistant { .. } => "assistant",
             Self::Compaction { .. } => "compaction",
             Self::Idle { .. } => "idle",
             Self::AgentSwitched { .. } => "agent-switched",
             Self::ModelSwitched { .. } => "model-switched",
+            Self::LocationSwitched { .. } => "location-switched",
             Self::Shell { .. } => "shell",
         }
     }
@@ -946,12 +1176,30 @@ impl SessionMessage {
             Self::User { time, .. }
             | Self::Synthetic { time, .. }
             | Self::System { time, .. }
+            | Self::Skill { time, .. }
             | Self::Compaction { time, .. }
             | Self::Idle { time, .. }
             | Self::AgentSwitched { time, .. }
             | Self::ModelSwitched { time, .. }
-            | Self::Shell { time, .. } => time.created,
+            | Self::LocationSwitched { time, .. } => time.created,
             Self::Assistant { time, .. } => time.created,
+            Self::Shell { time, .. } => time.created,
+        }
+    }
+
+    /// Extracts plain text from a `Shell` message's `output` field (supporting both string and object shapes).
+    #[must_use]
+    pub fn shell_output_text(output: &Value) -> String {
+        match output {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            Value::Object(map) => map
+                .get("text")
+                .or_else(|| map.get("stdout"))
+                .or_else(|| map.get("combined"))
+                .and_then(Value::as_str)
+                .map_or_else(|| output.to_string(), ToOwned::to_owned),
+            other => other.to_string(),
         }
     }
 }
@@ -967,6 +1215,8 @@ mod tests {
             id: "msg_1".into(),
             session_id: "ses_1".into(),
             agent: "pigu".into(),
+            previous: None,
+            metadata: None,
             time: CreatedTime { created: 1_700_000 },
         };
         let json = serde_json::to_value(&msg).unwrap();
@@ -991,5 +1241,64 @@ mod tests {
             cache: TokenCacheUsage { read: 0, write: 10 },
         });
         assert_eq!(a.total(), 240);
+    }
+
+    #[test]
+    fn deserializes_ts_wire_tool_calls_inline_files_and_location_switched() {
+        // Real TypeScript OpenCode assistant message containing a tool call with `time` on the tool
+        // and no `started`/`completed` inside `state`.
+        let asst_json = r#"{
+            "type": "assistant",
+            "id": "msg_ext_1",
+            "sessionID": "ses_1",
+            "agent": "build",
+            "model": { "providerID": "local", "id": "agy" },
+            "content": [
+                { "type": "reasoning", "text": "thinking" },
+                {
+                    "type": "tool",
+                    "id": "call_1",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": { "command": "ls" },
+                        "content": [{ "type": "text", "text": "ok" }]
+                    },
+                    "time": { "created": 1000, "ran": 1001, "completed": 1002 }
+                }
+            ],
+            "finish": "tool-calls",
+            "time": { "created": 1000, "streamed": 1001, "completed": 1002 }
+        }"#;
+        let parsed: SessionMessage = serde_json::from_str(asst_json).unwrap();
+        assert_eq!(parsed.message_type(), "assistant");
+
+        // Real TypeScript inline FileAttachment without `uri`.
+        let user_json = r#"{
+            "type": "user",
+            "id": "msg_u1",
+            "text": "look at this",
+            "files": [{
+                "data": "AAAA",
+                "mime": "image/png",
+                "source": { "type": "inline" },
+                "name": "shot.png"
+            }],
+            "time": { "created": 2000 }
+        }"#;
+        let user: SessionMessage = serde_json::from_str(user_json).unwrap();
+        assert_eq!(user.message_type(), "user");
+
+        // Real TypeScript LocationSwitched message.
+        let loc_json = r#"{
+            "type": "location-switched",
+            "id": "msg_l1",
+            "location": { "directory": "/tmp/worktree" },
+            "projectID": "proj_1",
+            "subpath": "",
+            "time": { "created": 3000 }
+        }"#;
+        let loc: SessionMessage = serde_json::from_str(loc_json).unwrap();
+        assert_eq!(loc.message_type(), "location-switched");
     }
 }

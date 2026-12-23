@@ -4,8 +4,9 @@ use pigu_schema::api::LocationRef;
 use pigu_schema::permission::{PermissionRule, PermissionSaved};
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    AssistantContent, AssistantTime, CreatedTime, InboxDelivery, SessionCreateInput, SessionInfo,
-    SessionMessage, SessionOutcome, SessionTime, SessionUpdateInput, TokenCacheUsage, TokenUsage,
+    AssistantContent, CreatedTime, InboxDelivery, SessionCreateInput, SessionInfo, SessionMessage,
+    SessionOutcome, SessionTime, SessionUpdateInput, TokenCacheUsage, TokenUsage, ToolCallState,
+    ToolTime,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -772,6 +773,22 @@ impl PiguDb {
         offset: usize,
         descending: bool,
     ) -> DbResult<(Vec<SessionMessage>, bool)> {
+        self.list_messages_with_cursor(session_id, limit, offset, descending, None, None)
+    }
+
+    /// Lists messages for a session using either keyset cursor pagination (`anchor_message_id` +
+    /// `direction`: `"next"` | `"previous"`, matching `@opencode/server`) or numeric offset.
+    ///
+    /// Returns `(messages, has_more_in_direction)`.
+    pub fn list_messages_with_cursor(
+        &self,
+        session_id: &str,
+        limit: usize,
+        offset: usize,
+        descending: bool,
+        anchor_message_id: Option<&str>,
+        direction: Option<&str>,
+    ) -> DbResult<(Vec<SessionMessage>, bool)> {
         let clamped_limit = limit.clamp(1, 500);
         let fetch_limit = i64::try_from(clamped_limit.saturating_add(1)).unwrap_or(51);
         let offset_i64 = i64::try_from(offset).unwrap_or(0);
@@ -780,30 +797,85 @@ impl PiguDb {
             if get_session_inner(conn, session_id)?.is_none() {
                 return Err(DbError::SessionNotFound(session_id.to_owned()));
             }
-            let order = if descending { "DESC" } else { "ASC" };
-            let sql = format!(
-                "SELECT id, data
-                 FROM session_message
-                 WHERE session_id = ?1
-                 ORDER BY seq {order}
-                 LIMIT ?2 OFFSET ?3"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let raw_rows: Vec<(String, String)> = stmt
-                .query_map(params![session_id, fetch_limit, offset_i64], |r| {
+
+            let raw_rows: Vec<(String, String)> = if let Some(anchor_id) = anchor_message_id {
+                let anchor_seq: Option<i64> = conn
+                    .query_row(
+                        "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                        params![session_id, anchor_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(seq) = anchor_seq else {
+                    return Ok((Vec::new(), false));
+                };
+                let is_previous = direction.is_some_and(|d| d.eq_ignore_ascii_case("previous"));
+                // Match TS `Session.messages`:
+                // - order=desc, next     -> older rows: seq < anchor ORDER BY seq DESC
+                // - order=desc, previous -> newer rows: seq > anchor ORDER BY seq ASC (then reversed)
+                // - order=asc,  next     -> newer rows: seq > anchor ORDER BY seq ASC
+                // - order=asc,  previous -> older rows: seq < anchor ORDER BY seq DESC (then reversed)
+                let (cmp, sql_order, reverse_after) = match (descending, is_previous) {
+                    (true, false) => ("<", "DESC", false),
+                    (true, true) => (">", "ASC", true),
+                    (false, false) => (">", "ASC", false),
+                    (false, true) => ("<", "DESC", true),
+                };
+                let sql = format!(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1 AND seq {cmp} ?2
+                     ORDER BY seq {sql_order}
+                     LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows: Vec<(String, String)> = stmt
+                    .query_map(params![session_id, seq, fetch_limit], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let has_more = rows.len() > clamped_limit;
+                if has_more {
+                    rows.truncate(clamped_limit);
+                }
+                if reverse_after {
+                    rows.reverse();
+                }
+                let mut messages = Vec::with_capacity(rows.len());
+                for (msg_id, raw_json) in rows {
+                    if let Some(msg) = decode_stored_message(conn, session_id, &msg_id, &raw_json)?
+                    {
+                        messages.push(msg);
+                    }
+                }
+                return Ok((messages, has_more));
+            } else {
+                let order = if descending { "DESC" } else { "ASC" };
+                let sql = format!(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1
+                     ORDER BY seq {order}
+                     LIMIT ?2 OFFSET ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                stmt.query_map(params![session_id, fetch_limit, offset_i64], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
 
-            let mut messages = Vec::with_capacity(raw_rows.len());
-            for (msg_id, raw_json) in raw_rows {
-                if let Some(msg) = decode_stored_message(conn, session_id, &msg_id, &raw_json)? {
+            let has_more = raw_rows.len() > clamped_limit;
+            let trimmed_rows = if has_more {
+                &raw_rows[..clamped_limit]
+            } else {
+                &raw_rows[..]
+            };
+            let mut messages = Vec::with_capacity(trimmed_rows.len());
+            for (msg_id, raw_json) in trimmed_rows {
+                if let Some(msg) = decode_stored_message(conn, session_id, msg_id, raw_json)? {
                     messages.push(msg);
                 }
-            }
-            let has_more = messages.len() > clamped_limit;
-            if has_more {
-                messages.truncate(clamped_limit);
             }
             Ok((messages, has_more))
         })
@@ -1259,6 +1331,56 @@ fn replace_assistant_parts_in_tx(
     Ok(())
 }
 
+fn normalize_decoded_message(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+    parsed: &mut SessionMessage,
+) -> DbResult<()> {
+    if let SessionMessage::Assistant {
+        session_id: sid,
+        content,
+        time,
+        ..
+    } = parsed
+    {
+        if sid.is_empty() {
+            session_id.clone_into(sid);
+        }
+        if content.is_empty() {
+            *content = load_parts_for_message(conn, session_id, message_id)?;
+        }
+        // Ensure every tool block carries wire-required `time` (hydrating from legacy Rust
+        // `state.started`/`state.completed` or the parent message timestamp when absent).
+        for part in content.iter_mut() {
+            if let AssistantContent::Tool {
+                state,
+                time: tool_time,
+                ..
+            } = part
+                && tool_time.is_none()
+            {
+                let (ran, completed) = match state {
+                    ToolCallState::Running { started, .. } => (*started, None),
+                    ToolCallState::Completed {
+                        started, completed, ..
+                    }
+                    | ToolCallState::Error {
+                        started, completed, ..
+                    } => (*started, *completed),
+                    ToolCallState::Streaming { .. } => (None, None),
+                };
+                *tool_time = Some(ToolTime {
+                    created: ran.unwrap_or(time.created),
+                    ran,
+                    completed,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_stored_message(
     conn: &Connection,
     session_id: &str,
@@ -1266,17 +1388,17 @@ fn decode_stored_message(
     raw_json: &str,
 ) -> DbResult<Option<SessionMessage>> {
     if let Ok(mut parsed) = serde_json::from_str::<SessionMessage>(raw_json) {
-        // Hydrate assistant parts from `session_part` if the JSON row has empty content (e.g. legacy migrated rows).
-        if let SessionMessage::Assistant { content, .. } = &mut parsed
-            && content.is_empty()
-        {
-            *content = load_parts_for_message(conn, session_id, message_id)?;
-        }
+        normalize_decoded_message(conn, session_id, message_id, &mut parsed)?;
         return Ok(Some(parsed));
     }
 
-    // Legacy row compatibility: older `session_message.data` rows omitted `id` and `type`.
+    // Legacy row compatibility: older TS `session_message.data` rows omitted `id`, `type`, and `sessionID`.
     let Ok(mut val) = serde_json::from_str::<Value>(raw_json) else {
+        tracing::warn!(
+            session_id,
+            message_id,
+            "skipping session_message row with invalid JSON"
+        );
         return Ok(None);
     };
     let Some(obj) = val.as_object_mut() else {
@@ -1310,19 +1432,23 @@ fn decode_stored_message(
             serde_json::to_value(parts).unwrap_or_else(|_| Value::Array(Vec::new())),
         );
     }
-    if msg_type == "assistant" && !obj.contains_key("time") {
-        obj.insert(
-            "time".to_owned(),
-            serde_json::to_value(AssistantTime {
-                created,
-                streamed: None,
-                completed: None,
-            })
-            .unwrap_or(Value::Null),
-        );
-    }
 
-    Ok(serde_json::from_value::<SessionMessage>(val).ok())
+    match serde_json::from_value::<SessionMessage>(val) {
+        Ok(mut parsed) => {
+            normalize_decoded_message(conn, session_id, message_id, &mut parsed)?;
+            Ok(Some(parsed))
+        }
+        Err(err) => {
+            tracing::warn!(
+                session_id,
+                message_id,
+                msg_type = %msg_type,
+                error = %err,
+                "failed to decode stored session_message row"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn load_parts_for_message(
@@ -1440,6 +1566,8 @@ mod tests {
             session_id: "ses_fixed".into(),
             text: "hello".into(),
             files: Vec::new(),
+            agents: None,
+            skills: None,
             metadata: None,
             time: CreatedTime { created: 1000 },
         };
@@ -1481,6 +1609,8 @@ mod tests {
                 session_id: session.id.clone(),
                 text: "old message".into(),
                 files: Vec::new(),
+                agents: None,
+                skills: None,
                 metadata: None,
                 time: CreatedTime { created: 1 },
             },
@@ -1495,7 +1625,11 @@ mod tests {
                 reason: "manual".into(),
                 summary: "Compacted summary".into(),
                 model: None,
+                native: None,
                 error: None,
+                cost: None,
+                tokens: None,
+                metadata: None,
                 time: CreatedTime { created: 2 },
             },
         )
@@ -1507,6 +1641,8 @@ mod tests {
                 session_id: session.id.clone(),
                 text: "new message".into(),
                 files: Vec::new(),
+                agents: None,
+                skills: None,
                 metadata: None,
                 time: CreatedTime { created: 3 },
             },

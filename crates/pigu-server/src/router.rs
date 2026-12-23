@@ -958,10 +958,53 @@ mod tests {
         .unwrap();
         let arr = msgs_json["data"].as_array().unwrap();
         assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0]["type"], "user");
+        // Default order matches `@opencode/server`: `"desc"` (newest first).
+        assert_eq!(arr[0]["type"], "idle");
         assert_eq!(arr[1]["type"], "assistant");
         assert_eq!(arr[1]["content"][0]["text"], "Hello from pure Rust!");
-        assert_eq!(arr[2]["type"], "idle");
+        assert_eq!(arr[2]["type"], "user");
+
+        // Verify base64url cursor pagination preserves `"desc"` when `order` is omitted on `loadMore()`.
+        let page1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/session/{sid}/message?limit=2&order=desc"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(page1_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page1["data"].as_array().unwrap().len(), 2);
+        assert_eq!(page1["data"][0]["type"], "idle");
+        assert_eq!(page1["data"][1]["type"], "assistant");
+        let next_cursor = page1["cursor"]["next"].as_str().unwrap();
+
+        let page2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/session/{sid}/message?limit=2&cursor={next_cursor}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(page2_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["data"][0]["type"], "user");
+        assert!(page2["cursor"]["next"].is_null());
 
         state.shutdown_async().await;
     }

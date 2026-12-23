@@ -55,6 +55,7 @@ impl ToolError {
             error_type: error_type.to_owned(),
             message: self.to_string(),
             status: None,
+            response: None,
             retry_after_ms: None,
         }
     }

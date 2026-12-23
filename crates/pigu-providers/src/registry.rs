@@ -101,63 +101,67 @@ impl ProviderRegistry {
         // 1. Seed canonical cloud providers from environment variables.
         seed_env_cloud_providers(&mut state);
 
-        // 2. Overlay user JSON config (`~/.config/pigu/pigu.json`, fallback `~/.config/opencode/opencode.json`).
+        // 2. Overlay user JSON config (`~/.config/pigu/pigu.json`, fallback `~/.config/pigu/opencode.json`,
+        //    then read-only `~/.config/opencode/opencode.json`).
         let primary_cfg = config_dir.join("pigu.json");
+        let pigu_compat_cfg = config_dir.join("opencode.json");
         let legacy_cfg = home_dir
             .join(".config")
             .join("opencode")
             .join("opencode.json");
         if primary_cfg.is_file() {
             overlay_json_config(&mut state, &primary_cfg);
+        } else if pigu_compat_cfg.is_file() {
+            overlay_json_config(&mut state, &pigu_compat_cfg);
         } else if legacy_cfg.is_file() {
             overlay_json_config(&mut state, &legacy_cfg);
         }
 
         // 3. Discover installed native CLI binaries across the 9 supported engines.
+        //    Store each engine in `native_binaries` for direct or aliased execution, and expose
+        //    them to `/api/provider` & `/api/model` under the single canonical `"local"` provider
+        //    so the SolidJS frontend groups them cleanly as `local:claude`, `local:codex`,
+        //    `local:agy` (`antigravity 本机 CLI`), etc. without duplicating them as cloud providers.
+        let mut local_models = BTreeMap::new();
         for detected in discover_native_clis(home_dir) {
             let pid = detected.engine.as_str().to_owned();
             let label = detected.engine.display_label().to_owned();
-            let mut models = BTreeMap::new();
-            let default_mid = "default".to_owned();
-            models.insert(
-                default_mid.clone(),
-                ModelInfo {
-                    id: default_mid,
-                    provider_id: pid.clone(),
-                    name: format!("{label} (Native CLI)"),
-                    protocol: Some(ProviderProtocol::NativeCli),
-                    model_type: "chat".to_owned(),
-                    limit: ModelLimit {
-                        context: 200_000,
-                        input: None,
-                        output: 16_384,
-                    },
-                    cost: ModelCost::default(),
-                    capabilities: ModelCapabilities {
-                        toolcall: true,
-                        reasoning: true,
-                        attachment: true,
-                        input: vec![ProviderModality::Text, ProviderModality::Image],
-                        output: vec![ProviderModality::Text],
-                    },
-                    variants: vec!["low".into(), "medium".into(), "high".into()],
-                    status: "active".to_owned(),
-                },
-            );
             state
                 .native_binaries
                 .insert(pid.clone(), (detected.engine, detected.binary_path.clone()));
+            let sub_models =
+                discover_local_cli_submodels(home_dir, detected.engine, &state.providers);
+            if sub_models.is_empty() {
+                local_models.insert(
+                    pid.clone(),
+                    build_local_cli_model_info(
+                        pid,
+                        format!("{label} (Default)"),
+                        vec!["low".into(), "medium".into(), "high".into()],
+                    ),
+                );
+            } else {
+                for (sub_id, display_name, variants) in sub_models {
+                    let full_id = format!("{pid}/{sub_id}");
+                    local_models.insert(
+                        full_id.clone(),
+                        build_local_cli_model_info(full_id, display_name, variants),
+                    );
+                }
+            }
+        }
+        if !local_models.is_empty() {
             state.providers.insert(
-                pid.clone(),
+                "local".to_owned(),
                 ProviderInfo {
-                    id: pid,
-                    name: label,
+                    id: "local".to_owned(),
+                    name: "Local CLI".to_owned(),
                     source: "native-cli".to_owned(),
                     env: Vec::new(),
                     base_url: None,
                     available: true,
-                    binary_path: Some(detected.binary_path.display().to_string()),
-                    models,
+                    binary_path: None,
+                    models: local_models,
                 },
             );
         }
@@ -201,13 +205,37 @@ impl ProviderRegistry {
             .unwrap_or_default()
     }
 
-    /// Returns one provider descriptor by ID.
+    /// Returns one provider descriptor by ID (falling back to native CLI aliases like `agy` or `local:agy`).
     #[must_use]
     pub fn get_provider(&self, provider_id: &str) -> Option<ProviderInfo> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|g| g.providers.get(provider_id).cloned())
+        let guard = self.inner.read().ok()?;
+        if let Some(found) = guard.providers.get(provider_id) {
+            return Some(found.clone());
+        }
+        let slug = provider_id
+            .strip_prefix("local:")
+            .or_else(|| provider_id.strip_prefix("local/"))
+            .unwrap_or(provider_id);
+        let engine = ExternalSourceApp::from_slug(slug)?;
+        let (_, binary_path) = guard.native_binaries.get(engine.as_str())?;
+        let pid = engine.as_str().to_owned();
+        let label = engine.display_label().to_owned();
+        let mut models = BTreeMap::new();
+        if let Some(local) = guard.providers.get("local")
+            && let Some(model) = local.models.get(&pid)
+        {
+            models.insert(pid.clone(), model.clone());
+        }
+        Some(ProviderInfo {
+            id: pid,
+            name: label,
+            source: "native-cli".to_owned(),
+            env: Vec::new(),
+            base_url: None,
+            available: true,
+            binary_path: Some(binary_path.display().to_string()),
+            models,
+        })
     }
 
     /// Lists all models across providers, optionally filtered by `types` (e.g. `["chat"]`).
@@ -299,6 +327,34 @@ impl ProviderRegistry {
                 *engine,
                 binary_path.clone(),
             )));
+        }
+
+        // Handle frontend / legacy `{ providerID: "local" | "native-cli", id: "agy" | "antigravity/..." | "claude/..." }`
+        // as well as provider aliases like `"antigravity"` -> `"agy"` or `"dsh"` -> `"deepseek-harness"`.
+        let alias_engine = if model_ref.provider_id == "local"
+            || model_ref.provider_id == "native-cli"
+            || model_ref.provider_id.starts_with("local:")
+            || model_ref.provider_id.starts_with("local/")
+        {
+            let slug = model_ref.id.split('/').next().map_or("", str::trim);
+            pigu_schema::session::ExternalSourceApp::from_slug(slug)
+        } else {
+            pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
+        };
+        if let Some(engine) = alias_engine {
+            if let Some((_, binary_path)) = guard.native_binaries.get(engine.as_str()) {
+                return Ok(Arc::new(NativeCliProvider::new(
+                    engine,
+                    binary_path.clone(),
+                )));
+            }
+            return Err(ProviderError::NotConfigured {
+                provider_id: format!("local/{}", engine.as_str()),
+                reason: format!(
+                    "native CLI `{}` is not installed or not found on PATH",
+                    engine.display_label()
+                ),
+            });
         }
 
         if let Some(endpoint) = guard.cloud_endpoints.get(&model_ref.provider_id) {
@@ -574,12 +630,19 @@ fn overlay_json_config(state: &mut RegistryState, path: &Path) {
         });
     }
 
-    let Some(providers_obj) = doc.get("provider").and_then(Value::as_object) else {
+    let Some(providers_obj) = doc
+        .get("provider")
+        .or_else(|| doc.get("providers"))
+        .and_then(Value::as_object)
+    else {
         return;
     };
 
     for (pid, cfg) in providers_obj {
-        let options = cfg.get("options").and_then(Value::as_object);
+        let options = cfg
+            .get("options")
+            .or_else(|| cfg.get("settings"))
+            .and_then(Value::as_object);
         let base_url = options
             .and_then(|o| o.get("baseURL").or_else(|| o.get("baseUrl")))
             .and_then(Value::as_str)
@@ -686,6 +749,198 @@ fn overlay_json_config(state: &mut RegistryState, path: &Path) {
     }
 }
 
+fn build_local_cli_model_info(id: String, name: String, variants: Vec<String>) -> ModelInfo {
+    ModelInfo {
+        id,
+        provider_id: "local".to_owned(),
+        name,
+        protocol: Some(ProviderProtocol::NativeCli),
+        model_type: "chat".to_owned(),
+        limit: ModelLimit {
+            context: 200_000,
+            input: None,
+            output: 16_384,
+        },
+        cost: ModelCost::default(),
+        capabilities: ModelCapabilities {
+            toolcall: true,
+            reasoning: true,
+            attachment: true,
+            input: vec![ProviderModality::Text, ProviderModality::Image],
+            output: vec![ProviderModality::Text],
+        },
+        variants,
+        status: "active".to_owned(),
+    }
+}
+
+fn discover_local_cli_submodels(
+    home_dir: &Path,
+    engine: ExternalSourceApp,
+    cloud_providers: &BTreeMap<String, ProviderInfo>,
+) -> Vec<(String, String, Vec<String>)> {
+    let default_efforts = || vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+    let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |id: String, name: String, variants: Vec<String>| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push((trimmed.to_owned(), name, variants));
+        }
+    };
+
+    match engine {
+        ExternalSourceApp::Agy => {
+            for cache_path in [
+                home_dir
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("pigu-models-cache.json"),
+                home_dir
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("pigu-models-cache.json"),
+            ] {
+                if let Ok(raw) = std::fs::read_to_string(&cache_path)
+                    && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+                    && let Some(models) = doc.get("models").and_then(Value::as_array)
+                {
+                    for item in models {
+                        let Some(mid) = item.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let efforts: Vec<String> = item
+                            .get("efforts")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .filter(|v: &Vec<String>| !v.is_empty())
+                            .unwrap_or_else(default_efforts);
+                        push(mid.to_owned(), mid.to_owned(), efforts);
+                    }
+                }
+            }
+        }
+        ExternalSourceApp::Codex => {
+            if let Ok(raw) = std::fs::read_to_string(home_dir.join(".codex").join("config.toml")) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once('=')
+                        && k.trim() == "model"
+                    {
+                        let val = v.trim().trim_matches(['"', '\'']);
+                        if !val.is_empty() {
+                            push(val.to_owned(), val.to_owned(), default_efforts());
+                        }
+                    }
+                }
+            }
+            if let Ok(raw) =
+                std::fs::read_to_string(home_dir.join(".codex").join("models_cache.json"))
+                && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+                && let Some(models) = doc.get("models").and_then(Value::as_array)
+            {
+                for item in models {
+                    if let Some(slug) = item
+                        .get("slug")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                    {
+                        push(slug.to_owned(), slug.to_owned(), default_efforts());
+                    }
+                }
+            }
+            for builtin in ["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+        }
+        ExternalSourceApp::Claude => {
+            if let Ok(raw) =
+                std::fs::read_to_string(home_dir.join(".claude").join("settings.json"))
+                && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(m) = doc.get("model").and_then(Value::as_str) {
+                    push(m.to_owned(), m.to_owned(), default_efforts());
+                }
+                if let Some(env_obj) = doc.get("env").and_then(Value::as_object) {
+                    for key in [
+                        "ANTHROPIC_MODEL",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    ] {
+                        if let Some(m) = env_obj.get(key).and_then(Value::as_str) {
+                            push(m.to_owned(), m.to_owned(), default_efforts());
+                        }
+                    }
+                }
+            }
+            for builtin in ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+        }
+        ExternalSourceApp::OpenCode => {
+            let mut added = false;
+            for p in cloud_providers.values() {
+                for m in p.models.values() {
+                    let full = format!("{}/{}", p.id, m.id);
+                    push(full, m.name.clone(), default_efforts());
+                    added = true;
+                }
+            }
+            if !added {
+                for builtin in [
+                    "claude-sonnet-4-6",
+                    "claude-opus-4-6",
+                    "gpt-5.4",
+                    "gemini-2.5-pro",
+                ] {
+                    push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+                }
+            }
+        }
+        ExternalSourceApp::DeepSeekHarness => {
+            for builtin in ["deepseek-flash", "deepseek-reasoner", "deepseek-chat"] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+            for p in cloud_providers.values() {
+                for m in p.models.values() {
+                    push(m.id.clone(), m.name.clone(), default_efforts());
+                }
+            }
+        }
+        ExternalSourceApp::Pi | ExternalSourceApp::Cursor => {
+            for builtin in [
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "gpt-5.4",
+                "gemini-2.5-pro",
+            ] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+        }
+        ExternalSourceApp::Grok => {
+            for builtin in ["grok-4.7", "grok-4", "grok-code-fast-1", "grok-3-mini"] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+        }
+        ExternalSourceApp::WorkBuddy => {
+            for builtin in ["claude-sonnet-4-6", "gpt-5.4", "glm-5", "kimi-k2.5"] {
+                push(builtin.to_owned(), builtin.to_owned(), default_efforts());
+            }
+        }
+    }
+
+    out
+}
+
 fn pick_default_model(providers: &BTreeMap<String, ProviderInfo>) -> Option<ModelRef> {
     const PRIORITY: &[&str] = &[
         "pigutoken",
@@ -694,10 +949,7 @@ fn pick_default_model(providers: &BTreeMap<String, ProviderInfo>) -> Option<Mode
         "google",
         "deepseek",
         "openrouter",
-        "claude",
-        "codex",
-        "agy",
-        "deepseek-harness",
+        "local",
     ];
     for pid in PRIORITY {
         if let Some(p) = providers.get(*pid)
@@ -771,5 +1023,51 @@ mod tests {
             variant: None,
         });
         assert!(runner.is_ok());
+    }
+
+    #[test]
+    fn discovers_agy_codex_and_claude_submodels_from_local_caches() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        std::fs::write(
+            home.join(".gemini/antigravity/pigu-models-cache.json"),
+            r#"{"models":[{"id":"gemini-4-neon","efforts":["low","medium","high","xhigh"]},{"id":"gemini-4-carbon","efforts":["low","high"]}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "model = \"gpt-5.6-terra\"\n[projects.\"/opt\"]\ntrust_level = \"trusted\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.1-sol"},{"slug":"gpt-6-astra"}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"model":"opus[1m]"}"#,
+        )
+        .unwrap();
+
+        let empty = BTreeMap::new();
+        let agy = discover_local_cli_submodels(home, ExternalSourceApp::Agy, &empty);
+        assert_eq!(agy.len(), 2);
+        assert_eq!(agy[0].0, "gemini-4-neon");
+        assert_eq!(agy[0].2, vec!["low", "medium", "high", "xhigh"]);
+
+        let codex = discover_local_cli_submodels(home, ExternalSourceApp::Codex, &empty);
+        let codex_ids: Vec<&str> = codex.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(codex_ids.contains(&"gpt-5.6-terra"));
+        assert!(codex_ids.contains(&"gpt-6.1-sol"));
+        assert!(codex_ids.contains(&"gpt-5.4"));
+
+        let claude = discover_local_cli_submodels(home, ExternalSourceApp::Claude, &empty);
+        let claude_ids: Vec<&str> = claude.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(claude_ids.contains(&"opus[1m]"));
+        assert!(claude_ids.contains(&"claude-sonnet-4-6"));
     }
 }

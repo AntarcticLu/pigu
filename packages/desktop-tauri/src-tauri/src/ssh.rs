@@ -47,6 +47,8 @@ const SSH_RETRY_DELAY: Duration = Duration::from_secs(3);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(60);
+const REMOTE_INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
+const MIN_RELEASE_ARCHIVE_BYTES: usize = 1024 * 1024;
 
 /// Saved or active SSH server configuration (`SshConfig` in `contract.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,9 +950,22 @@ async fn run_attempt(
         return;
     }
 
-    // Step 2: Run single-RTT remote discovery & service check/start (`sh -l -s`).
+    // Capture any requested remote upgrade target version for this attempt.
+    let target_version = ctx.inner.lock().ok().and_then(|guard| {
+        guard
+            .servers
+            .get(&id)
+            .and_then(|entry| entry.target_version.clone())
+    });
+
+    // Step 2: Run single-RTT remote discovery & service check/start/upgrade (`sh -s`).
     let discover_start = Instant::now();
-    let discover_fut = discover_remote_service(&target, &askpass.env, replace);
+    let discover_fut = discover_or_upgrade_remote_service(
+        &target,
+        &askpass.env,
+        replace,
+        target_version.as_deref(),
+    );
     let remote = tokio::select! {
         biased;
         _ = &mut cancel_rx => {
@@ -1333,6 +1348,7 @@ fn mark_ready(
         entry.failures = 0;
         entry.detail.clear();
         entry.error = None;
+        entry.target_version = None;
         entry.live_connection = Some(live_conn);
         guard.bump_revision();
         let saved = if changed_saved {
@@ -1870,12 +1886,63 @@ async fn resolve_ssh_destination(target: &ParsedTarget) -> Option<String> {
     Some(format!("{user}@{host}:{port}"))
 }
 
+enum DiscoverOutcome {
+    Ready(RemoteAddress),
+    NeedsInstallOrUpgrade {
+        platform: String,
+        target_version: String,
+    },
+}
+
+async fn discover_or_upgrade_remote_service(
+    target: &ParsedTarget,
+    askpass_env: &[(String, String)],
+    replace: bool,
+    target_version: Option<&str>,
+) -> Result<RemoteAddress, SshAttemptFailure> {
+    match discover_remote_service(target, askpass_env, replace, target_version).await? {
+        DiscoverOutcome::Ready(addr) => Ok(addr),
+        DiscoverOutcome::NeedsInstallOrUpgrade {
+            platform,
+            target_version: install_ver,
+        } => {
+            info!(
+                host = %target.host,
+                platform = %platform,
+                version = %install_ver,
+                "installing/upgrading remote Pigu CLI over SSH"
+            );
+            install_or_upgrade_remote_cli(target, askpass_env, &platform, &install_ver).await?;
+            match discover_remote_service(target, askpass_env, true, None).await? {
+                DiscoverOutcome::Ready(addr) => {
+                    if let Some(got) = clean_release_semver(&addr.version)
+                        && compare_semver(&got, &install_ver).is_lt()
+                    {
+                        return Err(SshAttemptFailure::new(
+                            SshErrorCode::Version,
+                            format!(
+                                "Remote Pigu service restarted as v{got}, expected v{install_ver}"
+                            ),
+                        ));
+                    }
+                    Ok(addr)
+                }
+                DiscoverOutcome::NeedsInstallOrUpgrade { .. } => Err(SshAttemptFailure::new(
+                    SshErrorCode::Install,
+                    "Remote Pigu CLI still unavailable after upgrade",
+                )),
+            }
+        }
+    }
+}
+
 async fn discover_remote_service(
     target: &ParsedTarget,
     askpass_env: &[(String, String)],
     replace: bool,
-) -> Result<RemoteAddress, SshAttemptFailure> {
-    let script = build_discover_script(replace);
+    target_version: Option<&str>,
+) -> Result<DiscoverOutcome, SshAttemptFailure> {
+    let script = build_discover_script(replace, target_version);
     let mut args = ssh_base_args(target);
     args.push(target.host.clone());
     args.push("sh -s".to_owned());
@@ -1922,14 +1989,21 @@ async fn discover_remote_service(
         return Err(SshAttemptFailure::new(code, detail));
     }
 
-    if stdout
+    let cli_missing = stdout
         .lines()
-        .any(|line| line.trim() == "OPENCODE_SSH_CLI_MISSING=1")
-    {
-        return Err(SshAttemptFailure::new(
-            SshErrorCode::Install,
-            "Remote Pigu/OpenCode CLI is not installed on this SSH host",
-        ));
+        .any(|line| line.trim() == "OPENCODE_SSH_CLI_MISSING=1");
+    let version_outdated = stdout
+        .lines()
+        .any(|line| line.trim() == "OPENCODE_SSH_VERSION_OUTDATED=1");
+    if cli_missing || version_outdated {
+        let platform = parse_remote_platform(&stdout);
+        let install_ver = target_version
+            .and_then(clean_release_semver)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        return Ok(DiscoverOutcome::NeedsInstallOrUpgrade {
+            platform,
+            target_version: install_ver,
+        });
     }
 
     let reg = parse_registration(&stdout).ok_or_else(|| {
@@ -1939,7 +2013,280 @@ async fn discover_remote_service(
         )
     })?;
 
-    parse_connection_address(&reg)
+    Ok(DiscoverOutcome::Ready(parse_connection_address(&reg)?))
+}
+
+async fn install_or_upgrade_remote_cli(
+    target: &ParsedTarget,
+    askpass_env: &[(String, String)],
+    platform: &str,
+    version: &str,
+) -> Result<(), SshAttemptFailure> {
+    let clean_ver = clean_release_semver(version).ok_or_else(|| {
+        SshAttemptFailure::new(
+            SshErrorCode::Version,
+            format!("invalid target release version `{version}`"),
+        )
+    })?;
+    let release_url = format!(
+        "https://github.com/AntarcticLu/pigu/releases/download/v{clean_ver}/pigu-{platform}.tar.gz"
+    );
+
+    // Path A: Try direct remote download on the SSH server (fast when the server has GitHub access).
+    let remote_script = build_remote_direct_install_script(&release_url);
+    if run_remote_shell_script(
+        target,
+        askpass_env,
+        &remote_script,
+        None,
+        REMOTE_INSTALL_TIMEOUT,
+    )
+    .await
+    .is_ok()
+    {
+        return Ok(());
+    }
+
+    // Path B: Fallback — download the release archive on the local desktop (honoring local proxy/VPN
+    // and caching under `~/.pigu/cache/`) and stream it over SSH stdin into the remote host.
+    info!(
+        host = %target.host,
+        platform = %platform,
+        version = %clean_ver,
+        "direct remote GitHub download failed; falling back to local download + SSH stdin upload"
+    );
+    let archive_bytes = load_or_download_release_archive(platform, &clean_ver, &release_url)
+        .await
+        .map_err(|detail| SshAttemptFailure::new(SshErrorCode::Install, detail))?;
+
+    let stdin_install_script = build_remote_stdin_install_script();
+    run_remote_shell_script(
+        target,
+        askpass_env,
+        &stdin_install_script,
+        Some(&archive_bytes),
+        REMOTE_INSTALL_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|detail| SshAttemptFailure::new(SshErrorCode::Install, detail))
+}
+
+async fn run_remote_shell_script(
+    target: &ParsedTarget,
+    askpass_env: &[(String, String)],
+    script: &str,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut args = ssh_base_args(target);
+    args.push(target.host.clone());
+    if stdin_payload.is_some() {
+        args.push(format!("sh -c {}", shell_single_quote(script)));
+    } else {
+        args.push("sh -s".to_owned());
+    }
+
+    let mut cmd = build_ssh_command();
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in askpass_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = stdin_payload.unwrap_or(script.as_bytes());
+        stdin
+            .write_all(bytes)
+            .await
+            .map_err(|e| format!("failed streaming payload to remote SSH host: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| "Timed out upgrading remote Pigu CLI over SSH".to_owned())?
+        .map_err(|e| e.to_string())?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(sanitize_failure_detail(output.status.code(), &stdout, &stderr));
+    }
+    Ok(stdout)
+}
+
+async fn load_or_download_release_archive(
+    platform: &str,
+    version: &str,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let cache_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|h| h.join(".pigu").join("cache"));
+    let cache_file = cache_dir
+        .as_ref()
+        .map(|d| d.join(format!("pigu-v{version}-{platform}.tar.gz")));
+
+    if let Some(ref cached) = cache_file
+        && let Ok(bytes) = std::fs::read(cached)
+        && bytes.len() >= MIN_RELEASE_ARCHIVE_BYTES
+    {
+        return Ok(bytes);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .user_agent("Pigu-SSH-Sync")
+        .build()
+        .map_err(|e| format!("failed creating HTTP client: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed downloading {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("failed downloading {url}: HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading archive bytes from {url}: {e}"))?
+        .to_vec();
+    if bytes.len() < MIN_RELEASE_ARCHIVE_BYTES {
+        return Err(format!(
+            "downloaded archive from {url} looks truncated ({} bytes)",
+            bytes.len()
+        ));
+    }
+
+    if let (Some(dir), Some(dest)) = (cache_dir, cache_file)
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        let tmp = dir.join(format!(".pigu-v{version}-{platform}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &dest);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    Ok(bytes)
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn parse_remote_platform(output: &str) -> String {
+    let raw_os = output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("OPENCODE_SSH_REMOTE_OS="))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw_arch = output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("OPENCODE_SSH_REMOTE_ARCH="))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let os = if raw_os.starts_with("darwin") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if raw_arch == "aarch64" || raw_arch == "arm64" {
+        "arm64"
+    } else {
+        "x64"
+    };
+    format!("{os}-{arch}")
+}
+
+const REMOTE_EXTRACT_AND_INSTALL_TAIL: &str = r#"tar -xzf "$stage/pigu.tar.gz" -C "$stage"
+bin_src=""
+for cand in \
+  "$stage/pigu" \
+  "$stage/bin/pigu" \
+  "$stage/Pigu.app/Contents/Resources/pigu" \
+  "$stage/bin/opencode" \
+  "$stage/opencode" \
+  "$stage/package/bin/pigu" \
+  "$stage/package/bin/opencode"; do
+  if [ -f "$cand" ]; then
+    bin_src="$cand"
+    break
+  fi
+done
+if [ -z "$bin_src" ]; then
+  echo "Could not locate pigu binary in downloaded release archive" >&2
+  exit 1
+fi
+mkdir -p "$HOME/.pigu/libexec" "$HOME/.pigu/bin" "$HOME/.local/bin" "$HOME/.opencode/bin"
+stage_bin="$HOME/.pigu/libexec/.pigu-bin.tmp.$$"
+cp -fL "$bin_src" "$stage_bin"
+chmod 755 "$stage_bin"
+mv -f "$stage_bin" "$HOME/.pigu/libexec/pigu-bin"
+cat > "$HOME/.pigu/bin/pigu" <<'PIGU_WRAPPER_EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" != "run" ]; then
+  export OPENCODE_DB="${OPENCODE_DB:-opencode-local.db}"
+  export OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$HOME/.config/pigu}"
+fi
+exec "$HOME/.pigu/libexec/pigu-bin" "$@"
+PIGU_WRAPPER_EOF
+chmod 755 "$HOME/.pigu/bin/pigu"
+for shim in "$HOME/.local/bin/pigu" "$HOME/.opencode/bin/pigu" "$HOME/.opencode/bin/opencode"; do
+  rm -f "$shim"
+  cp "$HOME/.pigu/bin/pigu" "$shim"
+  chmod 755 "$shim"
+done
+if [ -w "/usr/local/bin" ]; then
+  for sys_shim in "/usr/local/bin/pigu" "/usr/local/bin/opencode"; do
+    rm -f "$sys_shim" 2>/dev/null || true
+    cp "$HOME/.pigu/bin/pigu" "$sys_shim" 2>/dev/null || true
+    chmod 755 "$sys_shim" 2>/dev/null || true
+  done
+fi
+"#;
+
+fn build_remote_direct_install_script(url: &str) -> String {
+    let quoted_url = shell_single_quote(url);
+    format!(
+        r#"set -eu
+if [ -f /etc/network_turbo ] && [ -z "${{http_proxy:-}}" ]; then
+  . /etc/network_turbo >/dev/null 2>&1 || true
+fi
+mkdir -p "$HOME/.pigu"
+stage=$(mktemp -d "$HOME/.pigu/.install-XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --connect-timeout 15 --max-time 180 {quoted_url} -o "$stage/pigu.tar.gz"
+elif command -v wget >/dev/null 2>&1; then
+  wget -T 180 -O "$stage/pigu.tar.gz" {quoted_url}
+else
+  echo "Neither curl nor wget found on remote host" >&2
+  exit 1
+fi
+{REMOTE_EXTRACT_AND_INSTALL_TAIL}"#
+    )
+}
+
+fn build_remote_stdin_install_script() -> String {
+    format!(
+        r#"set -eu
+mkdir -p "$HOME/.pigu"
+stage=$(mktemp -d "$HOME/.pigu/.install-XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cat > "$stage/pigu.tar.gz"
+{REMOTE_EXTRACT_AND_INSTALL_TAIL}"#
+    )
 }
 
 fn spawn_tunnel(
@@ -1991,13 +2338,12 @@ fn spawn_tunnel(
     })
 }
 
-fn build_discover_script(replace: bool) -> String {
+fn build_discover_script(replace: bool, target_version: Option<&str>) -> String {
     let replace_flag = if replace { "1" } else { "0" };
-    // Fast path (replace == false): inspect existing service registration files and verify the
-    // daemon PID directly in POSIX sh (< 5 ms) without spawning the full CLI binary. Falls back
-    // to `$cli service status` / `service start` whenever the daemon is stopped, restarting, or
-    // not verifiable via `/proc`.
-    let fast_path = if replace {
+    let clean_target = target_version.and_then(clean_release_semver);
+    // Fast path (replace == false and no target_version upgrade requested): inspect existing
+    // service registration files and verify the daemon PID directly in POSIX sh (< 5 ms).
+    let fast_path = if replace || clean_target.is_some() {
         ""
     } else {
         r#"for file in "${XDG_STATE_HOME:-$HOME/.local/state}"/pigu/service*.json "${XDG_STATE_HOME:-$HOME/.local/state}"/opencode/service*.json; do
@@ -2016,6 +2362,33 @@ fn build_discover_script(replace: bool) -> String {
 done
 "#
     };
+    let version_check = if let Some(ref req_ver) = clean_target {
+        let mut parts = req_ver.split('.');
+        let req_maj = parts.next().unwrap_or("0");
+        let req_min = parts.next().unwrap_or("0");
+        let req_pat = parts.next().unwrap_or("0");
+        format!(
+            r#"remote_ver=$("$cli" --version 2>/dev/null | head -n 1 | awk '{{for(i=1;i<=NF;i++){{v=$i; sub(/^[vV]/,"",v); if(v ~ /^[0-9]+\.[0-9]+\.[0-9]+/){{sub(/[^0-9.].*$/,"",v); print v; exit}}}}}}' || true)
+ver_outdated=1
+if [ -n "$remote_ver" ]; then
+  ver_outdated=$(awk -v r="$remote_ver" -v tmaj="{req_maj}" -v tmin="{req_min}" -v tpat="{req_pat}" 'BEGIN {{
+    split(r, a, ".");
+    rmaj = a[1] + 0; rmin = a[2] + 0; rpat = a[3] + 0;
+    if (rmaj > tmaj || (rmaj == tmaj && (rmin > tmin || (rmin == tmin && rpat >= tpat)))) print "0"; else print "1";
+  }}')
+fi
+if [ "$ver_outdated" = "1" ]; then
+  printf 'OPENCODE_SSH_REMOTE_OS=%s\n' "$(uname -s | tr '[:upper:]' '[:lower:]')"
+  printf 'OPENCODE_SSH_REMOTE_ARCH=%s\n' "$(uname -m)"
+  printf 'OPENCODE_SSH_REMOTE_VERSION=%s\n' "$remote_ver"
+  printf 'OPENCODE_SSH_VERSION_OUTDATED=1\n'
+  exit 0
+fi
+"#
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"set -eu
 {fast_path}cli=$(command -v pigu || command -v opencode || true)
@@ -2029,16 +2402,31 @@ if [ -z "$cli" ]; then
   done
 fi
 if [ -z "$cli" ]; then
+  printf 'OPENCODE_SSH_REMOTE_OS=%s\n' "$(uname -s | tr '[:upper:]' '[:lower:]')"
+  printf 'OPENCODE_SSH_REMOTE_ARCH=%s\n' "$(uname -m)"
   printf 'OPENCODE_SSH_CLI_MISSING=1\n'
   exit 0
 fi
-status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
+{version_check}status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
 if [ "$status" = stopped ]; then
   "$cli" service start
   status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
 elif [ "{replace_flag}" = 1 ]; then
   "$cli" service restart
   status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
+else
+  cli_ver_now=$("$cli" --version 2>/dev/null | head -n 1 | awk '{{for(i=1;i<=NF;i++){{v=$i; sub(/^[vV]/,"",v); if(v ~ /^[0-9]+\.[0-9]+\.[0-9]+/){{sub(/[^0-9.].*$/,"",v); print v; exit}}}}}}' || true)
+  if [ -n "$cli_ver_now" ]; then
+    for reg_file in "${{XDG_STATE_HOME:-$HOME/.local/state}}"/pigu/service*.json "${{XDG_STATE_HOME:-$HOME/.local/state}}"/opencode/service*.json; do
+      if [ ! -f "$reg_file" ] || ! grep -qF "$status" "$reg_file" 2>/dev/null; then continue; fi
+      reg_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$reg_file" | head -n 1 || true)
+      if [ -n "$reg_ver" ] && [ "$reg_ver" != "$cli_ver_now" ]; then
+        "$cli" service restart
+        status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
+        break
+      fi
+    done
+  fi
 fi
 if [ "$status" = stopped ]; then exit 0; fi
 printf 'OPENCODE_SSH_STATUS=%s\n' "$status"
@@ -2634,5 +3022,22 @@ OPENCODE_SSH_REGISTRATION_END
         assert_eq!(clean_release_semver("1.2.3-beta.1"), Some("1.2.3".into()));
         assert!(compare_semver("1.0.9", "1.1.0").is_lt());
         assert!(compare_semver("1.1.0", "1.1.0").is_eq());
+    }
+
+    #[test]
+    fn discover_script_emits_version_check_for_target_upgrade() {
+        let script = build_discover_script(true, Some("1.2.1"));
+        assert!(script.contains("OPENCODE_SSH_VERSION_OUTDATED=1"));
+        assert!(script.contains("tmaj=\"1\""));
+        assert!(script.contains("tmin=\"2\""));
+        assert!(script.contains("tpat=\"1\""));
+        assert_eq!(
+            parse_remote_platform("OPENCODE_SSH_REMOTE_OS=linux\nOPENCODE_SSH_REMOTE_ARCH=x86_64\n"),
+            "linux-x64"
+        );
+        assert_eq!(
+            parse_remote_platform("OPENCODE_SSH_REMOTE_OS=darwin\nOPENCODE_SSH_REMOTE_ARCH=arm64\n"),
+            "darwin-arm64"
+        );
     }
 }

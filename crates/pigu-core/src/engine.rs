@@ -9,19 +9,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pigu_db::{DbError, EnqueueInboxOutcome, PiguDb, SessionListFilter};
 use pigu_providers::{
-    AssistantMessageBlock, ChatMessage, ChatRequest, ProviderRegistry, StreamChunk,
-    UserContentPart, parse_image_data_uri,
+    AssistantMessageBlock, ChatMessage, ChatRequest, NativeMcpBridgeConfig, ProviderRegistry,
+    StreamChunk, UserContentPart, parse_image_data_uri,
 };
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
 use pigu_pty::skill::SkillDiscoveryConfig;
 use pigu_schema::event::event_types;
 use pigu_schema::memory::MemorySnapshotInput;
+use pigu_schema::permission::PermissionDecision;
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    AssistantContent, AssistantTime, CreatedTime, InboxDelivery, PromptFileAttachment,
-    SessionCompactInput, SessionCreateInput, SessionError, SessionInboxItem, SessionInfo,
-    SessionMessage, SessionOutcome, SessionPromptInput, SessionSyntheticInput, SessionUpdateInput,
-    TokenUsage, ToolCallState, ToolOutputContent,
+    AssistantContent, AssistantTime, CreatedTime, ExternalSourceApp, InboxDelivery,
+    PromptFileAttachment, ReasoningTime, SessionCompactInput, SessionCreateInput, SessionError,
+    SessionInboxItem, SessionInfo, SessionMessage, SessionOutcome, SessionPromptInput,
+    SessionSyntheticInput, SessionUpdateInput, ShellTime, TokenUsage, ToolCallState,
+    ToolOutputContent, ToolTime,
+};
+use pigu_schema::swarm::{
+    SWARM_MEMBER_METADATA_KEY, SWARM_ROLE_METADATA_KEY, SWARM_ROOT_SESSION_METADATA_KEY,
 };
 use pigu_tools::vscode::{default_bridge_config_path, fetch_vscode_state, format_vscode_context};
 use pigu_tools::{McpManager, TodoStore, ToolContext, ToolRegistry};
@@ -35,6 +40,7 @@ use crate::agent::AgentRegistry;
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
 use crate::form::FormBroker;
+use crate::mcp_bridge::{BuiltinMcpBridge, McpBridgeLeaseSpec};
 use crate::permission::PermissionBroker;
 
 const DEFAULT_MAX_STEPS: u32 = 40;
@@ -82,6 +88,7 @@ struct EngineInner {
     providers: ProviderRegistry,
     agents: AgentRegistry,
     tools: ToolRegistry,
+    mcp_bridge: BuiltinMcpBridge,
     permissions: PermissionBroker,
     forms: FormBroker,
     memory: MemoryStore,
@@ -103,6 +110,7 @@ impl SessionEngine {
         let bus = EventBus::default();
         let agents = AgentRegistry::with_builtins();
         let tools = ToolRegistry::with_defaults(mcp);
+        let mcp_bridge = BuiltinMcpBridge::new(tools.clone());
         let permissions = PermissionBroker::new(
             db.clone(),
             bus.clone(),
@@ -127,6 +135,7 @@ impl SessionEngine {
                 providers,
                 agents,
                 tools,
+                mcp_bridge,
                 permissions,
                 forms,
                 memory,
@@ -284,6 +293,8 @@ impl SessionEngine {
             id: format!("msg_{}", Uuid::new_v4().simple()),
             session_id: session_id.to_owned(),
             agent: agent_id.to_owned(),
+            previous: prev.clone(),
+            metadata: None,
             time: CreatedTime {
                 created: now_millis(),
             },
@@ -309,6 +320,8 @@ impl SessionEngine {
             id: format!("msg_{}", Uuid::new_v4().simple()),
             session_id: session_id.to_owned(),
             model: model.clone(),
+            previous: prev.clone(),
+            metadata: None,
             time: CreatedTime {
                 created: now_millis(),
             },
@@ -542,6 +555,29 @@ impl SessionEngine {
             .map_err(map_db_err)
     }
 
+    /// Lists messages for `session_id` with keyset cursor or offset pagination.
+    pub fn list_messages_with_cursor(
+        &self,
+        session_id: &str,
+        limit: usize,
+        offset: usize,
+        descending: bool,
+        anchor_message_id: Option<&str>,
+        direction: Option<&str>,
+    ) -> CoreResult<(Vec<SessionMessage>, bool)> {
+        self.inner
+            .db
+            .list_messages_with_cursor(
+                session_id,
+                limit,
+                offset,
+                descending,
+                anchor_message_id,
+                direction,
+            )
+            .map_err(map_db_err)
+    }
+
     /// Fetches one message by ID.
     pub fn get_message(&self, session_id: &str, message_id: &str) -> CoreResult<SessionMessage> {
         self.inner
@@ -673,14 +709,19 @@ impl SessionEngine {
             .and_then(|m| m.get("exitCode"))
             .and_then(Value::as_i64)
             .and_then(|c| i32::try_from(c).ok());
+        let now = now_millis();
         let msg = SessionMessage::Shell {
             id: id.unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple())),
             session_id: session_id.to_owned(),
+            shell_id: Some(format!("shl_{}", Uuid::new_v4().simple())),
             command,
-            output: output.as_combined_text(),
+            status: Some("completed".to_owned()),
+            output: Value::String(output.as_combined_text()),
             exit_code,
-            time: CreatedTime {
-                created: now_millis(),
+            metadata: None,
+            time: ShellTime {
+                created: now,
+                completed: Some(now),
             },
         };
         self.inner.db.append_message(session_id, &msg)?;
@@ -930,6 +971,7 @@ impl SessionEngine {
                 session_id: session_id.clone(),
                 outcome: final_outcome,
                 error: final_error.clone(),
+                metadata: None,
                 time: CreatedTime {
                     created: now_millis(),
                 },
@@ -999,15 +1041,83 @@ impl SessionEngine {
         let context_messages = self.inner.db.load_session_context(&session.id)?;
         let chat_messages = build_chat_history(&context_messages);
         let tool_ctx = self.build_tool_context(session, cancel.clone());
-        let tool_defs = self.inner.tools.definitions_for(&tool_ctx).await;
+        let collab_mode = resolve_collaboration_mode(session);
+        let (enable_subagent, enable_swarm) = collab_mode.tool_flags();
+        let tool_defs: Vec<_> = self
+            .inner
+            .tools
+            .definitions_for(&tool_ctx)
+            .await
+            .into_iter()
+            .filter(|def| {
+                if matches!(
+                    def.name.as_str(),
+                    "subagent" | "subagent_create" | "subagent_list"
+                ) {
+                    return enable_subagent;
+                }
+                if matches!(
+                    def.name.as_str(),
+                    "swarm_manage" | "swarm_post" | "swarm_task"
+                ) {
+                    return enable_swarm;
+                }
+                true
+            })
+            .collect();
 
         let system_blocks = self.build_system_prompts(session, agent).await;
         let native_session_id = session
             .metadata
             .as_ref()
-            .and_then(|m| m.get("nativeSessionID"))
-            .and_then(Value::as_str)
+            .and_then(|m| {
+                m.get("nativeSessionID")
+                    .or_else(|| m.get("externalID"))
+                    .and_then(Value::as_str)
+            })
             .map(ToOwned::to_owned);
+
+        // When executing through a local native CLI engine (Codex, Claude, Antigravity, OpenCode,
+        // DSH, etc.), acquire an ephemeral loopback Streamable-HTTP MCP Bridge lease so the CLI
+        // can invoke Pigu's SubAgent (`subagent`, `subagent_create`, `subagent_list`), Team/Swarm
+        // (`swarm_manage`, `swarm_post`, `swarm_task`), and workbench tools via natural language.
+        let mut _mcp_lease = None;
+        let mcp_bridge_cfg = if is_native_cli_model(&model) {
+            let instructions =
+                build_collaboration_instructions(collab_mode, &session.location.directory);
+            let bridge_instructions = if instructions.is_empty() {
+                "Pigu Workbench Built-in MCP: use memory_save / memory_list / memory_delete for cross-session memory, sandbox_preview for live HTML/React/SVG UI preview, and vscode_* / browser_* tools when available.".to_owned()
+            } else {
+                instructions.clone()
+            };
+            match self
+                .inner
+                .mcp_bridge
+                .acquire_lease(McpBridgeLeaseSpec {
+                    tool_ctx: tool_ctx.clone(),
+                    enable_subagent,
+                    enable_swarm,
+                    instructions: bridge_instructions,
+                })
+                .await
+            {
+                Ok(lease) => {
+                    let cfg = NativeMcpBridgeConfig {
+                        mcp_url: lease.mcp_url().to_owned(),
+                        instructions: (!instructions.is_empty()).then_some(instructions),
+                        collaboration_mode: Some(collab_mode.as_str().to_owned()),
+                    };
+                    _mcp_lease = Some(lease);
+                    Some(cfg)
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to start Pigu Built-in MCP Bridge for native CLI");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let assistant_msg_id = format!("msg_{}", Uuid::new_v4().simple());
         let step_started = now_millis();
@@ -1019,8 +1129,13 @@ impl SessionEngine {
             agent: agent.id.clone(),
             model: model.clone(),
             content: Vec::new(),
+            snapshot: None,
             finish: None,
+            raw_finish: None,
+            native: None,
             error: None,
+            retry: None,
+            metadata: None,
             cost: 0.0,
             tokens: TokenUsage::default(),
             time: AssistantTime {
@@ -1053,6 +1168,7 @@ impl SessionEngine {
             cwd: PathBuf::from(&session.location.directory),
             session_id: session.id.clone(),
             native_session_id,
+            mcp_bridge: mcp_bridge_cfg,
         };
 
         let mut text_acc = String::new();
@@ -1291,6 +1407,11 @@ impl SessionEngine {
                 if !reasoning_acc.is_empty() {
                     partial_blocks.push(AssistantContent::Reasoning {
                         text: reasoning_acc,
+                        native: None,
+                        time: Some(ReasoningTime {
+                            created: step_started,
+                            completed: Some(interrupted_at),
+                        }),
                         created: Some(step_started),
                         completed: Some(interrupted_at),
                     });
@@ -1298,6 +1419,7 @@ impl SessionEngine {
                 if !text_acc.is_empty() {
                     partial_blocks.push(AssistantContent::Text {
                         text: text_acc,
+                        native: None,
                         created: Some(step_started),
                         completed: Some(interrupted_at),
                     });
@@ -1435,6 +1557,11 @@ impl SessionEngine {
                 if !reasoning_acc.is_empty() {
                     partial_blocks.push(AssistantContent::Reasoning {
                         text: reasoning_acc,
+                        native: None,
+                        time: Some(ReasoningTime {
+                            created: step_started,
+                            completed: Some(failed_at),
+                        }),
                         created: Some(step_started),
                         completed: Some(failed_at),
                     });
@@ -1442,6 +1569,7 @@ impl SessionEngine {
                 if !text_acc.is_empty() {
                     partial_blocks.push(AssistantContent::Text {
                         text: text_acc,
+                        native: None,
                         created: Some(step_started),
                         completed: Some(failed_at),
                     });
@@ -1511,6 +1639,11 @@ impl SessionEngine {
         if !reasoning_acc.is_empty() {
             content_blocks.push(AssistantContent::Reasoning {
                 text: reasoning_acc,
+                native: None,
+                time: Some(ReasoningTime {
+                    created: step_started,
+                    completed: Some(streamed_at),
+                }),
                 created: Some(step_started),
                 completed: Some(streamed_at),
             });
@@ -1518,6 +1651,7 @@ impl SessionEngine {
         if !text_acc.is_empty() {
             content_blocks.push(AssistantContent::Text {
                 text: text_acc,
+                native: None,
                 created: Some(step_started),
                 completed: Some(streamed_at),
             });
@@ -1527,11 +1661,18 @@ impl SessionEngine {
             content_blocks.push(AssistantContent::Tool {
                 id: cid.clone(),
                 name: cname.clone(),
+                executed: Some(true),
+                native: None,
                 state: ToolCallState::Running {
                     input: cargs.clone(),
-                    metadata: None,
-                    started: streamed_at,
+                    metadata: json!({}),
+                    started: None,
                 },
+                time: Some(ToolTime {
+                    created: streamed_at,
+                    ran: Some(streamed_at),
+                    completed: None,
+                }),
             });
         }
 
@@ -1598,8 +1739,8 @@ impl SessionEngine {
                         input: cargs,
                         content: out.content,
                         metadata: out.metadata,
-                        started: tool_started,
-                        completed: tool_done,
+                        started: None,
+                        completed: None,
                     }
                 }
                 Err(err) => {
@@ -1620,17 +1761,22 @@ impl SessionEngine {
                         error: structured,
                         content: None,
                         metadata: None,
-                        started: tool_started,
-                        completed: tool_done,
+                        started: None,
+                        completed: None,
                     }
                 }
             };
 
             if let SessionMessage::Assistant { content, .. } = &mut assistant_msg
-                && let Some(AssistantContent::Tool { state, .. }) =
+                && let Some(AssistantContent::Tool { state, time, .. }) =
                     content.get_mut(tool_start_idx + offset)
             {
                 *state = settled_state;
+                *time = Some(ToolTime {
+                    created: tool_started,
+                    ran: Some(tool_started),
+                    completed: Some(tool_done),
+                });
             }
             self.inner.db.update_message(&session.id, &assistant_msg)?;
         }
@@ -1721,6 +1867,7 @@ impl SessionEngine {
             cwd: PathBuf::from(&session.location.directory),
             session_id: session.id.clone(),
             native_session_id: None,
+            mcp_bridge: None,
         };
 
         let (tx, mut rx) = mpsc::channel(64);
@@ -1771,7 +1918,11 @@ impl SessionEngine {
             reason: reason.to_owned(),
             summary: summary.clone(),
             model: Some(model.clone()),
+            native: None,
             error: None,
+            cost: None,
+            tokens: Some(usage),
+            metadata: None,
             time: CreatedTime {
                 created: now_millis(),
             },
@@ -1806,6 +1957,14 @@ impl SessionEngine {
             "Workspace directory: {}",
             session.location.directory
         ));
+
+        let collab_instructions = build_collaboration_instructions(
+            resolve_collaboration_mode(session),
+            &session.location.directory,
+        );
+        if !collab_instructions.is_empty() {
+            blocks.push(collab_instructions);
+        }
 
         // Inject enabled long-term Visual Memories.
         let store = self.inner.memory.clone();
@@ -1888,6 +2047,101 @@ fn is_top_level_session(session: &SessionInfo) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollaborationMode {
+    Single,
+    Subagent,
+    Swarm,
+    Open,
+}
+
+impl CollaborationMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Subagent | Self::Open => "subagent",
+            Self::Swarm => "swarm",
+        }
+    }
+
+    const fn tool_flags(self) -> (bool, bool) {
+        match self {
+            Self::Single => (false, false),
+            Self::Subagent => (true, false),
+            Self::Swarm => (false, true),
+            Self::Open => (true, true),
+        }
+    }
+}
+
+fn session_denies_subagent(session: &SessionInfo) -> bool {
+    session.permissions.as_ref().is_some_and(|rules| {
+        rules
+            .iter()
+            .any(|r| r.action == "subagent" && r.decision == PermissionDecision::Deny)
+    })
+}
+
+fn resolve_collaboration_mode(session: &SessionInfo) -> CollaborationMode {
+    if let Some(meta) = &session.metadata {
+        if meta.get(SWARM_ROOT_SESSION_METADATA_KEY).is_some()
+            || meta.get(SWARM_MEMBER_METADATA_KEY).is_some()
+            || meta.get(SWARM_ROLE_METADATA_KEY).is_some()
+            || meta.get("piguRemoteTeamWorker").and_then(Value::as_bool) == Some(true)
+        {
+            return CollaborationMode::Swarm;
+        }
+        if let Some(mode) = meta.get("piguCollaborationMode").and_then(Value::as_str) {
+            match mode {
+                "swarm" | "team" => return CollaborationMode::Swarm,
+                "subagent" => return CollaborationMode::Subagent,
+                "single" => return CollaborationMode::Single,
+                _ => {}
+            }
+        }
+    }
+    if session_denies_subagent(session) {
+        CollaborationMode::Single
+    } else if is_top_level_session(session) {
+        CollaborationMode::Open
+    } else {
+        CollaborationMode::Single
+    }
+}
+
+fn is_native_cli_model(model: &ModelRef) -> bool {
+    model.provider_id == "local"
+        || model.provider_id == "native-cli"
+        || model.provider_id.starts_with("local:")
+        || model.provider_id.starts_with("local/")
+        || ExternalSourceApp::from_slug(&model.provider_id).is_some()
+}
+
+fn build_collaboration_instructions(mode: CollaborationMode, workspace_dir: &str) -> String {
+    match mode {
+        CollaborationMode::Single => String::new(),
+        CollaborationMode::Subagent => format!(
+            "Pigu SubAgent Mode is active for workspace `{workspace_dir}`.\n\
+             - Use the Pigu MCP `subagent` tool to delegate focused or parallel tasks to specialized SubAgents (built-in `explore`, `general`, custom roles, or ad-hoc roles with optional `system`, `model`, `server`, `background`).\n\
+             - Use `subagent_create` when the user asks in natural language to create or persist a new reusable SubAgent role (with `id`, `description`, `system`, optional `model`, `readOnly`, `scope`, `server`).\n\
+             - Use `subagent_list` to inspect configured SubAgent roles, models, connected SSH servers, and active runs.\n\
+             - Prefer Pigu's `subagent` MCP tools over any CLI-private subagent mechanism so child sessions, models, and remote SSH targets appear live in Pigu."
+        ),
+        CollaborationMode::Swarm => format!(
+            "Pigu Team (Swarm) Mode is active for workspace `{workspace_dir}`.\n\
+             - Use the Pigu MCP `swarm_manage` tool (`action`: `status`, `add`, `model`, `kill`, `merge`, `title`) to spawn parallel Team workers (with `workspace: \"worktree\"` or remote SSH `server`), set the Team title, or merge finished worktrees.\n\
+             - Use `swarm_post` to coordinate on the shared Team message board (include `@leader`, `@<worker>`, or `@all` to wake teammates).\n\
+             - Use `swarm_task` (`list`, `create`, `claim`, `update`, `complete`) to manage the shared Team task board.\n\
+             - Always use Pigu's `swarm_*` MCP tools so all teammates, tasks, worktrees, and messages synchronize live in Pigu's Team panel."
+        ),
+        CollaborationMode::Open => format!(
+            "Pigu Multi-Agent MCP tools are available for workspace `{workspace_dir}` when requested by the user:\n\
+             - For SubAgent delegation or creating custom SubAgents via natural language, use Pigu's `subagent`, `subagent_create`, and `subagent_list` tools.\n\
+             - For multi-agent Team collaboration with shared board/tasks/worktrees, use Pigu's `swarm_manage`, `swarm_post`, and `swarm_task` tools."
+        ),
+    }
+}
+
 fn inbox_item_to_message(item: &SessionInboxItem) -> Option<SessionMessage> {
     match item.item_type.as_str() {
         "user" => {
@@ -1913,6 +2167,8 @@ fn inbox_item_to_message(item: &SessionInboxItem) -> Option<SessionMessage> {
                 session_id: item.session_id.clone(),
                 text,
                 files,
+                agents: None,
+                skills: None,
                 metadata,
                 time: item.time,
             })
@@ -1957,7 +2213,14 @@ fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
                     parts.push(UserContentPart::Text(text.clone()));
                 }
                 for file in files {
-                    if let Some((mime, data)) = parse_image_data_uri(&file.uri) {
+                    if let (Some(mime), Some(data)) = (file.mime.as_deref(), file.data.as_deref())
+                        && mime.starts_with("image/")
+                    {
+                        parts.push(UserContentPart::ImageBase64 {
+                            mime: mime.to_owned(),
+                            data: data.to_owned(),
+                        });
+                    } else if let Some((mime, data)) = parse_image_data_uri(&file.uri) {
                         parts.push(UserContentPart::ImageBase64 { mime, data });
                     } else {
                         let label = file.name.as_deref().unwrap_or(&file.uri);
@@ -1981,8 +2244,9 @@ fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
             SessionMessage::Shell {
                 command, output, ..
             } => {
+                let text = SessionMessage::shell_output_text(output);
                 out.push(ChatMessage::User(vec![UserContentPart::Text(format!(
-                    "User executed shell command `{command}`:\n{output}"
+                    "User executed shell command `{command}`:\n{text}"
                 ))]));
             }
             SessionMessage::Assistant { content, .. } => {
@@ -1996,7 +2260,9 @@ fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
                         AssistantContent::Reasoning { text, .. } if !text.is_empty() => {
                             assistant_blocks.push(AssistantMessageBlock::Reasoning(text.clone()));
                         }
-                        AssistantContent::Tool { id, name, state } => match state {
+                        AssistantContent::Tool {
+                            id, name, state, ..
+                        } => match state {
                             ToolCallState::Completed { input, content, .. } => {
                                 assistant_blocks.push(AssistantMessageBlock::ToolCall {
                                     id: id.clone(),
@@ -2007,7 +2273,8 @@ fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
                                     .iter()
                                     .filter_map(|c| match c {
                                         ToolOutputContent::Text { text } => Some(text.as_str()),
-                                        ToolOutputContent::Image { .. } => None,
+                                        ToolOutputContent::File { .. }
+                                        | ToolOutputContent::Image { .. } => None,
                                     })
                                     .collect::<Vec<_>>()
                                     .join("\n");
@@ -2069,6 +2336,7 @@ fn core_error_to_session_error(err: &CoreError) -> SessionError {
             error_type: "session_error".to_owned(),
             message: err.to_string(),
             status: None,
+            response: None,
             retry_after_ms: None,
         },
     }

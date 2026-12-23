@@ -560,21 +560,35 @@ impl PiguDb {
                 )
                 .optional()?;
 
-            let (existing_msg_count, has_native_msgs): (i64, bool) = if existing.is_some() {
-                let total: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM session_message WHERE session_id = ?1",
-                    params![item.id],
-                    |r| r.get(0),
-                )?;
-                let native: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM session_message WHERE session_id = ?1 AND id NOT LIKE 'msg_ext_%'",
-                    params![item.id],
-                    |r| r.get(0),
-                )?;
-                (total, native > 0)
-            } else {
-                (0, false)
-            };
+            let (existing_msg_count, has_native_msgs, existing_has_rich_parts, existing_max_time, existing_max_seq): (i64, bool, bool, i64, i64) =
+                if existing.is_some() {
+                    let total: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM session_message WHERE session_id = ?1",
+                        params![item.id],
+                        |r| r.get(0),
+                    )?;
+                    let native: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM session_message WHERE session_id = ?1 AND id NOT LIKE 'msg_ext_%'",
+                        params![item.id],
+                        |r| r.get(0),
+                    )?;
+                    let rich: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM session_message
+                         WHERE session_id = ?1
+                           AND (type = 'compaction' OR instr(data, '\"type\":\"tool\"') > 0)",
+                        params![item.id],
+                        |r| r.get(0),
+                    )?;
+                    let (max_t, max_s): (i64, i64) = conn.query_row(
+                        "SELECT COALESCE(MAX(time_created), 0), COALESCE(MAX(seq), 0)
+                         FROM session_message WHERE session_id = ?1",
+                        params![item.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    (total, native > 0, rich > 0, max_t, max_s)
+                } else {
+                    (0, false, false, 0, 0)
+                };
 
             let mut existing_meta_obj: Map<String, Value> = Map::new();
             let mut is_corrupted_v120 = false;
@@ -715,9 +729,23 @@ impl PiguDb {
                 ],
             )?;
 
-            // Populate `session_message` when missing or when a purely external session grew on disk.
-            if !item.entries.is_empty() && (existing_msg_count == 0 || !has_native_msgs) {
-                if existing_msg_count > 0 && !has_native_msgs {
+            // Populate `session_message` safely without ever destroying richer existing history
+            // (such as TS-imported tool calls/compactions or longer transcripts).
+            if !item.entries.is_empty() {
+                let incoming_len = i64::try_from(item.entries.len()).unwrap_or(i64::MAX);
+                if existing_msg_count == 0 {
+                    insert_external_entries_in_tx(
+                        &tx,
+                        &item.id,
+                        &item.source,
+                        &model_ref,
+                        &item.entries,
+                        EXTERNAL_MESSAGE_SEQ_BASE,
+                    )?;
+                } else if !has_native_msgs
+                    && !existing_has_rich_parts
+                    && incoming_len >= existing_msg_count
+                {
                     tx.execute(
                         "DELETE FROM session_part WHERE session_id = ?1 AND message_id LIKE 'msg_ext_%'",
                         params![item.id],
@@ -726,8 +754,35 @@ impl PiguDb {
                         "DELETE FROM session_message WHERE session_id = ?1 AND id LIKE 'msg_ext_%'",
                         params![item.id],
                     )?;
+                    insert_external_entries_in_tx(
+                        &tx,
+                        &item.id,
+                        &item.source,
+                        &model_ref,
+                        &item.entries,
+                        EXTERNAL_MESSAGE_SEQ_BASE,
+                    )?;
+                } else {
+                    // Existing history is richer or includes native Pigu messages: append only
+                    // genuinely newer transcript entries without wiping existing messages.
+                    let newer: Vec<ExternalTranscriptEntry> = item
+                        .entries
+                        .iter()
+                        .filter(|e| external_entry_time(e) > existing_max_time)
+                        .cloned()
+                        .collect();
+                    if !newer.is_empty() {
+                        let base_seq = existing_max_seq.max(EXTERNAL_MESSAGE_SEQ_BASE);
+                        insert_external_entries_in_tx(
+                            &tx,
+                            &item.id,
+                            &item.source,
+                            &model_ref,
+                            &newer,
+                            base_seq,
+                        )?;
+                    }
                 }
-                insert_external_entries_in_tx(&tx, &item.id, &item.source, &model_ref, &item.entries)?;
             }
 
             tx.execute(
@@ -786,6 +841,16 @@ impl PiguDb {
             }
             Ok(out)
         })?;
+
+        // Also run a one-time non-destructive restoration for any external session whose rich
+        // TS-imported history (tool calls / compactions / older turns) was truncated by the
+        // earlier Rust scanner before this guard was added.
+        if let Some(legacy_path) = legacy_db_path.filter(|p| p.is_file()) {
+            let restored = self
+                .restore_truncated_external_messages_from_legacy(legacy_path)
+                .unwrap_or(0);
+            report.repaired_rows += restored;
+        }
 
         if damaged.is_empty() {
             return Ok(report);
@@ -938,6 +1003,187 @@ impl PiguDb {
             tx.commit()?;
             Ok(report)
         })
+    }
+    /// Restores full external session message history from `legacy_db_path` (read-only) for any
+    /// `ses_ext_*` session whose `pigu.db` copy has fewer external messages than the untouched
+    /// legacy DB (e.g. truncated by the earlier Rust scanner), while preserving any newer native
+    /// messages or newer external turns appended after the legacy snapshot.
+    fn restore_truncated_external_messages_from_legacy(
+        &self,
+        legacy_db_path: &Path,
+    ) -> DbResult<usize> {
+        const RESTORE_META_KEY: &str = "external_history_restored_v1";
+
+        let already_done: bool = self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM pigu_meta WHERE key = ?1 LIMIT 1",
+                params![RESTORE_META_KEY],
+                |_| Ok(true),
+            )
+            .optional()
+            .map(|o| o.unwrap_or(false))
+            .map_err(DbError::from)
+        })?;
+        if already_done {
+            return Ok(0);
+        }
+
+        let Ok(legacy_conn) = Connection::open_with_flags(
+            legacy_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(0);
+        };
+
+        // Map `session_id -> (ext_msg_count, max_time_created)` in legacy DB.
+        let mut legacy_counts: HashMap<String, (i64, i64)> = HashMap::new();
+        if let Ok(mut stmt) = legacy_conn.prepare(
+            "SELECT session_id, COUNT(*), COALESCE(MAX(time_created), 0)
+             FROM session_message
+             WHERE session_id LIKE 'ses_ext_%'
+             GROUP BY session_id",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (sid, cnt, max_t) in rows.flatten() {
+                legacy_counts.insert(sid, (cnt, max_t));
+            }
+        }
+        if legacy_counts.is_empty() {
+            return Ok(0);
+        }
+
+        // Find sessions in `pigu.db` that currently have strictly fewer `msg_ext_%` messages than legacy.
+        let to_restore: Vec<(String, i64)> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id,
+                        (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.id LIKE 'msg_ext_%')
+                 FROM session_v2 s
+                 WHERE s.id LIKE 'ses_ext_%'",
+            )?;
+            let mut out = Vec::new();
+            for (sid, cur_ext_cnt) in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .flatten()
+            {
+                if let Some(&(leg_cnt, leg_max_t)) = legacy_counts.get(&sid)
+                    && leg_cnt > cur_ext_cnt
+                {
+                    out.push((sid, leg_max_t));
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut restored_sessions = 0_usize;
+        if to_restore.is_empty() {
+            self.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO pigu_meta (key, value, updated_at) VALUES (?1, '0', ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![RESTORE_META_KEY, now_millis()],
+                )?;
+                Ok(())
+            })?;
+            return Ok(0);
+        }
+
+        let mut legacy_msg_stmt = legacy_conn.prepare(
+            "SELECT id, type, seq, time_created, time_updated, data
+             FROM session_message
+             WHERE session_id = ?1
+             ORDER BY seq ASC",
+        )?;
+
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            for (sid, leg_max_t) in &to_restore {
+                let legacy_msgs: Vec<(String, String, i64, i64, i64, String)> = legacy_msg_stmt
+                    .query_map(params![sid], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })?
+                    .flatten()
+                    .collect();
+                if legacy_msgs.is_empty() {
+                    continue;
+                }
+
+                // Keep any native messages AND any newer external messages added strictly after legacy snapshot.
+                let preserved: Vec<(String, String, i64, i64, String)> = {
+                    let mut p_stmt = tx.prepare(
+                        "SELECT id, type, time_created, time_updated, data
+                         FROM session_message
+                         WHERE session_id = ?1
+                           AND (id NOT LIKE 'msg_ext_%' OR time_created > ?2)
+                         ORDER BY seq ASC",
+                    )?;
+                    let rows: Vec<_> = p_stmt
+                        .query_map(params![sid, leg_max_t], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })?
+                        .flatten()
+                        .collect();
+                    rows
+                };
+
+                tx.execute("DELETE FROM session_part WHERE session_id = ?1", params![sid])?;
+                tx.execute(
+                    "DELETE FROM session_message WHERE session_id = ?1",
+                    params![sid],
+                )?;
+
+                let mut max_seq = 0_i64;
+                let mut seen_ids = HashSet::with_capacity(legacy_msgs.len() + preserved.len());
+                for (mid, mtype, seq, tc, tu, data) in legacy_msgs {
+                    max_seq = max_seq.max(seq);
+                    seen_ids.insert(mid.clone());
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![mid, sid, mtype, seq, tc, tu, data],
+                    )?;
+                }
+                for (mid, mtype, tc, tu, data) in preserved {
+                    if seen_ids.contains(&mid) {
+                        continue;
+                    }
+                    max_seq += 1;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![mid, sid, mtype, max_seq, tc, tu, data],
+                    )?;
+                }
+                restored_sessions += 1;
+            }
+            tx.execute(
+                "INSERT INTO pigu_meta (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![RESTORE_META_KEY, restored_sessions.to_string(), now_millis()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        Ok(restored_sessions)
+    }
+}
+
+fn external_entry_time(entry: &ExternalTranscriptEntry) -> i64 {
+    match entry {
+        ExternalTranscriptEntry::User { time, .. }
+        | ExternalTranscriptEntry::Assistant { time, .. } => *time,
     }
 }
 
@@ -1103,9 +1349,10 @@ fn insert_external_entries_in_tx(
     source: &str,
     default_model: &ModelRef,
     entries: &[ExternalTranscriptEntry],
+    seq_base: i64,
 ) -> DbResult<()> {
     for (idx, entry) in entries.iter().enumerate() {
-        let seq = EXTERNAL_MESSAGE_SEQ_BASE + i64::try_from(idx).unwrap_or(0) + 1;
+        let seq = seq_base + i64::try_from(idx).unwrap_or(0) + 1;
         let msg_id = make_external_message_id(session_id, seq);
         let msg = match entry {
             ExternalTranscriptEntry::User { text, time } => SessionMessage::User {
@@ -1113,6 +1360,8 @@ fn insert_external_entries_in_tx(
                 session_id: session_id.to_owned(),
                 text: text.clone(),
                 files: Vec::new(),
+                agents: None,
+                skills: None,
                 metadata: None,
                 time: CreatedTime { created: *time },
             },
@@ -1126,6 +1375,11 @@ fn insert_external_entries_in_tx(
                 if let Some(th) = thinking.as_ref().filter(|s| !s.trim().is_empty()) {
                     content.push(AssistantContent::Reasoning {
                         text: th.clone(),
+                        native: None,
+                        time: Some(pigu_schema::session::ReasoningTime {
+                            created: *time,
+                            completed: Some(*time),
+                        }),
                         created: Some(*time),
                         completed: Some(*time),
                     });
@@ -1133,6 +1387,7 @@ fn insert_external_entries_in_tx(
                 if let Some(txt) = text.as_ref().filter(|s| !s.trim().is_empty()) {
                     content.push(AssistantContent::Text {
                         text: txt.clone(),
+                        native: None,
                         created: Some(*time),
                         completed: Some(*time),
                     });
@@ -1150,8 +1405,13 @@ fn insert_external_entries_in_tx(
                     agent: "build".to_owned(),
                     model: item_model,
                     content,
+                    snapshot: None,
                     finish: Some("stop".to_owned()),
+                    raw_finish: None,
+                    native: None,
                     error: None,
+                    retry: None,
+                    metadata: None,
                     cost: 0.0,
                     tokens: TokenUsage::default(),
                     time: AssistantTime {

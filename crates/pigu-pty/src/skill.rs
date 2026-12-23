@@ -76,13 +76,38 @@ fn collect_skill_roots(location_dir: &Path, config: &SkillDiscoveryConfig) -> Ve
         home.join(".claude").join("skills"),
         home.join(".codex").join("skills"),
         home.join(".codex").join("skills").join(".system"),
+        home.join(".cursor").join("skills"),
+        home.join(".pi").join("skills"),
+        home.join(".pi").join("agent").join("skills"),
+        home.join(".gemini").join("skills"),
+        home.join(".gemini").join("config").join("skills"),
         home.join(".gemini").join("antigravity").join("skills"),
         home.join(".gemini")
             .join("antigravity")
             .join("builtin")
             .join("skills"),
+        home.join(".gemini").join("antigravity-cli").join("skills"),
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("builtin")
+            .join("skills"),
     ] {
         push(dir);
+    }
+
+    // Installed Antigravity plugin skill bundles (`~/.gemini/config/plugins/<plugin>/skills`).
+    let gemini_plugins_dir = home.join(".gemini").join("config").join("plugins");
+    if let Ok(entries) = std::fs::read_dir(&gemini_plugins_dir) {
+        let mut plugin_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        plugin_dirs.sort();
+        for plugin_dir in plugin_dirs {
+            push(plugin_dir.join("skills"));
+            push(plugin_dir.join("skill"));
+        }
     }
 
     // Ancestor project skill directories (outermost -> innermost so closest directory wins).
@@ -378,5 +403,45 @@ mod tests {
             Some("Strict Rust standards for Pigu.")
         );
         assert!(rust.content.contains("# Body"));
+    }
+
+    #[test]
+    fn discovers_antigravity_cli_builtin_and_gemini_plugin_skills() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = home.join(".config/pigu");
+        let project = dir.path().join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli/builtin/skills/automation"))
+            .unwrap();
+        std::fs::create_dir_all(
+            home.join(".gemini/config/plugins/chrome-devtools-plugin/skills/a11y-debugging"),
+        )
+        .unwrap();
+
+        std::fs::write(
+            home.join(".gemini/antigravity-cli/builtin/skills/automation/SKILL.md"),
+            "---\nname: automation\ndescription: Scheduled tasks\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(
+                ".gemini/config/plugins/chrome-devtools-plugin/skills/a11y-debugging/SKILL.md",
+            ),
+            "---\nname: a11y-debugging\ndescription: Accessibility debugging\n---\nBody\n",
+        )
+        .unwrap();
+
+        let skills = discover_skills(
+            &project,
+            &SkillDiscoveryConfig {
+                home_dir: home,
+                config_dir,
+            },
+        )
+        .unwrap();
+
+        assert!(skills.iter().any(|s| s.id == "automation"));
+        assert!(skills.iter().any(|s| s.id == "a11y-debugging"));
     }
 }

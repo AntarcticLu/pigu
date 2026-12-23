@@ -246,8 +246,8 @@ export default function Layout(props: ParentProps) {
         // Mobile panels only need clearance for their outer border.
         "--shell-inline-inset": mobile() ? "1px" : "8px",
         "--session-header-inset-end": verticalTabs() ? "10px" : "12px",
-        "--sidebar-inset-start": "11px",
-        "--sidebar-inset-end": "3px",
+        "--sidebar-inset-start": "10px",
+        "--sidebar-inset-end": "10px",
         "--sidebar-divider-bleed":
           preferences.appearance.tabLayout() === "inbox" || organizedSidebar() ? "var(--shell-inline-inset)" : "0px",
         // A bottom mobile titlebar leaves main's top edge to the safe area. Native Windows chrome supplies the gap;

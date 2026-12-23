@@ -30,7 +30,7 @@ impl PiguPaths {
             .filter(|v| !v.is_empty())
             .map_or_else(|| data_dir.join("pigu.db"), PathBuf::from);
         let legacy_data = resolve_legacy_data_dir(&home_dir);
-        let legacy_db_path = Some(legacy_data.join("opencode.db"));
+        let legacy_db_path = Some(resolve_legacy_db_path(&legacy_data));
         let legacy_data_dir = Some(legacy_data);
 
         Self {
@@ -93,5 +93,38 @@ fn resolve_legacy_data_dir(home: &Path) -> PathBuf {
         PathBuf::from(xdg).join("opencode")
     } else {
         home.join(".local").join("share").join("opencode")
+    }
+}
+
+/// Resolves the legacy `OpenCode` `SQLite` source path, honoring `OPENCODE_DB` (for example
+/// `opencode-local.db` on Linux SSH servers) and falling back between `opencode-local.db`
+/// and `opencode.db` by choosing whichever existing database holds the larger history.
+fn resolve_legacy_db_path(legacy_data: &Path) -> PathBuf {
+    if let Some(env_db) = std::env::var_os("OPENCODE_DB").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&env_db);
+        let candidate = if p.is_absolute() {
+            p
+        } else {
+            legacy_data.join(p)
+        };
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    let primary = legacy_data.join("opencode.db");
+    let local = legacy_data.join("opencode-local.db");
+    match (primary.is_file(), local.is_file()) {
+        (true, true) => {
+            let primary_sz = std::fs::metadata(&primary).map_or(0, |m| m.len());
+            let local_sz = std::fs::metadata(&local).map_or(0, |m| m.len());
+            if local_sz > primary_sz {
+                local
+            } else {
+                primary
+            }
+        }
+        (false, true) => local,
+        (true | false, false) => primary,
     }
 }

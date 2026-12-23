@@ -1228,9 +1228,10 @@ impl MobileManager {
                 output, exit_code, ..
             } => {
                 let code = exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string());
+                let text = SessionMessage::shell_output_text(&output);
                 format!(
                     "Exit `{code}`\n```text\n{}\n```",
-                    truncate_preview(&output, 2500)
+                    truncate_preview(&text, 2500)
                 )
             }
             _ => "命令已执行。".to_owned(),

@@ -9,7 +9,7 @@ import { resolveWorkspaceItem, workspaceRouteId } from "@/runtime/plugin/workspa
 import { useLayout } from "@/shell/state/layout"
 
 /**
- * Flat top-left primary navigation rows rendered directly beneath Settings in the vertical sidebar:
+ * Flat top-left primary navigation rows rendered directly beneath the compact top chrome bar:
  * "对话 / Chats" first, followed by any plugin-registered `Workspace` entries when present.
  */
 export function SidebarAppSwitcher() {
@@ -36,7 +36,7 @@ export function SidebarAppSwitcher() {
         data-action="app-switcher-chat"
         data-state={onChat() ? "pressed" : undefined}
         aria-pressed={onChat()}
-        class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
+        class="group flex h-8 w-full shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] font-medium leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
         onClick={() => attachment.workspace.openChat()}
       >
         <Icon name="speech-bubble" class="shrink-0" />
@@ -61,7 +61,7 @@ export function SidebarAppSwitcher() {
                 data-action={`app-switcher-workspace-${routeId()}`}
                 data-state={active() ? "pressed" : undefined}
                 aria-pressed={active()}
-                class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
+                class="group flex h-8 w-full shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] font-medium leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
                 onClick={() => attachment.workspace.open(routeId())}
               >
                 <Icon name={entry.value.icon ?? "workspace"} class="shrink-0" />

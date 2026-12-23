@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.2.2 (2026-12-24)
+
+### 🌉 纯 Rust 内置 MCP Bridge（全面打通本机 CLI 的 SubAgent 与 Team 多智能体协同）、历史会话 100% 无损恢复与远端 SSH 一键升级
+
+- **🤖 纯 Rust 内置 Streamable-HTTP MCP Bridge 与自然语言多智能体**：
+  - 在 `pigu-core` 内置纯 Rust 回环 Streamable-HTTP MCP Bridge（及 `pigu mcp-bridge` stdio 桥接子命令），自动为 **Codex / Claude Code / Antigravity / OpenCode / DSH** 等本机 CLI 注入 Pigu 内置工具链（Codex 自动注入 `-c mcp_servers.pigu.url` 与 `600s` 长任务超时、Claude 自动注入临时 `--mcp-config`、OpenCode 自动注入 `OPENCODE_CONFIG_CONTENT`、Antigravity 自动接通 `mcp_config.json`）。
+  - 全面打通 **SubAgent 模式** 与 **Team（Swarm）模式**：无论是云端模型还是 Codex / Claude / Antigravity 本机 CLI，均可通过自然语言直接创建并持久化自定义 SubAgent 角色（`subagent_create`）、查询角色与远端节点（`subagent_list`）、派发本地/跨 SSH 子任务（`subagent`）以及拉起并行 Worktree / 跨设备 Team 协作（`swarm_manage`、`swarm_post`、`swarm_task`）。
+- **📜 历史会话 100% 无损解码、自动恢复与远端 `opencode-local.db` 迁移**：
+  - 补齐 `ToolCallState`、`ToolTime`、内联 `FileAttachment`、`location-switched` / `skill` / `compaction` 等完整协议字段，实测旧库 71,000+ 条历史消息 100% 零丢弃解码；修复消息接口默认 `desc` 倒序与 base64url 游标分页，彻底消除加载转圈与翻页错乱。
+  - 保护外部会话完整工具调用记录不被扫描器截断，并在启动时自动从只读旧库无损恢复被截断的会话历史；新增 Linux 远端 `opencode-local.db` 与 `OPENCODE_DB` 自动识别迁移，并将首次大库迁移启动健康检查超时放宽至 60s。
+- **🧩 本机 CLI 多子模型、全路径 Skill 发现、桌面插件置顶与左上角排版精修**：
+  - 所有本机 CLI 统一归入 `"local"` 分组（修复 `provider not found: local` 与远端误标为「云端 API」的问题），自动读取 `pigu-models-cache.json`、`~/.codex/config.toml` & `models_cache.json`、`~/.claude/settings.json` 等缓存展示完整子模型列表与思考档位。
+  - 补齐 `~/.gemini/antigravity-cli/{skills,builtin/skills}`、`~/.gemini/config/skills`、`~/.gemini/config/plugins/*/skills`、`~/.cursor/skills`、`~/.pi/{skills,agent/skills}` 全部 Skill 扫描目录。
+  - 「设置 → 拓展 → 插件」中外部桌面插件与「安装桌面插件」按钮不再随切换远程服务器而隐藏，且桌面插件置顶展示。
+  - 精修左上角顶栏与 macOS 三色信号灯对齐：搜索、设置、侧栏折叠按钮同行居右，移除下方冗余独立设置行。
+- **🚀 修复远程 SSH 服务器一键升级**：
+  - 补齐 Tauri SSH 后端对 `target_version` 的版本比对、自动拉取目标版本 Release 压缩包（支持远端直连或本机中转 SSH 管道传输兜底）、原子替换 `~/.pigu/libexec/pigu-bin` 与自动重启验证。
+
+---
+
 ## v1.2.1 (2026-12-23)
 
 ### 🧩 通用桌面插件工作台底座、8 大原生系统能力与 Pi 历史会话标题修复

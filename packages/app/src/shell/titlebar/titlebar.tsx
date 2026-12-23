@@ -161,7 +161,6 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
 
   const titlebarItems = useTitlebarItems()
   const hideVerticalTitlebar = createMemo(() => !!props.verticalTabs && !windows())
-  const homeInSidebarHeader = () => !windows() && !macTrafficLights()
 
   const back = () => {
     const next = backPath(history)
@@ -391,93 +390,54 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
               />
             )
 
-            const homeButton = (vertical = false) => (
-              <Show
-                when={vertical}
-                fallback={
-                  <Tooltip
-                    placement="bottom"
-                    value={
-                      <>
-                        {language.t("sidebar.settings")}
-                        <Keybind keys={command.keybindParts("settings.open")} variant="neutral" />
-                      </>
-                    }
-                    class="shrink-0"
-                  >
-                    <IconButton
-                      type="button"
-                      variant="ghost-muted"
-                      size="large"
-                      class="!w-9 shrink-0"
-                      icon={<Icon name="settings-gear" />}
-                      state={layout.route().type === "settings" ? "pressed" : undefined}
-                      onClick={toggleHome}
-                      aria-label={language.t("sidebar.settings")}
-                      aria-pressed={layout.route().type === "settings"}
-                    />
-                  </Tooltip>
+            const homeButton = (compact = false) => (
+              <Tooltip
+                placement="bottom"
+                value={
+                  <>
+                    {language.t("sidebar.settings")}
+                    <Keybind keys={command.keybindParts("settings.open")} variant="neutral" />
+                  </>
                 }
+                class={compact ? "shrink-0 [app-region:no-drag]" : "shrink-0"}
               >
-                <button
+                <IconButton
                   type="button"
-                  data-titlebar-tab-action
-                  data-action="vertical-tabs-home"
-                  data-state={layout.route().type === "settings" ? "pressed" : undefined}
-                  class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
+                  data-action={compact ? "vertical-tabs-home" : undefined}
+                  variant="ghost-muted"
+                  size="large"
+                  class={compact ? "shrink-0" : "!w-9 shrink-0"}
+                  icon={<Icon name="settings-gear" />}
+                  state={layout.route().type === "settings" ? "pressed" : undefined}
                   onClick={toggleHome}
                   aria-label={language.t("sidebar.settings")}
                   aria-pressed={layout.route().type === "settings"}
-                >
-                  <Icon name="settings-gear" class="shrink-0" />
-                  <span class="min-w-0 truncate">{language.t("sidebar.settings")}</span>
-                  <div class="ms-auto hidden shrink-0 group-hover:block group-focus-visible:block" aria-hidden="true">
-                    <Keybind keys={command.keybindParts("settings.open")} variant="neutral" dir="ltr" />
-                  </div>
-                </button>
-              </Show>
+                />
+              </Tooltip>
             )
 
-            const searchButton = (vertical = false) => (
-              <Show
-                when={vertical}
-                fallback={
-                  <Tooltip
-                    placement="bottom"
-                    value={
-                      <>
-                        {language.t("command.session.search")}
-                        <Keybind keys={command.keybindParts("sessions.search")} variant="neutral" />
-                      </>
-                    }
-                    class="shrink-0"
-                  >
-                    <IconButton
-                      type="button"
-                      variant="ghost-muted"
-                      size="large"
-                      class="!w-9 shrink-0"
-                      icon={<Icon name="magnifying-glass" />}
-                      onClick={() => command.trigger("sessions.search")}
-                      aria-label={language.t("command.session.search")}
-                    />
-                  </Tooltip>
+            const searchButton = (compact = false) => (
+              <Tooltip
+                placement="bottom"
+                value={
+                  <>
+                    {language.t("command.session.search")}
+                    <Keybind keys={command.keybindParts("sessions.search")} variant="neutral" />
+                  </>
                 }
+                class={compact ? "shrink-0 [app-region:no-drag]" : "shrink-0"}
               >
-                <button
+                <IconButton
                   type="button"
-                  data-titlebar-tab-action
-                  data-action="vertical-tabs-search"
-                  class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base"
+                  data-action={compact ? "vertical-tabs-search" : undefined}
+                  variant="ghost-muted"
+                  size="large"
+                  class={compact ? "shrink-0" : "!w-9 shrink-0"}
+                  icon={<Icon name="magnifying-glass" />}
                   onClick={() => command.trigger("sessions.search")}
-                >
-                  <Icon name="magnifying-glass" class="shrink-0" />
-                  <span class="min-w-0 truncate">{language.tr("搜索会话", "Search sessions")}</span>
-                  <div class="ms-auto hidden shrink-0 group-hover:block group-focus-visible:block" aria-hidden="true">
-                    <Keybind keys={command.keybindParts("sessions.search")} variant="neutral" dir="ltr" />
-                  </div>
-                </button>
-              </Show>
+                  aria-label={language.t("command.session.search")}
+                />
+              </Tooltip>
             )
 
             command.register("titlebar-home", () => [
@@ -712,6 +672,10 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 </Show>
                 <Show when={windows() && props.verticalTabs}>
                   <SidebarToggle />
+                  <div class="flex shrink-0 items-center gap-0.5">
+                    {searchButton(true)}
+                    {homeButton(true)}
+                  </div>
                 </Show>
                 <Show when={(!mobile() && !props.verticalTabs) || (mobile() && !desktopCompact() && !!mobilePickerPortaled())}>
                   <div class="flex shrink-0 items-center gap-0.5">
@@ -857,16 +821,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                             ref={(element) => (element.className = "flex size-full min-h-0 flex-col")}
                           >
                             <Show when={!windows()}>
-                              {/* Shares the session header's 48px center line. Without traffic lights, Home fills the
-                                  start so the row doesn't leave an empty band. */}
+                              {/* Compact 36px top chrome row sharing the exact 26pt vertical centerline with
+                                  macOS traffic lights; search, settings, and sidebar collapse icons sit
+                                  together on the right (`SidebarToggle` remains `:last-child` for peek CSS). */}
                               <div
                                 data-slot="sidebar-header"
-                                data-home={homeInSidebarHeader() ? "" : undefined}
-                                class="flex w-full shrink-0 gap-2"
-                                classList={{
-                                  "items-start pt-2.5 pb-[3px]": homeInSidebarHeader(),
-                                  "mb-0.5 h-12 items-center": !homeInSidebarHeader(),
-                                }}
+                                class="mb-1.5 flex h-9 w-full shrink-0 items-center gap-0.5"
                                 style={{
                                   "min-height": macVerticalTabs()
                                     ? `${macTrafficLightsTopClearance / zoom()}px`
@@ -875,7 +835,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                 data-tauri-drag-region
                               >
                                 <Show when={macTrafficLights()}>
-                                  {/* The sidebar's start padding already covers part of the traffic lights. */}
+                                  {/* Reserve exact clearance for native macOS traffic lights. */}
                                   <div
                                     class="shrink-0"
                                     style={{
@@ -884,17 +844,15 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                     aria-hidden="true"
                                   />
                                 </Show>
-                                <Show when={homeInSidebarHeader()} fallback={<div class="flex-1" />}>
-                                  <div class="min-w-0 flex-1">{homeButton(true)}</div>
-                                </Show>
+                                <div class="flex-1 self-stretch" data-tauri-drag-region />
+                                {searchButton(true)}
+                                {homeButton(true)}
                                 <SidebarToggle handoff="out" />
                               </div>
                             </Show>
-                            <div class="flex w-full shrink-0 flex-col gap-[3px]">
-                              <Show when={!homeInSidebarHeader()}>{homeButton(true)}</Show>
+                            <div class="flex w-full shrink-0 flex-col gap-1 border-b border-v2-border-border-muted/50 pb-2.5 mb-2.5">
                               <SidebarAppSwitcher />
                             </div>
-                            <div class="h-4 w-full shrink-0" aria-hidden="true" />
                             <div class="flex min-h-0 flex-1 flex-col gap-1">
                               <Show
                                 when={activeWorkspaceSidebar()}

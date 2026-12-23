@@ -6,14 +6,16 @@ use std::process::Stdio;
 
 use async_trait::async_trait;
 use pigu_schema::session::{ExternalSourceApp, TokenCacheUsage, TokenUsage};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::types::{ChatMessage, ChatRequest, LlmProvider, StreamChunk, UserContentPart};
+use crate::types::{
+    ChatMessage, ChatRequest, LlmProvider, NativeMcpBridgeConfig, StreamChunk, UserContentPart,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -237,6 +239,8 @@ pub fn build_cli_invocation(
     sub_model: Option<&str>,
     variant: Option<&str>,
     native_session_id: Option<&str>,
+    mcp_url: Option<&str>,
+    claude_mcp_config: Option<&Path>,
 ) -> NativeCliInvocation {
     let sub_model = sub_model.filter(|m| !m.trim().is_empty() && *m != "default");
     let effort = variant.filter(|v| matches!(*v, "low" | "medium" | "high" | "xhigh" | "max"));
@@ -257,6 +261,10 @@ pub fn build_cli_invocation(
             if let Some(e) = effort {
                 args.push("--effort".to_owned());
                 args.push(e.to_owned());
+            }
+            if let Some(cfg) = claude_mcp_config {
+                args.push("--mcp-config".to_owned());
+                args.push(cfg.display().to_string());
             }
             if let Some(sid) = native_session_id {
                 args.push("--resume".to_owned());
@@ -286,6 +294,15 @@ pub fn build_cli_invocation(
             if let Some(e) = effort {
                 args.push("-c".to_owned());
                 args.push(format!("model_reasoning_effort=\"{e}\""));
+            }
+            if let Some(url) = mcp_url {
+                let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
+                args.push("-c".to_owned());
+                args.push(format!("mcp_servers.pigu.url={quoted_url}"));
+                args.push("-c".to_owned());
+                args.push("mcp_servers.pigu.startup_timeout_sec=15".to_owned());
+                args.push("-c".to_owned());
+                args.push("mcp_servers.pigu.tool_timeout_sec=600".to_owned());
             }
             NativeCliInvocation {
                 args,
@@ -390,6 +407,32 @@ pub fn build_cli_invocation(
     }
 }
 
+/// Extracts the concrete sub-model name from a model ID such as `"claude/claude-sonnet-4-6"`,
+/// `"antigravity/gemini-3-pro"`, or bare `"agy"` / `"default"` (returning `None` when no
+/// explicit sub-model override was requested).
+fn extract_native_sub_model(engine: ExternalSourceApp, model_id: &str) -> Option<&str> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let candidate = if let Some((prefix, rest)) = trimmed.split_once('/') {
+        if ExternalSourceApp::from_slug(prefix) == Some(engine) {
+            rest.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if candidate.is_empty()
+        || candidate.eq_ignore_ascii_case("default")
+        || ExternalSourceApp::from_slug(candidate) == Some(engine)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// Extracts the latest user prompt text from a [`ChatRequest`] for delegating to a native CLI engine.
 fn latest_user_prompt(request: &ChatRequest) -> String {
     for msg in request.messages.iter().rev() {
@@ -428,6 +471,123 @@ impl NativeCliProvider {
     }
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn prepare_claude_mcp_config(mcp_url: &str) -> Option<TempFileGuard> {
+    let file_name = format!(
+        "pigu-claude-mcp-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let path = std::env::temp_dir().join(file_name);
+    let body = json!({
+        "mcpServers": {
+            "pigu": {
+                "type": "http",
+                "url": mcp_url,
+            }
+        }
+    });
+    let serialized = serde_json::to_string_pretty(&body).ok()?;
+    std::fs::write(&path, serialized).ok()?;
+    Some(TempFileGuard(path))
+}
+
+fn resolve_pigu_cli_for_mcp_bridge() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("pigu") || s.eq_ignore_ascii_case("pigu-bin"))
+    {
+        return Some(exe);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    [
+        home.join(".pigu/bin/pigu"),
+        home.join(".opencode/bin/pigu"),
+        PathBuf::from("/Applications/Pigu.app/Contents/Resources/pigu"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+fn ensure_agy_pigu_mcp_config() {
+    let Some(pigu_bin) = resolve_pigu_cli_for_mcp_bridge() else {
+        return;
+    };
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    let cfg_dir = home.join(".gemini").join("config");
+    let cfg_path = cfg_dir.join("mcp_config.json");
+    let mut doc = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
+    let servers = root
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(map) = servers.as_object_mut() {
+        let desired = json!({
+            "command": pigu_bin.display().to_string(),
+            "args": ["mcp-bridge"],
+        });
+        if map.get("pigu") == Some(&desired) {
+            return;
+        }
+        map.insert("pigu".to_owned(), desired);
+    }
+    let _ = std::fs::create_dir_all(&cfg_dir);
+    if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+        let _ = std::fs::write(&cfg_path, format!("{serialized}\n"));
+    }
+}
+
+fn format_cli_prompt(
+    base_prompt: &str,
+    native_session_id: Option<&str>,
+    bridge: Option<&NativeMcpBridgeConfig>,
+) -> String {
+    let Some(bridge) = bridge else {
+        return base_prompt.to_owned();
+    };
+    let Some(instructions) = bridge
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return base_prompt.to_owned();
+    };
+    let is_multi_agent = matches!(
+        bridge.collaboration_mode.as_deref(),
+        Some("subagent" | "swarm")
+    );
+    if native_session_id.is_none() || is_multi_agent {
+        format!("<collaboration_mode>\n{instructions}\n</collaboration_mode>\n\n{base_prompt}")
+    } else {
+        base_prompt.to_owned()
+    }
+}
+
 #[async_trait]
 impl LlmProvider for NativeCliProvider {
     async fn stream(
@@ -436,18 +596,36 @@ impl LlmProvider for NativeCliProvider {
         tx: mpsc::Sender<ProviderResult<StreamChunk>>,
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
-        let prompt = latest_user_prompt(&request);
-        let sub_model = request
-            .model
-            .id
-            .strip_prefix(&format!("{}/", self.engine.as_str()))
-            .unwrap_or(&request.model.id);
+        let raw_prompt = latest_user_prompt(&request);
+        let prompt = format_cli_prompt(
+            &raw_prompt,
+            request.native_session_id.as_deref(),
+            request.mcp_bridge.as_ref(),
+        );
+        let sub_model = extract_native_sub_model(self.engine, &request.model.id);
+        let mcp_url = request
+            .mcp_bridge
+            .as_ref()
+            .map(|b| b.mcp_url.as_str())
+            .filter(|s| !s.is_empty());
+
+        let claude_mcp_guard = if self.engine == ExternalSourceApp::Claude {
+            mcp_url.and_then(prepare_claude_mcp_config)
+        } else {
+            None
+        };
+        if self.engine == ExternalSourceApp::Agy && mcp_url.is_some() {
+            ensure_agy_pigu_mcp_config();
+        }
+
         let invocation = build_cli_invocation(
             self.engine,
             &prompt,
-            Some(sub_model),
+            sub_model,
             request.model.variant.as_deref(),
             request.native_session_id.as_deref(),
+            mcp_url,
+            claude_mcp_guard.as_ref().map(|g| g.0.as_path()),
         );
 
         let mut cmd = Command::new(&self.binary_path);
@@ -460,6 +638,22 @@ impl LlmProvider for NativeCliProvider {
             cmd.stdin(Stdio::piped());
         } else {
             cmd.stdin(Stdio::null());
+        }
+        if let Some(url) = mcp_url {
+            cmd.env("PIGU_MCP_URL", url);
+            if self.engine == ExternalSourceApp::OpenCode {
+                let merged = json!({
+                    "mcp": {
+                        "pigu": {
+                            "type": "remote",
+                            "url": url,
+                        }
+                    }
+                });
+                if let Ok(encoded) = serde_json::to_string(&merged) {
+                    cmd.env("OPENCODE_CONFIG_CONTENT", encoded);
+                }
+            }
         }
         if self.engine == ExternalSourceApp::DeepSeekHarness {
             cmd.env("DSH_PERMISSION_MODE", "danger-full-access");
@@ -728,17 +922,22 @@ mod tests {
 
     #[test]
     fn builds_expected_cli_args_for_claude_codex_agy_and_dsh() {
+        let claude_cfg = PathBuf::from("/tmp/pigu-mcp.json");
         let claude = build_cli_invocation(
             ExternalSourceApp::Claude,
             "explain main.rs",
             Some("claude-sonnet-4-6"),
             Some("high"),
             Some("sess-1"),
+            Some("http://127.0.0.1:9999/mcp/tok"),
+            Some(&claude_cfg),
         );
         assert!(claude.json_lines);
         assert!(claude.args.contains(&"--resume".to_owned()));
         assert!(claude.args.contains(&"sess-1".to_owned()));
         assert!(claude.args.contains(&"--effort".to_owned()));
+        assert!(claude.args.contains(&"--mcp-config".to_owned()));
+        assert!(claude.args.contains(&"/tmp/pigu-mcp.json".to_owned()));
 
         let codex = build_cli_invocation(
             ExternalSourceApp::Codex,
@@ -746,19 +945,41 @@ mod tests {
             Some("gpt-5.4"),
             Some("medium"),
             None,
+            Some("http://127.0.0.1:9999/mcp/tok"),
+            None,
         );
         assert!(codex.json_lines);
         assert_eq!(codex.stdin_payload.as_deref(), Some("fix test"));
         assert!(codex.args.contains(&"exec".to_owned()));
         assert!(codex.args.contains(&"--json".to_owned()));
+        assert!(
+            codex
+                .args
+                .contains(&"mcp_servers.pigu.url=\"http://127.0.0.1:9999/mcp/tok\"".to_owned())
+        );
+        assert!(
+            codex
+                .args
+                .contains(&"mcp_servers.pigu.tool_timeout_sec=600".to_owned())
+        );
 
-        let agy = build_cli_invocation(ExternalSourceApp::Agy, "hello", None, None, Some("conv-9"));
+        let agy = build_cli_invocation(
+            ExternalSourceApp::Agy,
+            "hello",
+            None,
+            None,
+            Some("conv-9"),
+            None,
+            None,
+        );
         assert!(agy.args.contains(&"--conversation".to_owned()));
         assert!(agy.args.contains(&"conv-9".to_owned()));
 
         let dsh = build_cli_invocation(
             ExternalSourceApp::DeepSeekHarness,
             "audit",
+            None,
+            None,
             None,
             None,
             None,

@@ -644,7 +644,7 @@ impl McpManager {
                 .iter()
                 .filter_map(|c| match c {
                     ToolOutputContent::Text { text } => Some(text.as_str()),
-                    ToolOutputContent::Image { .. } => None,
+                    ToolOutputContent::File { .. } | ToolOutputContent::Image { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n");

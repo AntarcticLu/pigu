@@ -735,6 +735,32 @@ pub struct MessageListQuery {
     pub order: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MessagePageCursor {
+    id: String,
+    order: String,
+    direction: String,
+}
+
+fn encode_message_cursor(id: &str, order: &str, direction: &str) -> String {
+    use base64::Engine;
+    let payload = json!({
+        "id": id,
+        "order": order,
+        "direction": direction,
+    });
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes())
+}
+
+fn decode_message_cursor(raw: &str) -> Option<MessagePageCursor> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(raw))
+        .ok()?;
+    serde_json::from_slice::<MessagePageCursor>(&bytes).ok()
+}
+
 /// `GET /api/session/{session_id}/message`
 pub async fn session_message_list(
     State(state): State<PiguServerState>,
@@ -742,21 +768,65 @@ pub async fn session_message_list(
     Query(query): Query<MessageListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let offset = query
-        .cursor
-        .as_deref()
-        .and_then(|c| c.parse::<usize>().ok())
-        .unwrap_or(0);
-    let descending = query
-        .order
-        .as_deref()
-        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
 
-    let (messages, has_more) = engine.list_messages(&session_id, limit, offset, descending)?;
+    // Match `@opencode/server` `MessageHandler`:
+    // 1. Default order is `"desc"` (newest messages first).
+    // 2. Cursor is base64url JSON `{ id, order, direction }`, preserving `order` across `loadMore()` calls
+    //    even when the client omits `order` on follow-up pages.
+    let decoded_cursor = query.cursor.as_deref().and_then(decode_message_cursor);
+    let numeric_offset = if decoded_cursor.is_none() {
+        query
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let order_str = decoded_cursor
+        .as_ref()
+        .map(|c| c.order.as_str())
+        .or(query.order.as_deref())
+        .unwrap_or("desc");
+    let descending = !order_str.eq_ignore_ascii_case("asc");
+    let canonical_order = if descending { "desc" } else { "asc" };
+
+    let (messages, has_more) = engine.list_messages_with_cursor(
+        &session_id,
+        limit,
+        numeric_offset,
+        descending,
+        decoded_cursor.as_ref().map(|c| c.id.as_str()),
+        decoded_cursor.as_ref().map(|c| c.direction.as_str()),
+    )?;
+
+    let first_id = messages.first().map(pigu_schema::session::SessionMessage::id);
+    let last_id = messages.last().map(pigu_schema::session::SessionMessage::id);
+    let is_previous_nav = decoded_cursor
+        .as_ref()
+        .is_some_and(|c| c.direction.eq_ignore_ascii_case("previous"));
+    let has_previous = if is_previous_nav {
+        has_more
+    } else {
+        decoded_cursor.is_some() || numeric_offset > 0
+    };
+    let has_next = if is_previous_nav {
+        !messages.is_empty()
+    } else {
+        has_more
+    };
+
     let cursor = Some(ListCursor {
-        previous: (offset > 0).then(|| offset.saturating_sub(limit).to_string()),
-        next: has_more.then(|| offset.saturating_add(limit).to_string()),
+        previous: has_previous
+            .then_some(first_id)
+            .flatten()
+            .map(|id| encode_message_cursor(id, canonical_order, "previous")),
+        next: has_next
+            .then_some(last_id)
+            .flatten()
+            .map(|id| encode_message_cursor(id, canonical_order, "next")),
     });
 
     Ok(Json(PaginatedResponse {

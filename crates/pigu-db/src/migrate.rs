@@ -73,13 +73,27 @@ pub(crate) fn open_and_prepare(options: &OpenOptions) -> DbResult<(Connection, M
         std::fs::create_dir_all(parent)?;
     }
 
-    let outcome = if options.db_path.is_file() {
+    let should_migrate_empty_existing = options.auto_migrate
+        && options.db_path.is_file()
+        && options
+            .legacy_source
+            .as_ref()
+            .is_some_and(|p| p.is_file() && std::fs::metadata(p).map_or(0, |m| m.len()) > 16_384)
+        && is_unmigrated_empty_db(&options.db_path);
+
+    let outcome = if options.db_path.is_file() && !should_migrate_empty_existing {
         MigrationOutcome::AlreadyPresent {
             target: options.db_path.clone(),
         }
     } else if options.auto_migrate
         && let Some(source) = options.legacy_source.as_ref().filter(|p| p.is_file())
     {
+        if should_migrate_empty_existing {
+            // Remove stale WAL/SHM sidecars of the empty shell DB before atomic rename so SQLite
+            // does not replay an older empty WAL on top of the newly cloned legacy database.
+            let _ = std::fs::remove_file(format!("{}-wal", options.db_path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", options.db_path.display()));
+        }
         let bytes = backup_legacy_atomically(source, &options.db_path)?;
         info!(
             source = %source.display(),
@@ -128,7 +142,7 @@ fn backup_legacy_atomically(source: &Path, target: &Path) -> DbResult<u64> {
         let mut dst_conn = Connection::open(&temp_path).map_err(|e| e.to_string())?;
         let backup = Backup::new(&src_conn, &mut dst_conn).map_err(|e| e.to_string())?;
         backup
-            .run_to_completion(512, Duration::from_millis(5), None)
+            .run_to_completion(2048, Duration::from_millis(2), None)
             .map_err(|e| e.to_string())?;
         Ok(())
     })();
@@ -168,6 +182,29 @@ fn record_meta(conn: &Connection, outcome: &MigrationOutcome) -> DbResult<()> {
     }
 
     Ok(())
+}
+
+fn is_unmigrated_empty_db(db_path: &Path) -> bool {
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let already_migrated: bool = conn
+        .query_row(
+            "SELECT 1 FROM pigu_meta WHERE key = 'migrated_from' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if already_migrated {
+        return false;
+    }
+    let msg_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_message", [], |r| r.get(0))
+        .unwrap_or(1);
+    msg_count == 0
 }
 
 pub(crate) fn now_millis() -> i64 {

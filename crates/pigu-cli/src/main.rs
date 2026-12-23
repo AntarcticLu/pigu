@@ -110,6 +110,9 @@ enum Commands {
         #[command(subcommand)]
         action: RobotCommands,
     },
+    /// Internal stdio-to-HTTP MCP bridge shim used by stdio-only local CLIs (such as `agy`).
+    #[command(hide = true, name = "mcp-bridge")]
+    McpBridge,
 }
 
 #[derive(Subcommand, Debug)]
@@ -222,6 +225,7 @@ async fn main() -> Result<()> {
         Commands::External { action } => run_external(action),
         Commands::Skills { dir, json } => run_skills(dir, json),
         Commands::Robots { action } => run_robots(action).await,
+        Commands::McpBridge => run_mcp_bridge_stdio().await,
     }
 }
 
@@ -301,7 +305,9 @@ async fn run_prompt(
         paths.home_dir,
     );
     let swarms = SwarmManager::new(engine.clone(), remotes, paths.data_dir);
-    engine.tools().register_tool(subagents.as_tool());
+    for tool in subagents.tools() {
+        engine.tools().register_tool(tool);
+    }
     for tool in swarms.tools() {
         engine.tools().register_tool(tool);
     }
@@ -656,6 +662,75 @@ fn log_migration_outcome(outcome: &MigrationOutcome) {
             info!(path = %target.display(), "initialized fresh pigu.db");
         }
     }
+}
+
+async fn run_mcp_bridge_stdio() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let url = std::env::var("PIGU_MCP_URL").unwrap_or_default();
+    let client = reqwest::Client::new();
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if url.is_empty() {
+            if let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Some(id) = req.get("id")
+            {
+                let err = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "PIGU_MCP_URL is not set" }
+                });
+                stdout.write_all(err.to_string().as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+            }
+            continue;
+        }
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(trimmed.to_owned())
+            .send()
+            .await;
+        match resp {
+            Ok(res) => {
+                let text = res.text().await.unwrap_or_default();
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    stdout.write_all(clean.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
+                }
+            }
+            Err(err) => {
+                if let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && let Some(id) = req.get("id")
+                {
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": format!("Pigu MCP bridge request failed: {err}") }
+                    });
+                    stdout.write_all(body.to_string().as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn shutdown_signal() {

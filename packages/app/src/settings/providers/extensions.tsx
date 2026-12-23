@@ -13,7 +13,6 @@ import { useProviders } from "@/providers/catalog/providers"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
-import { ServerConnection } from "@/runtime/server/registry"
 import { useMcpToggle } from "@/providers/connect/mcp"
 import { DialogMcp } from "@/providers/connect/mcp-dialog"
 import { builtins } from "@/runtime/plugin/builtins"
@@ -327,7 +326,9 @@ export const SettingsExtensions: Component<{
     { initialValue: [] },
   )
 
-  const own = () => !!platform.plugins && ServerConnection.builtin(serverSdk.server)
+  // Desktop GUI plugins live on the local Pigu Desktop host and remain mounted in the sidebar
+  // regardless of which server (local or remote SSH) is selected in Settings.
+  const hasDesktopPlugins = () => !!platform.plugins
 
   const plugins = createMemo<PluginDisplayRow[]>(() => {
     const byID = new Map<string, PluginDisplayRow>()
@@ -376,7 +377,7 @@ export const SettingsExtensions: Component<{
       })
     }
 
-    if (own()) {
+    if (hasDesktopPlugins()) {
       for (const inst of host.installed()) {
         if (inst.builtin || builtinSet.has(inst.id) || byID.has(inst.id)) continue
         byID.set(inst.id, {
@@ -430,6 +431,8 @@ export const SettingsExtensions: Component<{
           : item.enabled,
       }))
       .toSorted((a, b) => {
+        if (Boolean(a.desktopGui) !== Boolean(b.desktopGui)) return a.desktopGui ? -1 : 1
+
         if (Boolean(a.detected) !== Boolean(b.detected)) return a.detected ? -1 : 1
         const aRank = localOrder.get(a.id)
         const bRank = localOrder.get(b.id)
@@ -1019,7 +1022,7 @@ export const SettingsExtensions: Component<{
                   />
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <Show when={own() && installer}>
+                  <Show when={hasDesktopPlugins() && installer}>
                     <Button
                       size="small"
                       variant={desktopInstall.open ? "ghost" : "outline"}
@@ -1062,7 +1065,7 @@ export const SettingsExtensions: Component<{
                 </div>
               </div>
 
-              <Show when={own() && installer && desktopInstall.open}>
+              <Show when={hasDesktopPlugins() && installer && desktopInstall.open}>
                 <div class="flex flex-col gap-3 rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 p-3">
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-12-medium text-v2-text-text-base">

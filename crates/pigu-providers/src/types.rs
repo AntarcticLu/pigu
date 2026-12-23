@@ -75,6 +75,17 @@ pub enum ChatMessage {
     },
 }
 
+/// Optional per-step Pigu built-in MCP bridge configuration attached to native CLI invocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMcpBridgeConfig {
+    /// Loopback Streamable-HTTP MCP URL (`http://127.0.0.1:<port>/mcp/<token>`).
+    pub mcp_url: String,
+    /// Optional collaboration-mode instructions (`SubAgent` / Team Swarm guidance) for CLIs.
+    pub instructions: Option<String>,
+    /// Active collaboration mode (`"single"`, `"subagent"`, or `"swarm"`).
+    pub collaboration_mode: Option<String>,
+}
+
 /// Parameters for one explicit LLM streaming step.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -96,6 +107,8 @@ pub struct ChatRequest {
     pub session_id: String,
     /// Optional upstream native CLI session/thread ID for resume.
     pub native_session_id: Option<String>,
+    /// Optional loopback Pigu Built-in MCP Bridge lease for native CLI engines.
+    pub mcp_bridge: Option<NativeMcpBridgeConfig>,
 }
 
 /// Incremental streaming chunk yielded by any cloud HTTP protocol or native CLI runner.

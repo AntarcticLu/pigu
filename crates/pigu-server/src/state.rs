@@ -180,8 +180,10 @@ impl PiguServerState {
             remotes.clone(),
             config.memory_data_dir.clone(),
         );
-        // Register SubAgent & Team/Swarm tools into the session engine's tool registry.
-        engine.tools().register_tool(subagents.as_tool());
+        // Register SubAgent (`subagent`, `subagent_create`, `subagent_list`) & Team/Swarm tools.
+        for tool in subagents.tools() {
+            engine.tools().register_tool(tool);
+        }
         for tool in swarms.tools() {
             engine.tools().register_tool(tool);
         }

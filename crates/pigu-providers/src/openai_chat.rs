@@ -453,6 +453,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_1".into(),
             native_session_id: None,
+            mcp_bridge: None,
         };
         provider
             .stream(req, tx, CancellationToken::new())

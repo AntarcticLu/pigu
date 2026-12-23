@@ -175,11 +175,11 @@ pub fn run(context: tauri::Context) {
             {
                 win_config.title_bar_style = tauri::TitleBarStyle::Overlay;
                 win_config.hidden_title = true;
-                // Align macOS traffic lights horizontally with the sidebar collapse icon
-                // (`macVerticalTrafficLights(1.0)` expects center Y = 32pt; in tao's
-                // `inset_traffic_lights`, center_y = y - 2pt, so y = 34pt -> center 32pt).
+                // Align macOS traffic lights horizontally with the compact 36px sidebar header
+                // (`8px` top shell inset + `18px` half-header = `26pt` center Y; in tao's
+                // `inset_traffic_lights`, center_y = y - 2pt, so y = 28pt -> center 26pt).
                 win_config.traffic_light_position =
-                    Some(tauri::utils::config::LogicalPosition { x: 20.0, y: 34.0 });
+                    Some(tauri::utils::config::LogicalPosition { x: 16.0, y: 28.0 });
             }
             #[cfg(target_os = "windows")]
             {

@@ -229,7 +229,9 @@ pub(crate) async fn start_daemon(
     let mut child = cmd.spawn().context("failed spawning pigu serve daemon")?;
     let pid = child.id();
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Allow generous startup headroom for first-run migration of large legacy SQLite databases
+    // (e.g. 800 MB+ `opencode-local.db` on remote Linux hosts).
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Ok(Some(exit)) = child.try_wait() {
             bail!(
