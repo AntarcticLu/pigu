@@ -317,8 +317,16 @@ function LocalServerUpdateActions(props: { fallbackVersion?: string }) {
         </Button>
       </Show>
       <Show when={state().status === "offline" || state().status === "error"}>
-        <Button data-action="local-device-retry-update" size="small" variant="outline" onClick={runCheck}>
-          {language.tr("网络不通，重试", "Offline, retry")}
+        <Button
+          data-action="local-device-retry-update"
+          size="small"
+          variant="outline"
+          title={state().message}
+          onClick={runCheck}
+        >
+          {state().status === "error"
+            ? language.tr("更新失败，重试", "Update failed, retry")
+            : language.tr("网络不通，重试", "Offline, retry")}
         </Button>
       </Show>
       <Show when={state().status === "microsoft-store"}>

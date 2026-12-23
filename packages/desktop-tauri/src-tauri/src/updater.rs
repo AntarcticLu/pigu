@@ -1,22 +1,31 @@
-//! Desktop self-update version probing against GitHub Releases.
+//! Desktop self-update version probing and in-place automatic upgrade against GitHub Releases.
 //!
-//! Mirrors `packages/desktop/src/main/service/self-update-probe.ts` so the Settings -> Models
-//! local device card shows accurate version status (`up-to-date`, `available`, or `offline`)
-//! instead of spinning indefinitely on `idle`.
+//! Mirrors `packages/desktop/src/main/service/self-update.ts` in pure Rust:
+//! - Probes GitHub Releases (respecting macOS/Windows system proxies) for newer versions.
+//! - Downloads the platform release archive with throttled `downloading` percentage events.
+//! - Validates archive integrity and extracted binary structure (`Pigu.app`, `Pigu.exe`, or `pigu`).
+//! - Stages a detached OS-native updater script that waits for process exit, syncs the bundled
+//!   `pigu` CLI, atomically swaps the application with rollback safety, and automatically relaunches.
 
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_opener::OpenerExt;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
 const REPO_BASE: &str = "https://github.com/AntarcticLu/pigu";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const MIN_DESKTOP_ARCHIVE_BYTES: u64 = 10 * 1024 * 1024;
+const MIN_LINUX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Serialized self-update status matching `SelfUpdateStateSchema` in `ipc-rpc/app.ts`.
 #[derive(Debug, Clone, Serialize)]
@@ -61,11 +70,12 @@ impl SelfUpdateState {
     }
 }
 
-/// Manages cached self-update probe state and serializes concurrent checks.
+/// Manages cached self-update probe state and serializes concurrent checks and installs.
 pub struct SelfUpdateManager {
     state: StdMutex<SelfUpdateState>,
     raw_tag: StdMutex<Option<String>>,
     check_lock: AsyncMutex<()>,
+    install_lock: AsyncMutex<()>,
 }
 
 impl SelfUpdateManager {
@@ -77,6 +87,7 @@ impl SelfUpdateManager {
             state: StdMutex::new(SelfUpdateState::new("idle", current)),
             raw_tag: StdMutex::new(None),
             check_lock: AsyncMutex::new(()),
+            install_lock: AsyncMutex::new(()),
         }
     }
 
@@ -92,6 +103,11 @@ impl SelfUpdateManager {
     /// Probes GitHub Releases for the latest version, emits `SelfUpdateChanged`, and caches result.
     pub(crate) async fn check(&self, app: &AppHandle) -> SelfUpdateState {
         let _guard = self.check_lock.lock().await;
+        let current_snap = self.snapshot();
+        if matches!(current_snap.status.as_str(), "downloading" | "installing") {
+            return current_snap;
+        }
+
         let current = current_clean_version();
         let asset_name = resolve_release_asset_name(std::env::consts::OS, std::env::consts::ARCH);
 
@@ -115,28 +131,241 @@ impl SelfUpdateManager {
         probed.state
     }
 
-    /// Opens the detected release page in the default browser so the user can upgrade cleanly.
+    /// Downloads the latest GitHub Release archive with live progress, atomically replaces the
+    /// installed desktop app and bundled `pigu` CLI, and relaunches automatically.
     pub(crate) async fn install(&self, app: &AppHandle) -> SelfUpdateState {
+        let _install_guard = self.install_lock.lock().await;
         let current = self.snapshot();
-        let state = if matches!(current.status.as_str(), "idle" | "offline" | "error") {
-            self.check(app).await
-        } else {
+        if matches!(current.status.as_str(), "downloading" | "installing") {
+            return current;
+        }
+
+        let state = if current.status == "available"
+            && current.latest_version.is_some()
+            && current.asset_name.is_some()
+        {
             current
+        } else {
+            self.check(app).await
         };
 
         if state.status != "available" {
             return state;
         }
 
-        let raw_tag = self.raw_tag.lock().ok().and_then(|g| g.clone());
-        let url = match raw_tag {
-            Some(tag) => format!("{REPO_BASE}/releases/tag/{tag}"),
-            None => format!("{REPO_BASE}/releases/latest"),
+        let Some(latest_version) = state.latest_version.clone() else {
+            return state;
         };
-        if let Err(err) = app.opener().open_url(&url, None::<&str>) {
-            warn!("failed to open release url ({url}): {err}");
+        let Some(asset_name) = state.asset_name.clone() else {
+            return state;
+        };
+        let raw_tag = self
+            .raw_tag
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| format!("v{latest_version}"));
+        let download_url = format!("{REPO_BASE}/releases/download/{raw_tag}/{asset_name}");
+
+        match self
+            .download_and_stage(
+                app,
+                &download_url,
+                &latest_version,
+                &asset_name,
+                state.total_bytes,
+            )
+            .await
+        {
+            Ok(final_state) => final_state,
+            Err(err) => {
+                warn!("self-update installation failed: {err}");
+                let failed = SelfUpdateState {
+                    latest_version: Some(latest_version),
+                    asset_name: Some(asset_name),
+                    message: Some(err),
+                    ..SelfUpdateState::new("error", current_clean_version())
+                };
+                self.set_state(app, &failed);
+                failed
+            }
         }
-        state
+    }
+
+    async fn download_and_stage(
+        &self,
+        app: &AppHandle,
+        download_url: &str,
+        latest_version: &str,
+        asset_name: &str,
+        expected_bytes: Option<u64>,
+    ) -> Result<SelfUpdateState, String> {
+        let exe_path =
+            std::env::current_exe().map_err(|e| format!("无法获取当前应用路径: {e}"))?;
+        ensure_packaged_executable(&exe_path)?;
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "pigu-self-update-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let archive_path = stage_dir.join(asset_name);
+        let extract_dir = stage_dir.join("extracted");
+
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|e| format!("创建临时升级目录失败: {e}"))?;
+
+        let result: Result<SelfUpdateState, String> = async {
+            let downloaded_bytes = self
+                .download_archive_with_progress(
+                    app,
+                    download_url,
+                    &archive_path,
+                    latest_version,
+                    asset_name,
+                    expected_bytes,
+                )
+                .await?;
+
+            let installing = SelfUpdateState {
+                latest_version: Some(latest_version.to_owned()),
+                asset_name: Some(asset_name.to_owned()),
+                total_bytes: Some(downloaded_bytes),
+                downloaded_bytes: Some(downloaded_bytes),
+                percent: Some(100),
+                ..SelfUpdateState::new("installing", current_clean_version())
+            };
+            self.set_state(app, &installing);
+
+            #[cfg(target_os = "macos")]
+            {
+                stage_macos_update(app, &exe_path, &archive_path, &extract_dir, &stage_dir).await?;
+                Ok(self.snapshot())
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                stage_windows_update(
+                    app,
+                    &exe_path,
+                    &archive_path,
+                    &extract_dir,
+                    &stage_dir,
+                    latest_version,
+                )
+                .await?;
+                Ok(self.snapshot())
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                stage_linux_update(app, &archive_path, &extract_dir, &stage_dir).await?;
+                Ok(self.snapshot())
+            }
+        }
+        .await;
+
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+        }
+        result
+    }
+
+    async fn download_archive_with_progress(
+        &self,
+        app: &AppHandle,
+        download_url: &str,
+        archive_path: &Path,
+        latest_version: &str,
+        asset_name: &str,
+        expected_bytes: Option<u64>,
+    ) -> Result<u64, String> {
+        let current = current_clean_version();
+        self.set_state(
+            app,
+            &SelfUpdateState {
+                latest_version: Some(latest_version.to_owned()),
+                asset_name: Some(asset_name.to_owned()),
+                total_bytes: expected_bytes,
+                downloaded_bytes: Some(0),
+                percent: Some(0),
+                ..SelfUpdateState::new("downloading", current.clone())
+            },
+        );
+
+        let proxy = detect_system_http_proxy().await;
+        let res = fetch_download_with_proxy_fallback(download_url, proxy.as_deref()).await?;
+
+        if !res.status().is_success() {
+            return Err(format!("下载更新包失败 (HTTP {})", res.status()));
+        }
+
+        let total_bytes = parse_total_bytes(res.headers()).or(expected_bytes);
+        let mut file = tokio::fs::File::create(archive_path)
+            .await
+            .map_err(|e| format!("创建临时更新包文件失败: {e}"))?;
+
+        let mut stream = res.bytes_stream();
+        let mut downloaded_bytes: u64 = 0;
+        let mut last_emit = Instant::now();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| format!("下载更新包中断: {e}"))?;
+            if chunk.is_empty() {
+                continue;
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("写入更新包失败: {e}"))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                let percent = total_bytes.map(|tot| {
+                    let pct = downloaded_bytes
+                        .saturating_mul(100)
+                        .checked_div(tot)
+                        .unwrap_or(0);
+                    u8::try_from(pct.min(99)).unwrap_or(99)
+                });
+                self.set_state(
+                    app,
+                    &SelfUpdateState {
+                        latest_version: Some(latest_version.to_owned()),
+                        asset_name: Some(asset_name.to_owned()),
+                        total_bytes,
+                        downloaded_bytes: Some(downloaded_bytes),
+                        percent,
+                        ..SelfUpdateState::new("downloading", current.clone())
+                    },
+                );
+            }
+        }
+
+        file.flush()
+            .await
+            .map_err(|e| format!("刷新更新包文件失败: {e}"))?;
+        drop(file);
+
+        let min_bytes = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            MIN_DESKTOP_ARCHIVE_BYTES
+        } else {
+            MIN_LINUX_ARCHIVE_BYTES
+        };
+        if downloaded_bytes < min_bytes {
+            return Err(format!(
+                "下载的更新包体积异常 ({downloaded_bytes} bytes)，已取消安装"
+            ));
+        }
+        if let Some(expected) = total_bytes
+            && downloaded_bytes != expected
+        {
+            return Err(format!(
+                "更新包下载不完整 ({downloaded_bytes}/{expected} bytes)，请重试"
+            ));
+        }
+
+        Ok(downloaded_bytes)
     }
 
     fn set_state(&self, app: &AppHandle, next: &SelfUpdateState) {
@@ -180,6 +409,536 @@ fn resolve_release_asset_name(os: &str, arch: &str) -> String {
         "windows" => "pigu-windows-x64.zip".to_owned(),
         _ => format!("pigu-linux-{normalized_arch}.tar.gz"),
     }
+}
+
+/// Ensures we do not attempt an in-place self-replace when running an unpacked `cargo run` dev binary.
+fn ensure_packaged_executable(exe_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if resolve_mac_app_bundle_path(exe_path).is_none() {
+            return Err("开发模式不支持原地替换安装包，请在正式打包版 Pigu.app 中使用".to_owned());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let normalized = exe_path.to_string_lossy().to_ascii_lowercase();
+        if normalized.contains(r"\target\debug\") || normalized.contains(r"\pigu-tauri-target\debug\")
+        {
+            return Err("开发模式不支持原地替换安装包，请在正式打包版 Pigu.exe 中使用".to_owned());
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = exe_path;
+    }
+    Ok(())
+}
+
+/// Resolves the enclosing `*.app` bundle root from a macOS executable path such as
+/// `/Applications/Pigu.app/Contents/MacOS/Pigu`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_mac_app_bundle_path(exe_path: &Path) -> Option<PathBuf> {
+    for ancestor in exe_path.ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves the target Windows installation directory, relocating out of `%TEMP%` into
+/// `%LOCALAPPDATA%\Pigu` when the user ran the portable binary directly from a temporary folder.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_windows_install_dir(
+    exe_path: &Path,
+    temp_dir: &Path,
+    local_app_data: Option<&str>,
+) -> (PathBuf, bool) {
+    let raw_exe = exe_path.to_string_lossy();
+    let exe_dir_str = raw_exe
+        .rsplit_once(['\\', '/'])
+        .map_or(".", |(parent, _)| parent);
+    let norm_exe = exe_dir_str.replace('/', "\\").to_ascii_lowercase();
+    let norm_temp = temp_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+
+    if !norm_temp.is_empty()
+        && norm_exe.starts_with(&norm_temp)
+        && let Some(local) = local_app_data.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let sep = if local.contains('\\') { "\\" } else { "/" };
+        let clean = local.trim_end_matches(['\\', '/']);
+        return (PathBuf::from(format!("{clean}{sep}Pigu")), true);
+    }
+    (PathBuf::from(exe_dir_str), false)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_apply_script() -> &'static str {
+    concat!(
+        "#!/bin/sh\n",
+        "APP_PID=\"$1\"\n",
+        "SRC_APP=\"$2\"\n",
+        "DEST_APP=\"$3\"\n",
+        "STAGE_DIR=\"$4\"\n",
+        "i=0\n",
+        "while kill -0 \"$APP_PID\" 2>/dev/null && [ \"$i\" -lt 100 ]; do\n",
+        "  sleep 0.2\n",
+        "  i=$((i + 1))\n",
+        "done\n",
+        "CLI_SRC=\"$SRC_APP/Contents/Resources/pigu\"\n",
+        "if [ ! -f \"$CLI_SRC\" ]; then CLI_SRC=\"$SRC_APP/Contents/Resources/opencode-cli\"; fi\n",
+        "if [ -f \"$CLI_SRC\" ]; then\n",
+        "  mkdir -p \"$HOME/.pigu/bin\" \"$HOME/.opencode/bin\" \"$HOME/.local/bin\" 2>/dev/null || true\n",
+        "  cp -f \"$CLI_SRC\" \"$HOME/.pigu/bin/.pigu.tmp.$$\" && chmod 755 \"$HOME/.pigu/bin/.pigu.tmp.$$\" && mv -f \"$HOME/.pigu/bin/.pigu.tmp.$$\" \"$HOME/.pigu/bin/pigu\"\n",
+        "  ln -sf \"$HOME/.pigu/bin/pigu\" \"$HOME/.opencode/bin/pigu\" 2>/dev/null || true\n",
+        "  ln -sf \"$HOME/.pigu/bin/pigu\" \"$HOME/.opencode/bin/opencode\" 2>/dev/null || true\n",
+        "  ln -sf \"$HOME/.pigu/bin/pigu\" \"$HOME/.local/bin/pigu\" 2>/dev/null || true\n",
+        "  \"$HOME/.pigu/bin/pigu\" service stop >/dev/null 2>&1 || true\n",
+        "  pkill -f \"pigu.*serve --service\" >/dev/null 2>&1 || true\n",
+        "fi\n",
+        "DEST_PARENT=\"$(dirname \"$DEST_APP\")\"\n",
+        "if [ ! -w \"$DEST_PARENT\" ]; then\n",
+        "  mkdir -p \"$HOME/Applications\" 2>/dev/null || true\n",
+        "  DEST_APP=\"$HOME/Applications/Pigu.app\"\n",
+        "fi\n",
+        "BACKUP_APP=\"${DEST_APP}.bak.$$\"\n",
+        "if [ -d \"$DEST_APP\" ]; then\n",
+        "  mv \"$DEST_APP\" \"$BACKUP_APP\" 2>/dev/null || rm -rf \"$DEST_APP\"\n",
+        "fi\n",
+        "if mv \"$SRC_APP\" \"$DEST_APP\" 2>/dev/null || cp -R \"$SRC_APP\" \"$DEST_APP\"; then\n",
+        "  xattr -cr \"$DEST_APP\" 2>/dev/null || true\n",
+        "  rm -rf \"$BACKUP_APP\" \"$STAGE_DIR\" 2>/dev/null || true\n",
+        "  open -n \"$DEST_APP\"\n",
+        "else\n",
+        "  if [ -d \"$BACKUP_APP\" ] && [ ! -d \"$DEST_APP\" ]; then\n",
+        "    mv \"$BACKUP_APP\" \"$DEST_APP\" 2>/dev/null || true\n",
+        "  fi\n",
+        "fi\n",
+    )
+}
+
+#[cfg(target_os = "macos")]
+async fn stage_macos_update(
+    app: &AppHandle,
+    exe_path: &Path,
+    archive_path: &Path,
+    extract_dir: &Path,
+    stage_dir: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    std::fs::create_dir_all(extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    let tar_out = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("/usr/bin/tar")
+            .args([
+                "-xzf",
+                &archive_path.display().to_string(),
+                "-C",
+                &extract_dir.display().to_string(),
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| "解压更新包超时".to_owned())?
+    .map_err(|e| format!("执行 tar 解压失败: {e}"))?;
+
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr);
+        return Err(format!("解压更新包失败: {}", stderr.trim()));
+    }
+
+    let extracted_app = std::fs::read_dir(extract_dir)
+        .map_err(|e| format!("读取解压目录失败: {e}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| {
+            p.is_dir()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        })
+        .ok_or_else(|| "更新包内未找到 macOS 应用包 (.app)".to_owned())?;
+
+    let main_bin = extracted_app.join("Contents").join("MacOS").join("Pigu");
+    if !main_bin.is_file() {
+        return Err("更新包结构校验失败（缺少 Contents/MacOS/Pigu）".to_owned());
+    }
+
+    let target_app =
+        resolve_mac_app_bundle_path(exe_path).unwrap_or_else(|| PathBuf::from("/Applications/Pigu.app"));
+    let script_path = stage_dir.join("apply-update.sh");
+    std::fs::write(&script_path, build_macos_apply_script())
+        .map_err(|e| format!("写入升级脚本失败: {e}"))?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置升级脚本权限失败: {e}"))?;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg(&script_path)
+        .arg(std::process::id().to_string())
+        .arg(&extracted_app)
+        .arg(&target_app)
+        .arg(stage_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+
+    cmd.spawn()
+        .map_err(|e| format!("启动后台替换脚本失败: {e}"))?;
+
+    info!(
+        target = %target_app.display(),
+        "staged macOS in-place self-update; exiting to complete swap and relaunch"
+    );
+
+    let app_handle = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_apply_script() -> &'static str {
+    concat!(
+        "param([string]$ConfigPath)\r\n",
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n",
+        "$ProgressPreference = 'SilentlyContinue'\r\n",
+        "\r\n",
+        "if (-not $ConfigPath -or -not [System.IO.File]::Exists($ConfigPath)) { exit 1 }\r\n",
+        "$cfg = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json\r\n",
+        "$srcDir = [string]$cfg.sourceDir\r\n",
+        "$targetDir = [string]$cfg.targetDir\r\n",
+        "$stageDir = [string]$cfg.stageDir\r\n",
+        "$userHome = [string]$cfg.userHome\r\n",
+        "$appPid = [int]$cfg.appPid\r\n",
+        "\r\n",
+        "if ($appPid -gt 0) {\r\n",
+        "  Wait-Process -Id $appPid -Timeout 20 -ErrorAction SilentlyContinue\r\n",
+        "}\r\n",
+        "\r\n",
+        "$cliCandidates = @(\r\n",
+        "  (Join-Path $targetDir 'resources\\pigu.exe'),\r\n",
+        "  (Join-Path $userHome '.pigu\\bin\\pigu.exe'),\r\n",
+        "  (Join-Path $srcDir 'resources\\pigu.exe')\r\n",
+        ")\r\n",
+        "foreach ($cli in $cliCandidates) {\r\n",
+        "  if ([System.IO.File]::Exists($cli)) {\r\n",
+        "    & $cli service stop *> $null\r\n",
+        "    break\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "\r\n",
+        "$normTarget = $targetDir.TrimEnd('\\') + '\\'\r\n",
+        "function Get-LockingProcesses {\r\n",
+        "  Get-Process -ErrorAction SilentlyContinue | Where-Object {\r\n",
+        "    if ($_.Id -eq $PID) { return $false }\r\n",
+        "    $p = $_.Path\r\n",
+        "    if (-not $p) { return $false }\r\n",
+        "    return $p.StartsWith($normTarget, [System.StringComparison]::OrdinalIgnoreCase)\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "\r\n",
+        "for ($w = 0; $w -lt 12; $w++) {\r\n",
+        "  if (@(Get-LockingProcesses).Count -eq 0) { break }\r\n",
+        "  Start-Sleep -Milliseconds 250\r\n",
+        "}\r\n",
+        "foreach ($proc in @(Get-LockingProcesses)) {\r\n",
+        "  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue\r\n",
+        "}\r\n",
+        "for ($w = 0; $w -lt 20; $w++) {\r\n",
+        "  if (@(Get-LockingProcesses).Count -eq 0) { break }\r\n",
+        "  Start-Sleep -Milliseconds 250\r\n",
+        "}\r\n",
+        "\r\n",
+        "[System.IO.Directory]::CreateDirectory($targetDir) | Out-Null\r\n",
+        "Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.pigu-old.*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue\r\n",
+        "\r\n",
+        "$robocopy = Join-Path $env:SystemRoot 'System32\\robocopy.exe'\r\n",
+        "if ([System.IO.File]::Exists($robocopy)) {\r\n",
+        "  & $robocopy $srcDir $targetDir /E /IS /IT /IM /R:6 /W:1 /NP /NFL /NDL /NJH /NJS *> $null\r\n",
+        "}\r\n",
+        "\r\n",
+        "function Test-UpdateApplied {\r\n",
+        "  $srcExe = Join-Path $srcDir 'Pigu.exe'\r\n",
+        "  $dstExe = Join-Path $targetDir 'Pigu.exe'\r\n",
+        "  if (-not [System.IO.File]::Exists($dstExe)) { return $false }\r\n",
+        "  $srcHash = (Get-FileHash -LiteralPath $srcExe -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\r\n",
+        "  $dstHash = (Get-FileHash -LiteralPath $dstExe -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\r\n",
+        "  if ($srcHash -and $dstHash -and ($srcHash -ne $dstHash)) { return $false }\r\n",
+        "  return $true\r\n",
+        "}\r\n",
+        "\r\n",
+        "function Copy-FileResilient([string]$srcFile, [string]$dstFile, [long]$stamp) {\r\n",
+        "  $parent = [System.IO.Path]::GetDirectoryName($dstFile)\r\n",
+        "  if ($parent -and -not [System.IO.Directory]::Exists($parent)) {\r\n",
+        "    [System.IO.Directory]::CreateDirectory($parent) | Out-Null\r\n",
+        "  }\r\n",
+        "  for ($attempt = 0; $attempt -lt 6; $attempt++) {\r\n",
+        "    try {\r\n",
+        "      if ([System.IO.File]::Exists($dstFile)) {\r\n",
+        "        [System.IO.File]::SetAttributes($dstFile, [System.IO.FileAttributes]::Normal)\r\n",
+        "      }\r\n",
+        "      [System.IO.File]::Copy($srcFile, $dstFile, $true)\r\n",
+        "      return $true\r\n",
+        "    } catch {\r\n",
+        "      if ([System.IO.File]::Exists($dstFile)) {\r\n",
+        "        $oldFile = \"$dstFile.pigu-old.$stamp.$attempt\"\r\n",
+        "        try { [System.IO.File]::Move($dstFile, $oldFile) } catch {}\r\n",
+        "      }\r\n",
+        "      Start-Sleep -Milliseconds 400\r\n",
+        "    }\r\n",
+        "  }\r\n",
+        "  return $false\r\n",
+        "}\r\n",
+        "\r\n",
+        "$ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\r\n",
+        "if (-not (Test-UpdateApplied)) {\r\n",
+        "  $srcRoot = $srcDir.TrimEnd('\\')\r\n",
+        "  foreach ($item in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force -ErrorAction SilentlyContinue)) {\r\n",
+        "    $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\\')\r\n",
+        "    $dst = Join-Path $targetDir $rel\r\n",
+        "    Copy-FileResilient $item.FullName $dst $ts | Out-Null\r\n",
+        "  }\r\n",
+        "}\r\n",
+        "\r\n",
+        "$bundledCli = Join-Path $targetDir 'resources\\pigu.exe'\r\n",
+        "if ([System.IO.File]::Exists($bundledCli) -and $userHome) {\r\n",
+        "  $piguBinDir = Join-Path $userHome '.pigu\\bin'\r\n",
+        "  $ocBinDir = Join-Path $userHome '.opencode\\bin'\r\n",
+        "  [System.IO.Directory]::CreateDirectory($piguBinDir) | Out-Null\r\n",
+        "  [System.IO.Directory]::CreateDirectory($ocBinDir) | Out-Null\r\n",
+        "  Copy-FileResilient $bundledCli (Join-Path $piguBinDir 'pigu.exe') $ts | Out-Null\r\n",
+        "  Copy-FileResilient $bundledCli (Join-Path $ocBinDir 'pigu.exe') $ts | Out-Null\r\n",
+        "  Copy-FileResilient $bundledCli (Join-Path $ocBinDir 'opencode.exe') $ts | Out-Null\r\n",
+        "}\r\n",
+        "\r\n",
+        "Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.pigu-old.*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue\r\n",
+        "\r\n",
+        "if (Test-UpdateApplied) {\r\n",
+        "  $finalExe = Join-Path $targetDir 'Pigu.exe'\r\n",
+        "  if ($cfg.elevated) {\r\n",
+        "    Start-Process -FilePath 'explorer.exe' -ArgumentList @($finalExe)\r\n",
+        "  } else {\r\n",
+        "    Start-Process -FilePath $finalExe -WorkingDirectory $targetDir\r\n",
+        "  }\r\n",
+        "  Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
+        "} else {\r\n",
+        "  try {\r\n",
+        "    Add-Type -AssemblyName System.Windows.Forms\r\n",
+        "    [void][System.Windows.Forms.MessageBox]::Show(([string]$cfg.failureMessage + \"`r`n\" + $targetDir), [string]$cfg.failureTitle, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)\r\n",
+        "  } catch {}\r\n",
+        "}\r\n",
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn stage_windows_update(
+    app: &AppHandle,
+    exe_path: &Path,
+    archive_path: &Path,
+    extract_dir: &Path,
+    stage_dir: &Path,
+    latest_version: &str,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    std::fs::create_dir_all(extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let tar_exe = PathBuf::from(system_root).join("System32").join("tar.exe");
+    let mut tar_cmd = tokio::process::Command::new(&tar_exe);
+    tar_cmd
+        .args([
+            "-xf",
+            &archive_path.display().to_string(),
+            "-C",
+            &extract_dir.display().to_string(),
+        ])
+        .creation_flags(0x0800_0000);
+    let tar_ok = tokio::time::timeout(Duration::from_secs(120), tar_cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|out| out.status.success());
+
+    if !tar_ok {
+        let mut ps_cmd = tokio::process::Command::new("powershell.exe");
+        ps_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $env:PIGU_ZIP -DestinationPath $env:PIGU_DEST -Force",
+            ])
+            .env("PIGU_ZIP", archive_path)
+            .env("PIGU_DEST", extract_dir)
+            .creation_flags(0x0800_0000);
+        let ps_out = tokio::time::timeout(Duration::from_secs(240), ps_cmd.output())
+            .await
+            .map_err(|_| "解压 Windows 更新包超时".to_owned())?
+            .map_err(|e| format!("执行 PowerShell 解压失败: {e}"))?;
+        if !ps_out.status.success() {
+            return Err(format!(
+                "解压 Windows 更新包失败: {}",
+                String::from_utf8_lossy(&ps_out.stderr).trim()
+            ));
+        }
+    }
+
+    let source_dir = if extract_dir.join("Pigu.exe").is_file() {
+        extract_dir.to_path_buf()
+    } else {
+        std::fs::read_dir(extract_dir)
+            .map_err(|e| format!("读取解压目录失败: {e}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| p.is_dir() && p.join("Pigu.exe").is_file())
+            .ok_or_else(|| "更新包内未找到 Pigu.exe".to_owned())?
+    };
+
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let (target_dir, _) =
+        resolve_windows_install_dir(exe_path, &std::env::temp_dir(), local_app_data.as_deref());
+    let probe_path = target_dir.join(format!(".pigu-write-probe-{}", std::process::id()));
+    let needs_elevation = std::fs::create_dir_all(&target_dir)
+        .and_then(|()| std::fs::write(&probe_path, b"ok"))
+        .map(|()| {
+            let _ = std::fs::remove_file(&probe_path);
+            false
+        })
+        .unwrap_or(true);
+
+    let user_home = std::env::var("USERPROFILE").unwrap_or_default();
+    let config_path = stage_dir.join("update-config.json");
+    let script_path = stage_dir.join("apply-update.ps1");
+
+    let cfg_json = serde_json::to_string_pretty(&json!({
+        "appPid": std::process::id(),
+        "sourceDir": source_dir.display().to_string(),
+        "targetDir": target_dir.display().to_string(),
+        "stageDir": stage_dir.display().to_string(),
+        "userHome": user_home,
+        "expectedVersion": latest_version.trim_start_matches(['v', 'V']),
+        "elevated": needs_elevation,
+        "failureTitle": "Pigu 更新失败",
+        "failureMessage": "无法覆盖写入应用目录，请完全退出 Pigu 并检查目录权限或杀毒软件拦截后手动解压更新：",
+    }))
+    .map_err(|e| format!("序列化升级配置失败: {e}"))?;
+    std::fs::write(&config_path, cfg_json).map_err(|e| format!("写入升级配置失败: {e}"))?;
+    std::fs::write(&script_path, format!("\u{feff}{}", build_windows_apply_script()))
+        .map_err(|e| format!("写入升级脚本失败: {e}"))?;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    if needs_elevation {
+        let esc_script = script_path.display().to_string().replace('\'', "''");
+        let esc_cfg = config_path.display().to_string().replace('\'', "''");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &format!(
+                "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File','{esc_script}','{esc_cfg}')"
+            ),
+        ]);
+    } else {
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.display().to_string(),
+            &config_path.display().to_string(),
+        ]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0008);
+    cmd.spawn()
+        .map_err(|e| format!("启动后台替换脚本失败: {e}"))?;
+
+    info!(
+        target = %target_dir.display(),
+        "staged Windows in-place self-update; exiting to complete swap and relaunch"
+    );
+
+    let app_handle = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn stage_linux_update(
+    app: &AppHandle,
+    archive_path: &Path,
+    extract_dir: &Path,
+    stage_dir: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    let tar_out = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("tar")
+            .args([
+                "-xzf",
+                &archive_path.display().to_string(),
+                "-C",
+                &extract_dir.display().to_string(),
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| "解压更新包超时".to_owned())?
+    .map_err(|e| format!("执行 tar 解压失败: {e}"))?;
+
+    if !tar_out.status.success() {
+        return Err(format!(
+            "解压更新包失败: {}",
+            String::from_utf8_lossy(&tar_out.stderr).trim()
+        ));
+    }
+
+    let found = [
+        extract_dir.join("pigu"),
+        extract_dir.join("bin").join("pigu"),
+        extract_dir.join("opencode"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| "更新包内未找到 pigu 可执行文件".to_owned())?;
+
+    let home = std::env::var("HOME").map_err(|_| "HOME 环境变量缺失".to_owned())?;
+    let bin_dir = PathBuf::from(&home).join(".pigu").join("bin");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
+    let target_bin = bin_dir.join("pigu");
+    let temp_bin = bin_dir.join(format!(".pigu.tmp.{}", std::process::id()));
+    std::fs::copy(&found, &temp_bin).map_err(|e| format!("复制新版本二进制失败: {e}"))?;
+    std::fs::set_permissions(&temp_bin, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置执行权限失败: {e}"))?;
+    std::fs::rename(&temp_bin, &target_bin).map_err(|e| format!("替换二进制失败: {e}"))?;
+    let _ = std::fs::remove_dir_all(stage_dir);
+    app.restart();
 }
 
 async fn detect_system_http_proxy() -> Option<String> {
@@ -239,9 +998,10 @@ async fn detect_system_http_proxy() -> Option<String> {
     None
 }
 
-fn build_http_client(proxy_url: Option<&str>) -> Option<reqwest::Client> {
+fn build_http_client(proxy_url: Option<&str>, timeout: Duration) -> Option<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .timeout(PROBE_TIMEOUT)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(timeout)
         .user_agent(format!("PiguDesktop/{}", current_clean_version()));
     if let Some(url) = proxy_url {
         match reqwest::Proxy::all(url) {
@@ -252,8 +1012,31 @@ fn build_http_client(proxy_url: Option<&str>) -> Option<reqwest::Client> {
                 debug!("ignoring invalid system proxy ({url}): {err}");
             }
         }
+    } else {
+        builder = builder.no_proxy();
     }
     builder.build().ok()
+}
+
+async fn fetch_download_with_proxy_fallback(
+    download_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    if let Some(proxy) = proxy_url
+        && let Some(client) = build_http_client(Some(proxy), DOWNLOAD_TIMEOUT)
+        && let Ok(res) = client.get(download_url).send().await
+        && res.status().is_success()
+    {
+        return Ok(res);
+    }
+
+    let direct = build_http_client(None, DOWNLOAD_TIMEOUT)
+        .ok_or_else(|| "无法初始化下载客户端".to_owned())?;
+    direct
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| format!("下载更新包网络失败: {e}"))
 }
 
 async fn probe_github_release(current_version: &str, asset_name: &str) -> ProbeOutcome {
@@ -267,17 +1050,27 @@ async fn probe_github_release(current_version: &str, asset_name: &str) -> ProbeO
     };
 
     let proxy = detect_system_http_proxy().await;
-    let Some(client) = build_http_client(proxy.as_deref()) else {
+    let client = build_http_client(proxy.as_deref(), PROBE_TIMEOUT)
+        .or_else(|| build_http_client(None, PROBE_TIMEOUT));
+    let Some(client) = client else {
         return offline(None, None);
     };
 
     let latest_url = format!("{REPO_BASE}/releases/latest");
-    let Ok(latest_res) = client.head(&latest_url).send().await else {
-        return offline(None, None);
+    let latest_res = match client.head(&latest_url).send().await {
+        Ok(res) if res.status().is_success() => res,
+        _ => {
+            if proxy.is_some()
+                && let Some(direct) = build_http_client(None, PROBE_TIMEOUT)
+                && let Ok(res) = direct.head(&latest_url).send().await
+                && res.status().is_success()
+            {
+                res
+            } else {
+                return offline(None, None);
+            }
+        }
     };
-    if !latest_res.status().is_success() {
-        return offline(None, None);
-    }
 
     let Some((raw_tag, latest_version)) = parse_release_tag_from_url(latest_res.url().as_str())
     else {
@@ -518,6 +1311,54 @@ mod tests {
         assert_eq!(compare_versions("v1.2.0", "1.1.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.1.0", "1.1.0-beta.1"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.9", "1.1.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_and_rejects_raw_dev_binary() {
+        assert_eq!(
+            resolve_mac_app_bundle_path(Path::new("/Applications/Pigu.app/Contents/MacOS/Pigu")),
+            Some(PathBuf::from("/Applications/Pigu.app"))
+        );
+        assert_eq!(
+            resolve_mac_app_bundle_path(Path::new("/Users/al/Applications/Pigu.app/Contents/MacOS/Pigu")),
+            Some(PathBuf::from("/Users/al/Applications/Pigu.app"))
+        );
+        assert_eq!(
+            resolve_mac_app_bundle_path(Path::new("/Volumes/AntL/target/debug/Pigu")),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_windows_install_dir_and_relocates_temp_portable_runs() {
+        let (dir, relocated) = resolve_windows_install_dir(
+            Path::new(r"C:\Users\al\AppData\Local\Temp\pigu-unzip\Pigu.exe"),
+            Path::new(r"C:\Users\al\AppData\Local\Temp"),
+            Some(r"C:\Users\al\AppData\Local"),
+        );
+        assert!(relocated);
+        assert_eq!(dir, PathBuf::from(r"C:\Users\al\AppData\Local\Pigu"));
+
+        let (kept, relocated2) = resolve_windows_install_dir(
+            Path::new(r"D:\Apps\Pigu\Pigu.exe"),
+            Path::new(r"C:\Users\al\AppData\Local\Temp"),
+            Some(r"C:\Users\al\AppData\Local"),
+        );
+        assert!(!relocated2);
+        assert_eq!(kept, PathBuf::from(r"D:\Apps\Pigu"));
+    }
+
+    #[test]
+    fn macos_and_windows_apply_scripts_cover_pigu_cli_and_relaunch() {
+        let mac = build_macos_apply_script();
+        assert!(mac.contains("Contents/Resources/pigu"));
+        assert!(mac.contains("xattr -cr"));
+        assert!(mac.contains("open -n"));
+
+        let win = build_windows_apply_script();
+        assert!(win.contains(r"resources\pigu.exe"));
+        assert!(win.contains("Get-FileHash"));
+        assert!(win.contains("Start-Process"));
     }
 
     #[test]

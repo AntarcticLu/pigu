@@ -1,6 +1,6 @@
 [package]
 name = "pigu-desktop-tauri"
-version = "1.2.2"
+version = "1.2.3"
 description = "Pigu AI Desktop Workspace — Pure Rust + Tauri v2"
 authors = ["Pigu"]
 license = "MIT"
