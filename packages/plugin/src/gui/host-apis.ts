@@ -1223,6 +1223,8 @@ export interface DesktopCaptureSession {
   readonly sessionId: string
   /** Authenticated loopback WebSocket URL streaming binary JPEG frames. */
   readonly wsUrl: string
+  /** Authenticated loopback HTTP long-poll URL streaming binary JPEG frames. */
+  readonly frameUrl?: string
   /** Source identifier being captured. */
   readonly sourceId: string
   /** Negotiated output frame width in pixels. */
@@ -1294,6 +1296,34 @@ export interface DesktopDisplayInfo {
   readonly isPrimary: boolean
 }
 
+/** Window-local logical rectangle that stays interactive while an overlay is in click-through mode. */
+export interface DesktopOverlayRect {
+  /** Left offset in CSS logical pixels relative to the overlay viewport. */
+  readonly x: number
+  /** Top offset in CSS logical pixels relative to the overlay viewport. */
+  readonly y: number
+  /** Width in CSS logical pixels. */
+  readonly width: number
+  /** Height in CSS logical pixels. */
+  readonly height: number
+}
+
+/** Optional target display geometry hint (e.g. from `capture.listSources`) for multi-monitor alignment. */
+export interface DesktopOverlayDisplayHint {
+  /** Target display X origin (logical or physical). */
+  readonly x: number
+  /** Target display Y origin (logical or physical). */
+  readonly y: number
+  /** Target display width (logical or physical). */
+  readonly width: number
+  /** Target display height (logical or physical). */
+  readonly height: number
+  /** Optional display DPI scale factor. */
+  readonly scaleFactor?: number
+  /** Whether the target display is the OS primary monitor. */
+  readonly isPrimary?: boolean
+}
+
 /** Options for opening a transparent always-on-top desktop overlay window. */
 export interface DesktopOverlayOptions {
   /** Self-contained HTML rendered inside the overlay window; `window.piguOverlay` is injected automatically. */
@@ -1302,12 +1332,16 @@ export interface DesktopOverlayOptions {
   readonly displayId?: string
   /** Optional zero-based display index fallback when `displayId` is omitted. */
   readonly screenIndex?: number
+  /** Optional target display geometry hint for reliable multi-monitor matching. */
+  readonly targetBounds?: DesktopOverlayDisplayHint
   /** Whether mouse events pass through to underlying windows initially. Defaults to `true`. */
   readonly ignoreMouse?: boolean
   /** Keeps the overlay above other windows. Defaults to `true`. */
   readonly alwaysOnTop?: boolean
   /** Shows the overlay across all virtual desktops/Spaces on macOS. Defaults to `true`. */
   readonly visibleOnAllWorkspaces?: boolean
+  /** Excludes the overlay window from OS screen capture (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`). Defaults to `true`. */
+  readonly contentProtected?: boolean
   /** Optional accessibility window title. */
   readonly title?: string
 }
@@ -1337,15 +1371,24 @@ export interface DesktopOverlayHandle {
    */
   setIgnoreMouse(ignore: boolean): Promise<void>
   /**
+   * Registers window-local logical rectangles (such as a floating mini-toolbar) that remain
+   * clickable while the rest of the overlay passes pointer events through to underlying apps.
+   *
+   * @param rects - Viewport-relative logical rectangles.
+   */
+  setInteractiveRects?(rects: readonly DesktopOverlayRect[]): Promise<void>
+  /**
    * Moves and resizes the overlay to cover a different display.
    *
-   * @param target - Target display identifier or zero-based screen index.
+   * @param target - Target display identifier, geometry hint, or zero-based screen index.
    */
   setDisplay(target: {
     /** Optional target display identifier from `listDisplays`. */
     readonly displayId?: string
     /** Optional zero-based screen index fallback when `displayId` is omitted. */
     readonly screenIndex?: number
+    /** Optional target display geometry hint for reliable multi-monitor matching. */
+    readonly targetBounds?: DesktopOverlayDisplayHint
   }): Promise<DesktopDisplayInfo>
   /**
    * Sends a JSON-serializable payload to the overlay window (`window.piguOverlay.onMessage`).
@@ -1567,6 +1610,18 @@ export interface DesktopRecordingBundleInfo {
   readonly bundleDir: string
   /** Parsed `manifest.json` payload when present, or `null`. */
   readonly manifest: unknown
+  /** Sorted list of top-level filenames present inside the bundle directory (e.g. `minutes.md`, `minutes.html`). */
+  readonly files?: readonly string[]
+}
+
+/** Result returned by `DesktopRecording.readBundleFile`. */
+export interface DesktopRecordingFileRead {
+  /** Whether the requested file exists inside the bundle. */
+  readonly exists: boolean
+  /** UTF-8 file contents when present, or `null`. */
+  readonly content: string | null
+  /** UTF-8 byte length of `content`, or `0` when missing. */
+  readonly bytes: number
 }
 
 /** Active local recording bundle session created by `DesktopRecording.startSession`. */
@@ -1633,6 +1688,43 @@ export interface DesktopRecording {
     /** Maximum number of bundles to return (1..100). Defaults to 20. */
     readonly limit?: number
   }): Promise<readonly DesktopRecordingBundleInfo[]>
+  /**
+   * Reads a UTF-8 text file (up to 4 MiB) inside a saved recording bundle (e.g. `minutes.md` or `speaker_script.md`).
+   *
+   * @param options - Target root directory, bundle ID, and bundle-relative path.
+   */
+  readBundleFile?(options: {
+    /** Safe relative root directory under the user's home folder. */
+    readonly rootDir?: string
+    /** Target bundle directory name. */
+    readonly bundleId: string
+    /** Bundle-relative path (1-2 segments deep, e.g. `"minutes.md"`). */
+    readonly relativePath: string
+  }): Promise<DesktopRecordingFileRead>
+  /**
+   * Opens a file inside a saved recording bundle (such as `minutes.html` or `meeting.mp4`) with the OS default app.
+   *
+   * @param options - Target root directory, bundle ID, and bundle-relative path.
+   */
+  openBundleFile?(options: {
+    /** Safe relative root directory under the user's home folder. */
+    readonly rootDir?: string
+    /** Target bundle directory name. */
+    readonly bundleId: string
+    /** Bundle-relative path (1-2 segments deep, e.g. `"minutes.html"`). */
+    readonly relativePath: string
+  }): Promise<boolean>
+  /**
+   * Permanently deletes a finalized recording bundle directory inside `rootDir`.
+   *
+   * @param options - Target root directory and bundle ID.
+   */
+  deleteBundle?(options: {
+    /** Safe relative root directory under the user's home folder. */
+    readonly rootDir?: string
+    /** Target bundle directory name. */
+    readonly bundleId: string
+  }): Promise<boolean>
 }
 
 /** Native OS secret storage backend active on this desktop host. */

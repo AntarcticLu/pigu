@@ -10,14 +10,16 @@
 //! Neither overlay windows nor media surfaces receive Tauri IPC permissions; all host messaging
 //! passes through per-resource 256-bit random tokens over loopback `WebSockets`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_TYPE,
+};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
@@ -35,6 +37,21 @@ use tracing::{debug, warn};
 use crate::error::{DesktopError, DesktopResult};
 
 const MAX_OUTBOUND_QUEUE: usize = 256;
+const FRAME_LONG_POLL_TIMEOUT_MS: u64 = 1500;
+
+/// Sequenced JPEG frame broadcast by [`crate::capture::CaptureHost`] over [`NativeHub`].
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureFrame {
+    pub(crate) seq: u64,
+    pub(crate) jpeg: Arc<Vec<u8>>,
+}
+
+/// Registered capture endpoints returned to [`crate::capture::CaptureHost`].
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredCapture {
+    pub(crate) ws_url: String,
+    pub(crate) frame_url: String,
+}
 
 /// Handle to a running loopback HTTP/WS server started lazily by [`NativeHub`].
 struct HubServer {
@@ -45,8 +62,11 @@ struct HubServer {
 
 struct CaptureEntry {
     token: String,
-    frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    frames: watch::Receiver<Option<CaptureFrame>>,
 }
+
+/// Host-registered callback invoked when an overlay or surface sends a `__piguControl` payload.
+pub(crate) type BridgeControlHandler = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
 struct BridgeEntry {
     token: String,
@@ -54,6 +74,8 @@ struct BridgeEntry {
     ipc_name: &'static str,
     window_label: Option<String>,
     outbound_tx: Option<mpsc::Sender<String>>,
+    pending_outbound: VecDeque<String>,
+    control_handler: Option<BridgeControlHandler>,
     app: AppHandle,
 }
 
@@ -94,6 +116,8 @@ struct HubRouterState {
 #[derive(Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+    #[serde(default)]
+    after: Option<u64>,
 }
 
 /// Registered overlay or media surface URLs returned to callers.
@@ -136,6 +160,7 @@ impl NativeHub {
 
         let app = Router::new()
             .route("/capture/{id}", get(handle_capture_ws))
+            .route("/capture-frame/{id}", get(handle_capture_frame_http))
             .route("/overlay/{id}", get(handle_bridge_html))
             .route("/overlay-ws/{id}", get(handle_bridge_ws))
             .route("/surface/{id}", get(handle_bridge_html))
@@ -162,22 +187,23 @@ impl NativeHub {
         Ok((origin, ws_origin))
     }
 
-    /// Registers a capture frame stream and returns its authenticated loopback WebSocket URL.
+    /// Registers a capture frame stream and returns its authenticated WebSocket and HTTP URLs.
     pub(crate) async fn register_capture(
         &self,
         session_id: &str,
-        frames: watch::Receiver<Option<Arc<Vec<u8>>>>,
-    ) -> DesktopResult<String> {
-        let (_, ws_origin) = self.ensure_origin().await?;
+        frames: watch::Receiver<Option<CaptureFrame>>,
+    ) -> DesktopResult<RegisteredCapture> {
+        let (http_origin, ws_origin) = self.ensure_origin().await?;
         let token = generate_token();
         let ws_url = format!("{ws_origin}/capture/{session_id}?token={token}");
+        let frame_url = format!("{http_origin}/capture-frame/{session_id}?token={token}");
 
         let mut guard = self
             .captures
             .lock()
             .map_err(|_| DesktopError::Sidecar("native hub capture lock poisoned".into()))?;
         guard.insert(session_id.to_owned(), CaptureEntry { token, frames });
-        Ok(ws_url)
+        Ok(RegisteredCapture { ws_url, frame_url })
     }
 
     /// Unregisters a capture stream so future WebSocket connections are rejected.
@@ -195,6 +221,20 @@ impl NativeHub {
         kind: BridgeKind,
         raw_html: &str,
         window_label: Option<String>,
+    ) -> DesktopResult<RegisteredBridge> {
+        self.register_bridge_with_control(app, id, kind, raw_html, window_label, None)
+            .await
+    }
+
+    /// Registers an overlay or secure-origin surface page with an optional `__piguControl` handler.
+    pub(crate) async fn register_bridge_with_control(
+        &self,
+        app: AppHandle,
+        id: &str,
+        kind: BridgeKind,
+        raw_html: &str,
+        window_label: Option<String>,
+        control_handler: Option<BridgeControlHandler>,
     ) -> DesktopResult<RegisteredBridge> {
         let (origin, ws_origin) = self.ensure_origin().await?;
         let token = generate_token();
@@ -228,6 +268,8 @@ impl NativeHub {
                 ipc_name,
                 window_label,
                 outbound_tx: None,
+                pending_outbound: VecDeque::new(),
+                control_handler,
                 app,
             },
         );
@@ -240,19 +282,25 @@ impl NativeHub {
     }
 
     /// Sends a JSON payload from the main renderer to a connected overlay or media surface.
+    ///
+    /// If the bridge's WebSocket has not finished connecting yet, the message is buffered in FIFO
+    /// order (up to [`MAX_OUTBOUND_QUEUE`]) and flushed immediately once the socket opens.
     pub(crate) fn send_bridge_message(&self, id: &str, payload: &Value) -> DesktopResult<bool> {
         let encoded = serde_json::to_string(payload)?;
-        let tx = {
-            let guard = self
-                .bridges
-                .lock()
-                .map_err(|_| DesktopError::Sidecar("native hub bridge lock poisoned".into()))?;
-            guard.get(id).and_then(|entry| entry.outbound_tx.clone())
-        };
-        let Some(sender) = tx else {
+        let mut guard = self
+            .bridges
+            .lock()
+            .map_err(|_| DesktopError::Sidecar("native hub bridge lock poisoned".into()))?;
+        let Some(entry) = guard.get_mut(id) else {
             return Ok(false);
         };
-        Ok(sender.try_send(encoded).is_ok())
+        if let Some(sender) = entry.outbound_tx.as_ref()
+            && !sender.is_closed()
+        {
+            return Ok(sender.try_send(encoded).is_ok());
+        }
+        queue_pending_message(&mut entry.pending_outbound, encoded);
+        Ok(true)
     }
 
     /// Unregisters an overlay or surface and drops any active WebSocket outbound sender.
@@ -340,15 +388,80 @@ async fn handle_capture_ws(
     ws.on_upgrade(move |socket| stream_capture_frames(socket, rx))
 }
 
+async fn handle_capture_frame_http(
+    Path(id): Path<String>,
+    Query(query): Query<TokenQuery>,
+    State(state): State<HubRouterState>,
+) -> Response {
+    let mut rx = {
+        let Ok(guard) = state.captures.lock() else {
+            return with_capture_cors(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        };
+        let Some(entry) = guard.get(&id) else {
+            return with_capture_cors(StatusCode::NOT_FOUND.into_response());
+        };
+        if !tokens_match(&entry.token, query.token.as_deref()) {
+            return with_capture_cors(StatusCode::FORBIDDEN.into_response());
+        }
+        entry.frames.clone()
+    };
+
+    let after = query.after.unwrap_or(0);
+    let current = rx.borrow_and_update().clone();
+    if let Some(frame) = current
+        && frame.seq > after
+    {
+        return build_jpeg_frame_response(&frame);
+    }
+
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(FRAME_LONG_POLL_TIMEOUT_MS),
+        rx.changed(),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            let latest = rx.borrow_and_update().clone();
+            if let Some(frame) = latest {
+                return build_jpeg_frame_response(&frame);
+            }
+            with_capture_cors(StatusCode::NO_CONTENT.into_response())
+        }
+        Ok(Err(_)) => with_capture_cors(StatusCode::GONE.into_response()),
+        Err(_) => with_capture_cors(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+fn build_jpeg_frame_response(frame: &CaptureFrame) -> Response {
+    let mut resp = frame.jpeg.as_slice().to_vec().into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(seq_val) = HeaderValue::from_str(&frame.seq.to_string()) {
+        headers.insert(HeaderName::from_static("x-frame-seq"), seq_val);
+    }
+    with_capture_cors(resp)
+}
+
+fn with_capture_cors(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-Frame-Seq"),
+    );
+    resp
+}
+
 async fn stream_capture_frames(
     mut socket: WebSocket,
-    mut rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
+    mut rx: watch::Receiver<Option<CaptureFrame>>,
 ) {
     // Send latest frame immediately if one is already buffered (clone before awaiting so `Ref` drops).
     let initial = rx.borrow().clone();
     if let Some(frame) = initial
         && socket
-            .send(Message::Binary(frame.as_slice().to_vec().into()))
+            .send(Message::Binary(frame.jpeg.as_slice().to_vec().into()))
             .await
             .is_err()
     {
@@ -363,7 +476,7 @@ async fn stream_capture_frames(
                 }
                 let latest = rx.borrow_and_update().clone();
                 if let Some(frame) = latest
-                    && socket.send(Message::Binary(frame.as_slice().to_vec().into())).await.is_err()
+                    && socket.send(Message::Binary(frame.jpeg.as_slice().to_vec().into())).await.is_err()
                 {
                     break;
                 }
@@ -428,20 +541,29 @@ async fn handle_bridge_ws(
         if !tokens_match(&entry.token, query.token.as_deref()) {
             return StatusCode::FORBIDDEN.into_response();
         }
+        while let Some(queued) = entry.pending_outbound.pop_front() {
+            if tx.try_send(queued).is_err() {
+                break;
+            }
+        }
         entry.outbound_tx = Some(tx);
         (
             entry.ipc_name,
             entry.window_label.clone(),
+            entry.control_handler.clone(),
             entry.app.clone(),
         )
     };
 
     let bridges = Arc::clone(&state.bridges);
     ws.on_upgrade(move |socket| {
-        run_bridge_ws(socket, rx, bridges, id, context.0, context.1, context.2)
+        run_bridge_ws(
+            socket, rx, bridges, id, context.0, context.1, context.2, context.3,
+        )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bridge_ws(
     socket: WebSocket,
     mut outbound_rx: mpsc::Receiver<String>,
@@ -449,6 +571,7 @@ async fn run_bridge_ws(
     id: String,
     ipc_name: &'static str,
     window_label: Option<String>,
+    control_handler: Option<BridgeControlHandler>,
     app: AppHandle,
 ) {
     let (mut sink, mut stream) = socket.split();
@@ -476,7 +599,14 @@ async fn run_bridge_ws(
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
                 Message::Text(text) => {
-                    handle_bridge_incoming(&app, ipc_name, window_label.as_deref(), &id, &text);
+                    handle_bridge_incoming(
+                        &app,
+                        ipc_name,
+                        window_label.as_deref(),
+                        control_handler.as_ref(),
+                        &id,
+                        &text,
+                    );
                 }
                 Message::Close(_) => break,
                 _ => {}
@@ -504,6 +634,7 @@ fn handle_bridge_incoming(
     app: &AppHandle,
     ipc_name: &'static str,
     window_label: Option<&str>,
+    control_handler: Option<&BridgeControlHandler>,
     id: &str,
     raw_text: &str,
 ) {
@@ -511,6 +642,10 @@ fn handle_bridge_incoming(
         serde_json::from_str(raw_text).unwrap_or_else(|_| Value::String(raw_text.to_owned()));
 
     if let Some(control) = parsed.get("__piguControl").and_then(Value::as_str) {
+        if let Some(handler) = control_handler {
+            handler(control, &parsed);
+            return;
+        }
         match control {
             "setIgnoreMouse" => {
                 let ignore = parsed
@@ -521,6 +656,13 @@ fn handle_bridge_incoming(
                     && let Some(win) = app.get_webview_window(label)
                 {
                     let _ = win.set_ignore_cursor_events(ignore);
+                }
+            }
+            "focus" => {
+                if let Some(label) = window_label
+                    && let Some(win) = app.get_webview_window(label)
+                {
+                    let _ = win.set_focus();
                 }
             }
             "close" => {
@@ -644,6 +786,13 @@ fn oauth_html_response(status: StatusCode, title: &str, body: &str, auto_close: 
     response
 }
 
+fn queue_pending_message(queue: &mut VecDeque<String>, encoded: String) {
+    while queue.len() >= MAX_OUTBOUND_QUEUE {
+        let _ = queue.pop_front();
+    }
+    queue.push_back(encoded);
+}
+
 fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -675,7 +824,7 @@ pub(crate) fn inject_overlay_bridge(
     let ws_json = serde_json::to_string(&ws_url).unwrap_or_else(|_| "\"\"".to_owned());
     let id_json = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_owned());
     let snippet = format!(
-        r"<style>html,body{{background:transparent!important;margin:0;padding:0;overflow:hidden;}}</style><script>(function(){{const wsUrl={ws_json};const id={id_json};const listeners=new Set();const queue=[];let ws=null;function flush(){{if(!ws||ws.readyState!==1)return;while(queue.length)ws.send(queue.shift());}}function connect(){{ws=new WebSocket(wsUrl);ws.onopen=flush;ws.onmessage=function(ev){{let data=ev.data;try{{data=JSON.parse(ev.data);}}catch{{}}listeners.forEach(function(fn){{try{{fn(data);}}catch{{}}}});}};ws.onclose=function(){{setTimeout(connect,400);}};}}connect();function rawSend(obj){{const s=JSON.stringify(obj);if(ws&&ws.readyState===1)ws.send(s);else queue.push(s);}}window.piguOverlay={{id:id,send:function(payload){{rawSend(payload);}},onMessage:function(fn){{listeners.add(fn);return function(){{listeners.delete(fn);}};}},setIgnoreMouse:function(ignore){{rawSend({{__piguControl:'setIgnoreMouse',ignore:Boolean(ignore)}});}},close:function(){{rawSend({{__piguControl:'close'}});}}}};}})();</script>"
+        r"<style>html,body{{background:transparent!important;margin:0;padding:0;overflow:hidden;}}</style><script>(function(){{const wsUrl={ws_json};const id={id_json};const listeners=new Set();const queue=[];let ws=null;function flush(){{if(!ws||ws.readyState!==1)return;while(queue.length)ws.send(queue.shift());}}function connect(){{ws=new WebSocket(wsUrl);ws.onopen=flush;ws.onmessage=function(ev){{let data=ev.data;try{{data=JSON.parse(ev.data);}}catch{{}}listeners.forEach(function(fn){{try{{fn(data);}}catch{{}}}});}};ws.onclose=function(){{setTimeout(connect,400);}};}}connect();function rawSend(obj){{const s=JSON.stringify(obj);if(ws&&ws.readyState===1)ws.send(s);else queue.push(s);}}window.piguOverlay={{id:id,send:function(payload){{rawSend(payload);}},onMessage:function(fn){{listeners.add(fn);return function(){{listeners.delete(fn);}};}},setIgnoreMouse:function(ignore){{rawSend({{__piguControl:'setIgnoreMouse',ignore:Boolean(ignore)}});}},setInteractiveRects:function(rects){{rawSend({{__piguControl:'setInteractiveRects',rects:Array.isArray(rects)?rects:[]}});}},focus:function(){{rawSend({{__piguControl:'focus'}});}},close:function(){{rawSend({{__piguControl:'close'}});}}}};}})();</script>"
     );
     inject_into_head(raw_html, &snippet)
 }
@@ -741,6 +890,7 @@ mod tests {
         let full = "<!doctype html><html><head><title>A</title></head><body>hi</body></html>";
         let injected = inject_overlay_bridge(full, "ws://127.0.0.1:9999", "ov-1", "tok123");
         assert!(injected.contains("window.piguOverlay"));
+        assert!(injected.contains("setInteractiveRects"));
         assert!(injected.contains("ws://127.0.0.1:9999/overlay-ws/ov-1?token=tok123"));
         assert!(injected.contains("<title>A</title>"));
 
@@ -764,6 +914,46 @@ mod tests {
         assert!(injected.contains("window.piguSurface"));
         assert!(injected.contains("http://127.0.0.1:8123"));
         assert!(injected.contains("ws://127.0.0.1:8123/surface-ws/surf-1?token=tok789"));
+    }
+
+    #[test]
+    fn pending_outbound_queue_preserves_fifo_and_bounds_capacity() {
+        let mut queue = VecDeque::new();
+        for idx in 0..(MAX_OUTBOUND_QUEUE + 5) {
+            queue_pending_message(&mut queue, format!("msg-{idx}"));
+        }
+        assert_eq!(queue.len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(queue.front().map(String::as_str), Some("msg-5"));
+        assert_eq!(
+            queue.back().map(String::as_str),
+            Some(format!("msg-{}", MAX_OUTBOUND_QUEUE + 4).as_str())
+        );
+    }
+
+    #[test]
+    fn builds_jpeg_frame_http_response_with_cors_and_seq() {
+        let frame = CaptureFrame {
+            seq: 42,
+            jpeg: Arc::new(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+        };
+        let resp = build_jpeg_frame_response(&frame);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-seq")
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
     }
 
     #[test]

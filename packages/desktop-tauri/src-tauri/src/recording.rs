@@ -14,12 +14,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 use crate::error::{DesktopError, DesktopResult};
 
 const DEFAULT_ROOT_DIR: &str = "PiguRecordings";
 const MAX_SINGLE_WRITE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TEXT_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 struct RecordingSession {
     bundle_id: String,
@@ -74,6 +77,21 @@ struct ListBundlesInput {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleFileInput {
+    root_dir: Option<String>,
+    bundle_id: String,
+    relative_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteBundleInput {
+    root_dir: Option<String>,
+    bundle_id: String,
+}
+
 impl RecordingHost {
     /// Creates an idle recording host with no active sessions.
     #[must_use]
@@ -84,7 +102,7 @@ impl RecordingHost {
     }
 
     /// Dispatches `desktop.recording` plugin RPC calls.
-    pub fn handle_call(&self, method: &str, input: Value) -> DesktopResult<Value> {
+    pub fn handle_call(&self, app: &AppHandle, method: &str, input: Value) -> DesktopResult<Value> {
         match method {
             "startSession" => {
                 let req: StartSessionInput = serde_json::from_value(input)?;
@@ -112,6 +130,18 @@ impl RecordingHost {
                     serde_json::from_value(input)?
                 };
                 Self::list_bundles(&req)
+            }
+            "readBundleFile" => {
+                let req: BundleFileInput = serde_json::from_value(input)?;
+                Self::read_bundle_file(&req)
+            }
+            "openBundleFile" => {
+                let req: BundleFileInput = serde_json::from_value(input)?;
+                Self::open_bundle_file(app, &req)
+            }
+            "deleteBundle" => {
+                let req: DeleteBundleInput = serde_json::from_value(input)?;
+                self.delete_bundle(&req)
             }
             other => Err(DesktopError::Plugin {
                 code: "unknown_method".into(),
@@ -338,14 +368,51 @@ impl RecordingHost {
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .unwrap_or(Value::Null);
+            let files = list_top_level_files(&dir);
             out.push(json!({
                 "bundleId": bundle_id,
                 "bundleDir": dir.to_string_lossy().into_owned(),
                 "manifest": manifest,
+                "files": files,
             }));
         }
 
         Ok(Value::Array(out))
+    }
+
+    fn read_bundle_file(req: &BundleFileInput) -> DesktopResult<Value> {
+        let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
+        read_bundle_file_under(&root_dir, &req.bundle_id, &req.relative_path)
+    }
+
+    fn open_bundle_file(app: &AppHandle, req: &BundleFileInput) -> DesktopResult<Value> {
+        let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
+        let target = resolve_existing_bundle_file(&root_dir, &req.bundle_id, &req.relative_path)?;
+        let opened = app
+            .opener()
+            .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+            .is_ok();
+        Ok(json!({ "opened": opened }))
+    }
+
+    fn delete_bundle(&self, req: &DeleteBundleInput) -> DesktopResult<Value> {
+        let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
+        let safe_id = validate_single_segment(&req.bundle_id)?;
+        let bundle_dir = root_dir.join(&safe_id);
+
+        let is_active = self
+            .sessions
+            .lock()
+            .map_err(|_| DesktopError::Sidecar("recording host lock poisoned".into()))?
+            .values()
+            .any(|s| s.bundle_dir == bundle_dir && !s.finalized);
+        if is_active {
+            return Err(DesktopError::InvalidArgument(
+                "cannot delete a recording bundle while recording is active".into(),
+            ));
+        }
+
+        delete_bundle_under(&root_dir, &safe_id)
     }
 }
 
@@ -353,6 +420,97 @@ impl Default for RecordingHost {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn list_top_level_files(bundle_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(bundle_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            entry.file_name().to_str().map(str::to_owned)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn resolve_existing_bundle_file(
+    root_dir: &Path,
+    bundle_id: &str,
+    relative_path: &str,
+) -> DesktopResult<PathBuf> {
+    let safe_id = validate_single_segment(bundle_id)?;
+    let bundle_dir = root_dir.join(&safe_id);
+    let dir_meta = fs::symlink_metadata(&bundle_dir).map_err(|_| {
+        DesktopError::InvalidArgument(format!("recording bundle `{safe_id}` not found"))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "recording bundle `{safe_id}` is not a regular directory"
+        )));
+    }
+    let target = resolve_bundle_relative_path(&bundle_dir, relative_path)?;
+    let file_meta = fs::symlink_metadata(&target).map_err(|_| {
+        DesktopError::InvalidArgument(format!("bundle file `{relative_path}` not found"))
+    })?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "bundle file `{relative_path}` is not a regular file"
+        )));
+    }
+    Ok(target)
+}
+
+fn read_bundle_file_under(
+    root_dir: &Path,
+    bundle_id: &str,
+    relative_path: &str,
+) -> DesktopResult<Value> {
+    let safe_id = validate_single_segment(bundle_id)?;
+    let bundle_dir = root_dir.join(&safe_id);
+    let target = resolve_bundle_relative_path(&bundle_dir, relative_path)?;
+    let Ok(meta) = fs::symlink_metadata(&target) else {
+        return Ok(json!({ "exists": false, "content": Value::Null, "bytes": 0 }));
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "bundle file `{relative_path}` is not a regular file"
+        )));
+    }
+    if meta.len() > MAX_TEXT_READ_BYTES {
+        return Err(DesktopError::InvalidArgument(format!(
+            "bundle file `{relative_path}` exceeds text read limit"
+        )));
+    }
+    let content = fs::read_to_string(&target).map_err(|err| {
+        DesktopError::InvalidArgument(format!("failed reading UTF-8 bundle file: {err}"))
+    })?;
+    let bytes = u64::try_from(content.len()).unwrap_or(0);
+    Ok(json!({
+        "exists": true,
+        "content": content,
+        "bytes": bytes,
+    }))
+}
+
+fn delete_bundle_under(root_dir: &Path, safe_bundle_id: &str) -> DesktopResult<Value> {
+    let bundle_dir = root_dir.join(safe_bundle_id);
+    let Ok(meta) = fs::symlink_metadata(&bundle_dir) else {
+        return Ok(json!({ "deleted": false }));
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "recording bundle `{safe_bundle_id}` is not a regular directory"
+        )));
+    }
+    fs::remove_dir_all(&bundle_dir)?;
+    Ok(json!({ "deleted": true }))
 }
 
 fn flush_and_close_writers(session: &mut RecordingSession) {
@@ -546,6 +704,26 @@ mod tests {
 
         let decoded = decode_payload_base64("data:image/webp;base64,aGVsbG8=").unwrap();
         assert_eq!(decoded, b"hello");
+
+        fs::write(dir1.join("manifest.json"), "{}").unwrap();
+        fs::write(dir1.join("minutes.md"), "# Meeting Minutes\nDone").unwrap();
+        assert_eq!(
+            list_top_level_files(&dir1),
+            vec!["manifest.json".to_owned(), "minutes.md".to_owned()]
+        );
+
+        let read_ok = read_bundle_file_under(&temp, &id1, "minutes.md").unwrap();
+        assert_eq!(read_ok["exists"], true);
+        assert_eq!(read_ok["content"], "# Meeting Minutes\nDone");
+
+        let read_missing = read_bundle_file_under(&temp, &id1, "actions.json").unwrap();
+        assert_eq!(read_missing["exists"], false);
+        assert!(read_bundle_file_under(&temp, &id1, "../escape.txt").is_err());
+
+        let del = delete_bundle_under(&temp, &id1).unwrap();
+        assert_eq!(del["deleted"], true);
+        assert!(!dir1.exists());
+        assert_eq!(delete_bundle_under(&temp, &id1).unwrap()["deleted"], false);
 
         let _ = fs::remove_dir_all(&temp);
     }

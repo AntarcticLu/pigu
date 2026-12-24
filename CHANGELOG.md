@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.2.5 (2026-12-25)
+
+### 🖥️ 通用桌面悬浮层交互热区、系统防录制、HTTP 回环屏幕帧流与完整本地录制包 API
+
+- **🛡️ 透明桌面悬浮层（`desktop.overlay`）全面升级**：
+  - 默认启用系统级防录制保护 `content_protected(true)`（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`），彻底杜绝共享屏幕叠加批注层时的「双线错位」与工具栏误入画面。
+  - 新增 `accept_first_mouse(true)` 与 40Hz 光标交互热区 `setInteractiveRects`（支持 macOS 混合 DPI 与 Windows 虚拟坐标系）：桌面点击穿透模式下，悬浮胶囊/工具栏区域始终可直接悬停点击与拖拽，其余区域原生穿透给底层应用。
+  - 新增 `targetBounds` 几何坐标多屏精准匹配；`NativeHub` 在悬浮层 WebSocket 建连前自动 FIFO 排队缓冲消息，彻底消除冷启动丢消息。
+- **🎬 原生屏幕采集（`desktop.capture`）彻底适配 macOS WKWebView**：
+  - `NativeHub` 新增带 CORS 与帧序号 `X-Frame-Seq` 的 HTTP Keep-Alive 长轮询帧通道 `/capture-frame/{id}`，彻底绕过 macOS `WKWebView` 拦截 `tauri://localhost` 发起 `ws://127.0.0.1` WebSocket 导致的黑屏问题。
+  - 开启共享瞬间即抓推首帧、2 秒无帧自动降级定时整屏采集、输出分辨率统一对齐偶数像素适配 VideoToolbox 编码；前端采集画布增加显式 `image/jpeg` Blob 标注、`HTMLImageElement` 解码兜底、视口内 1×1 隐藏挂载与静止帧保活。
+- **📼 沙箱本地录制包（`desktop.recording`）补全读/开/删闭环**：
+  - `listBundles` 附带顶层 `files` 文件清单，便于插件感知已生成的纪要与脚本产物。
+  - 新增严格沙箱化的 `readBundleFile`（UTF-8 文本读取，防软链接/路径穿越）、`openBundleFile`（系统默认应用打开产物文件）与 `deleteBundle`（删除已结束录制包）。
+- **🔑 本地开发构建自动代码签名支持**：
+  - `packages/desktop-tauri/script/tauri.ts` 的 `build:fast` 自动识别 `PIGU_MACOS_SIGN_IDENTITY` 或本机钥匙串代码签名证书（如 `Pigu Local Dev`），跨重编保留 macOS 录屏与音视频权限。
+
+---
+
 ## v1.2.4 (2026-12-25)
 
 ### 🧩 P3 插件拖拽安装、极简拓展页、窄屏手机模式重构与顶栏像素级对齐

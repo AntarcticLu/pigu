@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::{DesktopError, DesktopResult};
-use crate::native_hub::NativeHub;
+use crate::native_hub::{CaptureFrame, NativeHub};
 
 const DEFAULT_FPS: u32 = 15;
 const MIN_FPS: u32 = 1;
@@ -163,8 +163,8 @@ impl CaptureHost {
         let include_cursor = req.include_cursor.unwrap_or(true);
 
         let session_id = Uuid::new_v4().to_string();
-        let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
-        let ws_url = self.hub.register_capture(&session_id, frame_rx).await?;
+        let (frame_tx, frame_rx) = watch::channel::<Option<CaptureFrame>>(None);
+        let registered = self.hub.register_capture(&session_id, frame_rx).await?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<DesktopResult<(u32, u32)>>();
@@ -241,7 +241,8 @@ impl CaptureHost {
 
         Ok(json!({
             "sessionId": session_id,
-            "wsUrl": ws_url,
+            "wsUrl": registered.ws_url,
+            "frameUrl": registered.frame_url,
             "sourceId": req.source_id,
             "width": width,
             "height": height,
@@ -437,7 +438,7 @@ fn run_capture_loop(
     quality: u8,
     include_cursor: bool,
     stop_flag: &Arc<AtomicBool>,
-    frame_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+    frame_tx: &watch::Sender<Option<CaptureFrame>>,
     ready_tx: tokio::sync::oneshot::Sender<DesktopResult<(u32, u32)>>,
 ) {
     match source {
@@ -466,12 +467,25 @@ fn run_capture_loop(
     _quality: u8,
     _include_cursor: bool,
     _stop_flag: &Arc<AtomicBool>,
-    _frame_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+    _frame_tx: &watch::Sender<Option<CaptureFrame>>,
     ready_tx: tokio::sync::oneshot::Sender<DesktopResult<(u32, u32)>>,
 ) {
     let _ = ready_tx.send(Err(DesktopError::Plugin {
         code: "unavailable".into(),
         message: "native screen capture is currently supported on macOS and Windows".into(),
+    }));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn publish_jpeg_frame(
+    frame_tx: &watch::Sender<Option<CaptureFrame>>,
+    seq: &mut u64,
+    jpeg: Vec<u8>,
+) {
+    *seq = seq.saturating_add(1);
+    let _ = frame_tx.send(Some(CaptureFrame {
+        seq: *seq,
+        jpeg: Arc::new(jpeg),
     }));
 }
 
@@ -484,7 +498,7 @@ fn run_screen_capture(
     quality: u8,
     include_cursor: bool,
     stop_flag: &Arc<AtomicBool>,
-    frame_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+    frame_tx: &watch::Sender<Option<CaptureFrame>>,
     ready_tx: tokio::sync::oneshot::Sender<DesktopResult<(u32, u32)>>,
 ) {
     let monitors = match xcap::Monitor::all() {
@@ -508,7 +522,22 @@ fn run_screen_capture(
 
     let mon_w = monitor.width().unwrap_or(1280).max(1);
     let mon_h = monitor.height().unwrap_or(720).max(1);
-    let (out_w, out_h) = compute_scaled_dimensions(mon_w, mon_h, max_width);
+    let mut out_dims = compute_scaled_dimensions(mon_w, mon_h, max_width);
+    let mut ready_tx = Some(ready_tx);
+    let mut frame_seq: u64 = 0;
+
+    // Push one initial snapshot immediately so static displays show content at T=0ms
+    // even before ScreenCaptureKit emits its first damage-driven video frame.
+    if let Ok(initial_img) = monitor.capture_image() {
+        let initial_dims =
+            compute_scaled_dimensions(initial_img.width(), initial_img.height(), max_width);
+        if initial_dims.0 > 0 && initial_dims.1 > 0 {
+            out_dims = initial_dims;
+        }
+        if let Some(jpeg) = encode_rgba_image_to_jpeg(&initial_img, max_width, quality) {
+            publish_jpeg_frame(frame_tx, &mut frame_seq, jpeg);
+        }
+    }
 
     let pool = xcap::FrameBufferPool::new(3);
     let options = xcap::VideoRecorderOptions::default()
@@ -522,7 +551,12 @@ fn run_screen_capture(
     if let Ok((recorder, receiver)) = monitor.video_recorder_with_options(options)
         && recorder.start().is_ok()
     {
-        let _ = ready_tx.send(Ok((out_w, out_h)));
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(out_dims));
+        }
+        let started_at = Instant::now();
+        let mut received_any_frame = false;
+        let mut should_fallback = false;
         while !stop_flag.load(Ordering::Relaxed) {
             match receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(frame) => {
@@ -535,31 +569,56 @@ fn run_screen_capture(
                             quality,
                         )
                     {
-                        let _ = frame_tx.send(Some(Arc::new(jpeg)));
+                        received_any_frame = true;
+                        publish_jpeg_frame(frame_tx, &mut frame_seq, jpeg);
                     }
                     pool.recycle(frame.raw);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !received_any_frame && started_at.elapsed() >= Duration::from_secs(2) {
+                        warn!(
+                            target_id,
+                            "video_recorder delivered no frames within 2s; falling back to periodic monitor capture"
+                        );
+                        should_fallback = true;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if !stop_flag.load(Ordering::Relaxed) {
+                        warn!(
+                            target_id,
+                            "video_recorder disconnected early; falling back to periodic monitor capture"
+                        );
+                        should_fallback = true;
+                    }
+                    break;
+                }
             }
         }
         let _ = recorder.stop();
-        return;
+        if !should_fallback || stop_flag.load(Ordering::Relaxed) {
+            return;
+        }
+    } else {
+        warn!(
+            target_id,
+            "video_recorder unavailable; falling back to periodic monitor capture"
+        );
     }
 
-    // Fallback to periodic full-monitor screenshots if the native video recorder cannot start.
-    warn!(
-        target_id,
-        "video_recorder unavailable; falling back to periodic monitor capture"
-    );
-    let _ = ready_tx.send(Ok((out_w, out_h)));
+    // Fallback to periodic full-monitor screenshots if the native video recorder cannot start
+    // or delivers no frames.
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Ok(out_dims));
+    }
     let interval = Duration::from_millis(u64::from(1000 / fps.max(1)));
     while !stop_flag.load(Ordering::Relaxed) {
         let started = Instant::now();
         if let Ok(img) = monitor.capture_image()
             && let Some(jpeg) = encode_rgba_image_to_jpeg(&img, max_width, quality)
         {
-            let _ = frame_tx.send(Some(Arc::new(jpeg)));
+            publish_jpeg_frame(frame_tx, &mut frame_seq, jpeg);
         }
         sleep_remaining(started, interval, stop_flag);
     }
@@ -572,7 +631,7 @@ fn run_window_capture(
     max_width: u32,
     quality: u8,
     stop_flag: &Arc<AtomicBool>,
-    frame_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+    frame_tx: &watch::Sender<Option<CaptureFrame>>,
     ready_tx: tokio::sync::oneshot::Sender<DesktopResult<(u32, u32)>>,
 ) {
     let windows = match xcap::Window::all() {
@@ -591,6 +650,7 @@ fn run_window_capture(
         return;
     };
 
+    let mut frame_seq: u64 = 0;
     let first_frame = match win.capture_image() {
         Ok(img) => img,
         Err(err) => {
@@ -603,7 +663,7 @@ fn run_window_capture(
     let (out_w, out_h) =
         compute_scaled_dimensions(first_frame.width(), first_frame.height(), max_width);
     if let Some(jpeg) = encode_rgba_image_to_jpeg(&first_frame, max_width, quality) {
-        let _ = frame_tx.send(Some(Arc::new(jpeg)));
+        publish_jpeg_frame(frame_tx, &mut frame_seq, jpeg);
     }
     let _ = ready_tx.send(Ok((out_w, out_h)));
 
@@ -613,7 +673,7 @@ fn run_window_capture(
         if let Ok(img) = win.capture_image()
             && let Some(jpeg) = encode_rgba_image_to_jpeg(&img, max_width, quality)
         {
-            let _ = frame_tx.send(Some(Arc::new(jpeg)));
+            publish_jpeg_frame(frame_tx, &mut frame_seq, jpeg);
         }
         sleep_remaining(started, interval, stop_flag);
     }
@@ -637,12 +697,14 @@ fn compute_scaled_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u
     if width == 0 || height == 0 {
         return (0, 0);
     }
-    if width <= max_width {
-        return (width, height);
-    }
-    let scaled_h = (u64::from(height) * u64::from(max_width) / u64::from(width)).max(1);
-    let out_h = u32::try_from(scaled_h).unwrap_or(height);
-    (max_width, out_h)
+    let (raw_w, raw_h) = if width <= max_width {
+        (width, height)
+    } else {
+        let scaled_h = (u64::from(height) * u64::from(max_width) / u64::from(width)).max(2);
+        (max_width, u32::try_from(scaled_h).unwrap_or(height))
+    };
+    // Ensure even dimensions (>= 2) for YUV420 WebRTC/VideoToolbox hardware encoders.
+    ((raw_w & !1).max(2), (raw_h & !1).max(2))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

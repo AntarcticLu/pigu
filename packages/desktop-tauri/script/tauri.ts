@@ -74,6 +74,34 @@ function verifyDistinctBinaries(desktopBin: string, cliBin: string) {
   }
 }
 
+function resolveLocalMacosSignIdentity(): string | undefined {
+  const configured = process.env.PIGU_MACOS_SIGN_IDENTITY?.trim()
+  if (configured) return configured
+  const found = Bun.spawnSync(["security", "find-identity", "-v", "-p", "codesigning"])
+  if (found.exitCode !== 0) return undefined
+  const stdout = found.stdout.toString()
+  const preferred = ['"Pigu Local Dev"', '"Apple Development:', '"Developer ID Application:']
+  for (const prefix of preferred) {
+    const match = stdout.split("\n").find((line) => line.includes(prefix))
+    const quoted = match?.match(/"([^"]+)"/)?.[1]
+    if (quoted) return quoted
+  }
+  return undefined
+}
+
+function signMacosAppBundle(bundleAppPath: string) {
+  if (process.platform !== "darwin" || !existsSync(bundleAppPath)) return
+  const identity = resolveLocalMacosSignIdentity()
+  if (!identity) return
+  const signed = Bun.spawnSync(
+    ["codesign", "--force", "--deep", "--sign", identity, "--identifier", "ai.pigu.desktop", bundleAppPath],
+    { stdin: "inherit", stdout: "inherit", stderr: "inherit" },
+  )
+  if (signed.exitCode === 0) {
+    console.log(`Signed macOS bundle with "${identity}": ${bundleAppPath}`)
+  }
+}
+
 const mode = process.argv[2] ?? "dev"
 const extra = process.argv.slice(3)
 
@@ -132,6 +160,8 @@ if (mode === "build:fast") {
           : `Add :NSMicrophoneUsageDescription string "${micDesc}"`
       Bun.spawnSync(["/usr/libexec/PlistBuddy", "-c", cmd, bundleInfoPlist])
     }
+    const bundleAppPath = path.join(fastTargetDir, "debug", "bundle", "macos", "Pigu.app")
+    signMacosAppBundle(bundleAppPath)
     console.log(`Updated fast bundle: ${bundleMacosBin}`)
     process.exit(0)
   }
@@ -154,6 +184,9 @@ if (mode === "build:fast") {
 
   const defaultBundles = process.platform === "darwin" ? ["--bundles", "app"] : ["--no-bundle"]
   run(["bunx", "tauri", "build", "--debug", ...defaultBundles, "--config", config, ...filtered])
+  if (process.platform === "darwin") {
+    signMacosAppBundle(path.join(fastTargetDir, "debug", "bundle", "macos", "Pigu.app"))
+  }
   process.exit(0)
 }
 

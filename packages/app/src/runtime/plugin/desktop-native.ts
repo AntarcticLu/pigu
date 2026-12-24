@@ -21,6 +21,7 @@ import type {
   DesktopOverlayOptions,
   DesktopRecording,
   DesktopRecordingBundleInfo,
+  DesktopRecordingFileRead,
   DesktopRecordingFinalized,
   DesktopRecordingSession,
   DesktopRecordingStartOptions,
@@ -49,6 +50,7 @@ const CaptureSourceListSchema = Schema.Array(CaptureSourceSchema)
 const CaptureSessionSchema = Schema.Struct({
   sessionId: Schema.String,
   wsUrl: Schema.String,
+  frameUrl: Schema.optionalKey(Schema.String),
   sourceId: Schema.String,
   width: Schema.Number,
   height: Schema.Number,
@@ -150,9 +152,24 @@ const RecordingBundleInfoSchema = Schema.Struct({
   bundleId: Schema.String,
   bundleDir: Schema.String,
   manifest: Schema.Unknown,
+  files: Schema.optionalKey(Schema.Array(Schema.String)),
 })
 
 const RecordingBundleListSchema = Schema.Array(RecordingBundleInfoSchema)
+
+const RecordingReadFileSchema = Schema.Struct({
+  exists: Schema.Boolean,
+  content: Schema.NullOr(Schema.String),
+  bytes: Schema.Number,
+})
+
+const RecordingOpenFileSchema = Schema.Struct({
+  opened: Schema.Boolean,
+})
+
+const RecordingDeleteBundleSchema = Schema.Struct({
+  deleted: Schema.Boolean,
+})
 
 const SecretBackendSchema = Schema.Literals(["keychain", "dpapi", "secret-service", "local-file"])
 const SecretBackendResponseSchema = Schema.Struct({ backend: SecretBackendSchema })
@@ -231,6 +248,9 @@ const decodeRecordingAppend = Schema.decodeUnknownOption(RecordingAppendSchema)
 const decodeRecordingWrite = Schema.decodeUnknownOption(RecordingWriteSchema)
 const decodeRecordingFinalize = Schema.decodeUnknownOption(RecordingFinalizeSchema)
 const decodeRecordingBundles = Schema.decodeUnknownOption(RecordingBundleListSchema)
+const decodeRecordingReadFile = Schema.decodeUnknownOption(RecordingReadFileSchema)
+const decodeRecordingOpenFile = Schema.decodeUnknownOption(RecordingOpenFileSchema)
+const decodeRecordingDeleteBundle = Schema.decodeUnknownOption(RecordingDeleteBundleSchema)
 const decodeSecretBackend = Schema.decodeUnknownOption(SecretBackendResponseSchema)
 const decodeSecretGet = Schema.decodeUnknownOption(SecretGetSchema)
 const decodeSecretSet = Schema.decodeUnknownOption(SecretSetSchema)
@@ -462,6 +482,14 @@ export function createDesktopNativeCapabilities(
             ipc: "desktop.overlay",
             method: "setIgnoreMouse",
             input: { id: opened.id, ignore },
+          })
+        },
+
+        async setInteractiveRects(rects) {
+          await bridge.call({
+            ipc: "desktop.overlay",
+            method: "setInteractiveRects",
+            input: { id: opened.id, rects },
           })
         },
 
@@ -718,6 +746,37 @@ export function createDesktopNativeCapabilities(
       })
       return Option.getOrElse(decodeRecordingBundles(raw), (): readonly DesktopRecordingBundleInfo[] => [])
     },
+
+    async readBundleFile(options): Promise<DesktopRecordingFileRead> {
+      const raw = await bridge.call({
+        ipc: "desktop.recording",
+        method: "readBundleFile",
+        input: options,
+      })
+      return Option.getOrElse(decodeRecordingReadFile(raw), (): DesktopRecordingFileRead => ({
+        exists: false,
+        content: null,
+        bytes: 0,
+      }))
+    },
+
+    async openBundleFile(options): Promise<boolean> {
+      const raw = await bridge.call({
+        ipc: "desktop.recording",
+        method: "openBundleFile",
+        input: options,
+      })
+      return Option.getOrUndefined(decodeRecordingOpenFile(raw))?.opened ?? false
+    },
+
+    async deleteBundle(options): Promise<boolean> {
+      const raw = await bridge.call({
+        ipc: "desktop.recording",
+        method: "deleteBundle",
+        input: options,
+      })
+      return Option.getOrUndefined(decodeRecordingDeleteBundle(raw))?.deleted ?? false
+    },
   }
 
   const secrets: DesktopSecrets = {
@@ -894,16 +953,33 @@ export function createDesktopPluginInstaller(bridge: Bridge | undefined) {
 }
 
 /**
- * Bridges a native Rust capture WebSocket (streaming binary JPEG frames) onto an offscreen canvas
- * and returns a standard WebRTC-compatible `MediaStream` via `canvas.captureStream(fps)`.
+ * Bridges a native Rust capture stream onto a DOM-mounted canvas and returns a standard
+ * WebRTC-compatible `MediaStream` via `canvas.captureStream(fps)`.
+ *
+ * Uses authenticated loopback HTTP long-polling (`frameUrl`, keep-alive) when available because
+ * macOS WKWebView blocks `ws://127.0.0.1` WebSockets from the `tauri://localhost` custom scheme,
+ * and falls back to `wsUrl` on older hosts.
  */
 function createCanvasCaptureStream(
   session: DesktopCaptureSession,
   stopRemote: () => Promise<void>,
 ): CanvasCaptureHandle {
   const canvas = document.createElement("canvas")
-  canvas.width = Math.max(2, session.width)
-  canvas.height = Math.max(2, session.height)
+  canvas.width = Math.max(2, session.width & ~1)
+  canvas.height = Math.max(2, session.height & ~1)
+  // Keep a 1x1 canvas inside the active viewport so macOS CoreAnimation / Metal never culls it
+  // and `canvas.captureStream(fps)` continuously emits painted frames.
+  canvas.style.position = "fixed"
+  canvas.style.left = "0"
+  canvas.style.top = "0"
+  canvas.style.width = "1px"
+  canvas.style.height = "1px"
+  canvas.style.opacity = "0.01"
+  canvas.style.pointerEvents = "none"
+  canvas.style.zIndex = "0"
+  canvas.setAttribute("aria-hidden", "true")
+  document.body?.appendChild(canvas)
+
   const ctx = canvas.getContext("2d")
   if (ctx) {
     ctx.fillStyle = "#000000"
@@ -911,12 +987,63 @@ function createCanvasCaptureStream(
   }
 
   const stream = canvas.captureStream(session.fps)
-  const ws = new WebSocket(session.wsUrl)
-  ws.binaryType = "blob"
+  const videoTrack = stream.getVideoTracks()[0]
+  const requestFrame = () => {
+    const trackWithRequest = videoTrack as (MediaStreamTrack & { requestFrame?: () => void }) | undefined
+    trackWithRequest?.requestFrame?.()
+  }
 
   let stopped = false
   let decoding = false
+  let bitmapBroken = false
   let latestBlob: Blob | undefined
+  let lastDrawAt = 0
+  let ws: WebSocket | undefined
+  const abortController = new AbortController()
+
+  const drawWithImage = (blob: Blob) =>
+    new Promise<void>((resolve) => {
+      const url = URL.createObjectURL(blob)
+      const img = new Image()
+      img.onload = () => {
+        URL.revokeObjectURL(url)
+        if (!stopped && ctx && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          lastDrawAt = Date.now()
+          requestFrame()
+        }
+        resolve()
+      }
+      img.onerror = () => {
+        URL.revokeObjectURL(url)
+        resolve()
+      }
+      img.src = url
+    })
+
+  const decodeAndDraw = (blob: Blob): Promise<void> => {
+    if (bitmapBroken || typeof createImageBitmap !== "function") {
+      return drawWithImage(blob)
+    }
+    return createImageBitmap(blob).then(
+      (bitmap) => {
+        if (stopped) {
+          bitmap.close()
+          return
+        }
+        if (ctx && bitmap.width > 0 && bitmap.height > 0) {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+          lastDrawAt = Date.now()
+          requestFrame()
+        }
+        bitmap.close()
+      },
+      () => {
+        bitmapBroken = true
+        return drawWithImage(blob)
+      },
+    )
+  }
 
   const renderNext = () => {
     if (stopped || decoding || !latestBlob || !ctx) return
@@ -924,48 +1051,94 @@ function createCanvasCaptureStream(
     latestBlob = undefined
     decoding = true
 
-    void createImageBitmap(next)
-      .then((bitmap) => {
-        if (stopped) {
-          bitmap.close()
-          return
-        }
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-          canvas.width = bitmap.width
-          canvas.height = bitmap.height
-        }
-        ctx.drawImage(bitmap, 0, 0)
-        bitmap.close()
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        decoding = false
-        if (latestBlob && !stopped) renderNext()
-      })
+    void decodeAndDraw(next).finally(() => {
+      decoding = false
+      if (latestBlob && !stopped) renderNext()
+    })
   }
 
-  ws.onmessage = (event) => {
-    if (stopped) return
-    if (event.data instanceof Blob) {
-      latestBlob = event.data
-      renderNext()
+  const runHttpFrameLoop = async (baseFrameUrl: string) => {
+    let lastSeq = 0
+    while (!stopped) {
+      const sep = baseFrameUrl.includes("?") ? "&" : "?"
+      const url = `${baseFrameUrl}${sep}after=${lastSeq}`
+      const res = await fetch(url, {
+        cache: "no-store",
+        signal: abortController.signal,
+      }).catch(() => undefined)
+      if (stopped) return
+      if (!res) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        continue
+      }
+      if (res.status === 404 || res.status === 410) return
+      if (res.status === 204) continue
+      if (!res.ok) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        continue
+      }
+      const seqHeader = Number(res.headers.get("x-frame-seq") ?? "0")
+      if (Number.isFinite(seqHeader) && seqHeader > lastSeq) {
+        lastSeq = seqHeader
+      }
+      const rawBlob = await res.blob().catch(() => undefined)
+      if (!rawBlob || stopped) continue
+      const jpegBlob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: "image/jpeg" })
+      await decodeAndDraw(jpegBlob)
     }
   }
+
+  const startTransport = () => {
+    if (session.frameUrl) {
+      void runHttpFrameLoop(session.frameUrl)
+      return
+    }
+    const socket = new WebSocket(session.wsUrl)
+    socket.binaryType = "arraybuffer"
+    socket.onmessage = (event) => {
+      if (stopped) return
+      if (event.data instanceof ArrayBuffer) {
+        latestBlob = new Blob([event.data], { type: "image/jpeg" })
+        renderNext()
+        return
+      }
+      if (event.data instanceof Blob) {
+        latestBlob = event.data.type ? event.data : new Blob([event.data], { type: "image/jpeg" })
+        renderNext()
+      }
+    }
+    ws = socket
+  }
+  startTransport()
+
+  // Keep WebKit captureStream + WebRTC encoder active when the captured screen is static.
+  const keepaliveTimer = setInterval(() => {
+    if (stopped || !ctx || lastDrawAt === 0) return
+    if (Date.now() - lastDrawAt < 1000) return
+    ctx.save()
+    ctx.globalAlpha = 0.001
+    ctx.fillStyle = "#000000"
+    ctx.fillRect(0, 0, 1, 1)
+    ctx.restore()
+    requestFrame()
+  }, 1000)
 
   const stop = async () => {
     if (stopped) return
     stopped = true
     latestBlob = undefined
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+    clearInterval(keepaliveTimer)
+    abortController.abort()
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       ws.close()
     }
     stream.getTracks().forEach((track) => {
       if (track.readyState !== "ended") track.stop()
     })
+    canvas.remove()
     await stopRemote().catch(() => undefined)
   }
 
-  const videoTrack = stream.getVideoTracks()[0]
   if (videoTrack) {
     const originalStop = videoTrack.stop.bind(videoTrack)
     videoTrack.stop = () => {

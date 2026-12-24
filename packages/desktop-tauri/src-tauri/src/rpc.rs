@@ -802,7 +802,7 @@ pub(crate) async fn desktop_rpc(
                         .await
                 }
                 "desktop.auth" => handle_desktop_auth_call(&app, &state, &method, &input).await,
-                "desktop.recording" => state.recording.handle_call(&method, input),
+                "desktop.recording" => state.recording.handle_call(&app, &method, input),
                 "desktop.badge" => state.badge.handle_call(&app, &method, &input),
                 "desktop.secrets" => state.secrets.handle_call(&method, input).await,
                 "desktop.plugins" => {

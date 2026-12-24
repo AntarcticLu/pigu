@@ -124,6 +124,29 @@ function createMockBridge() {
         }
       }
 
+      if (input.ipc === "desktop.recording" && input.method === "listBundles") {
+        return [
+          {
+            bundleId: "2026-12-23_100-200-300",
+            bundleDir: "/Users/test/PiguMeet/Recordings/2026-12-23_100-200-300",
+            manifest: { roomId: "100-200-300" },
+            files: ["manifest.json", "minutes.md"],
+          },
+        ]
+      }
+
+      if (input.ipc === "desktop.recording" && input.method === "readBundleFile") {
+        return { exists: true, content: "# Minutes", bytes: 9 }
+      }
+
+      if (input.ipc === "desktop.recording" && input.method === "openBundleFile") {
+        return { opened: true }
+      }
+
+      if (input.ipc === "desktop.recording" && input.method === "deleteBundle") {
+        return { deleted: true }
+      }
+
       if (input.ipc === "desktop.secrets" && input.method === "backend") {
         return { backend: "keychain" }
       }
@@ -224,6 +247,10 @@ describe("createDesktopNativeCapabilities", () => {
     expect(receivedSurface).toEqual([{ ready: true }])
 
     expect(await overlay.send({ cmd: "clear" })).toBe(true)
+    await overlay.setInteractiveRects?.([{ x: 100, y: 40, width: 280, height: 40 }])
+    expect(
+      mock.calls.some((c) => c.ipc === "desktop.overlay" && c.method === "setInteractiveRects"),
+    ).toBe(true)
     expect(await surface.send({ cmd: "startCamera" })).toBe(true)
 
     // Unloading the plugin must automatically close still-open overlays and media surfaces.
@@ -286,6 +313,32 @@ describe("createDesktopNativeCapabilities", () => {
     const done = await rec.finalize({ "manifest.json": "{}" })
     expect(done.bundleId).toBe("2026-12-23_100-200-300")
     expect(done.fileSizes["audio.webm"]).toBe(5)
+
+    const bundles = await native.recording!.listBundles({ rootDir: "PiguMeet/Recordings" })
+    expect(bundles[0]!.files).toEqual(["manifest.json", "minutes.md"])
+
+    const minutes = await native.recording!.readBundleFile!({
+      rootDir: "PiguMeet/Recordings",
+      bundleId: "2026-12-23_100-200-300",
+      relativePath: "minutes.md",
+    })
+    expect(minutes.exists).toBe(true)
+    expect(minutes.content).toBe("# Minutes")
+
+    expect(
+      await native.recording!.openBundleFile!({
+        rootDir: "PiguMeet/Recordings",
+        bundleId: "2026-12-23_100-200-300",
+        relativePath: "minutes.html",
+      }),
+    ).toBe(true)
+
+    expect(
+      await native.recording!.deleteBundle!({
+        rootDir: "PiguMeet/Recordings",
+        bundleId: "2026-12-23_100-200-300",
+      }),
+    ).toBe(true)
   })
 
   test("isolates plugin secrets by host pluginId and clears badge on dispose", async () => {
