@@ -131,7 +131,8 @@ export default function Layout(props: ParentProps) {
   })
 
   const peek = createSidebarPeek({
-    available: () => verticalTabs() && !preferences.appearance.sidebarOpen() && !sidebarMotion.present(),
+    // Keep collapsed sidebar closed until explicitly toggled; hover auto-peek overlaps the collapsed toggle button.
+    available: () => false,
     open: preferences.appearance.sidebarOpen,
     aside: () => state.tabsAside,
     panel: () => state.tabsPanel,

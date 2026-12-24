@@ -110,10 +110,23 @@ export type WorkspaceSendHandler = (prompt: string, options?: WorkspaceSendOptio
 
 export type WorkspaceBadgeValue = number | string
 
+/** Resolves a static or reactive workspace label, preferring any runtime `setTitle` override. */
+export function resolveWorkspaceTitle(title: Workspace["title"], override?: string): string {
+  if (override !== undefined) return override
+
+  return typeof title === "function" ? title() : title
+}
+
+/** Resolves an optional static or reactive text field on a workspace contribution. */
+export function resolveWorkspaceText(value: string | (() => string) | undefined): string | undefined {
+  return typeof value === "function" ? value() : value
+}
+
 /** Shared reactive bridge connecting plugin `ctx.workspace` / `ctx.actor` APIs with shell UI. */
 export function createWorkspaceHostState() {
   const [entries, setEntries] = createSignal<readonly PublishedWorkspaceContext[]>([])
   const [badges, setBadges] = createSignal<Readonly<Record<string, WorkspaceBadgeValue>>>({})
+  const [titles, setTitles] = createSignal<Readonly<Record<string, string>>>({})
   const [companionOpen, setCompanionOpen] = createSignal(false)
   const [activeSessionId, setActiveSessionId] = createSignal<string | undefined>(undefined)
   const [localActor, setLocalActor] = createSignal<CurrentActor>(DEFAULT_LOCAL_ACTOR)
@@ -171,6 +184,46 @@ export function createWorkspaceHostState() {
 
   const badgeFor = (plugin: string) => badges()[plugin]
 
+  const setPluginTitle = (plugin: string, title: string | null, workspaceId?: string) => {
+    const key = workspaceId ? workspaceRouteId(plugin, workspaceId) : plugin
+    const cleaned = title === null ? "" : title.trim()
+
+    setTitles((previous) => {
+      if (!cleaned) {
+        if (!(key in previous)) return previous
+        const next = { ...previous }
+        delete next[key]
+
+        return next
+      }
+
+      if (previous[key] === cleaned) return previous
+
+      return { ...previous, [key]: cleaned }
+    })
+  }
+
+  const clearPluginTitles = (plugin: string) => {
+    const prefix = `${plugin}:`
+    setTitles((previous) => {
+      const next: Record<string, string> = {}
+      let changed = false
+
+      for (const [key, value] of Object.entries(previous)) {
+        if (key === plugin || key.startsWith(prefix)) {
+          changed = true
+          continue
+        }
+        next[key] = value
+      }
+
+      return changed ? next : previous
+    })
+  }
+
+  const titleFor = (plugin: string, workspaceId?: string) =>
+    titles()[workspaceId ? workspaceRouteId(plugin, workspaceId) : plugin]
+
   const contextItems = () => entries().map((entry) => entry.item)
 
   const toggleCompanion = (open?: boolean) => {
@@ -191,6 +244,10 @@ export function createWorkspaceHostState() {
     badgeFor,
     setPluginBadge,
     clearPluginBadge,
+    titles,
+    titleFor,
+    setPluginTitle,
+    clearPluginTitles,
     contextItems,
     setPluginContext,
     removeContext,

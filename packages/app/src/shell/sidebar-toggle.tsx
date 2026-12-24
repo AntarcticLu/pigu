@@ -33,7 +33,7 @@ function UnreadBadge(props: { show: boolean; ring: "base" | "deep" }) {
 const macTrafficLightsBaseWidth = 74
 
 // Native buttons stay 14pt while their centers follow renderer zoom.
-// Matches `lib.rs` `LogicalPosition { x: 16.0, y: 28.0 }` -> left X = 16pt, center Y = 26pt.
+// Matches `lib.rs` `LogicalPosition { x: 16.0, y: 26.0 }` -> left X = 16pt, center Y = 26pt.
 export function macVerticalTrafficLights(zoom: number) {
   const x = 23 * zoom - 7
 
@@ -93,8 +93,6 @@ export function SidebarToggle(props: { handoff?: "out" | "in" }) {
     <Tooltip
       class="shrink-0 [app-region:no-drag]"
       placement="bottom"
-      // Held shut while the closed sidebar peeks on hover, where it would cover the peek.
-      forceOpen={!settings.appearance.sidebarOpen() ? false : undefined}
       value={
         <>
           {language.t("command.sidebar.toggle")}

@@ -1,7 +1,10 @@
 import { createMemo, For, lazy, Show, Suspense, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
-import { Tabs } from "@opencode/ui/tabs"
+import { Button } from "@opencode/ui/button"
 import { Icon } from "@opencode/ui/icon"
+import { IconButton } from "@opencode/ui/icon-button"
+import { Tabs } from "@opencode/ui/tabs"
+import { Tooltip } from "@opencode/ui/tooltip"
 import { Panel, type PanelSidebar, type PanelTab, type MountedSession, type SessionScreen } from "@opencode/plugin/gui"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePluginHost } from "./host"
@@ -78,74 +81,115 @@ export function MobileViewTabs(props: {
       : "more",
   )
 
+  const compactSelectable = createMemo(() => [
+    ...props.views.tabs(),
+    ...props.views.menu().filter((entry) => entry.mobile.kind === "menu"),
+  ])
+  const compactDrawers = createMemo(() => props.views.menu().filter((entry) => entry.mobile.kind === "drawer"))
+  const hasCompactViews = () => compactSelectable().length > 0 || compactDrawers().length > 0
+
   let trigger: HTMLButtonElement | undefined
 
   return (
     <div
       class={
         props.compact
-          ? "relative flex shrink-0 items-center [app-region:no-drag]"
+          ? "relative flex shrink-0 items-center gap-1 [app-region:no-drag]"
           : "relative flex shrink-0 items-center before:pointer-events-none before:absolute before:inset-x-0 before:h-px before:bg-v2-border-border-base before:content-['']"
       }
       classList={props.compact ? undefined : { "before:top-0": props.bottom, "before:bottom-0": !props.bottom }}
       data-slot="session-mobile-view-navigation"
     >
-      <Tabs
-        value={tab()}
-        variant={props.compact ? "pill" : "line"}
-        class={props.compact ? "!h-auto !w-auto shrink-0" : "!h-auto min-w-0 flex-1"}
-        data-slot="session-mobile-view-tabs"
-      >
-        <Tabs.List
-          aria-label={language.t("session.view.select")}
-          class={
-            props.compact
-              ? "!h-7 !w-auto !items-center !gap-1 !px-0 !pb-0 before:!hidden"
-              : "!h-9 !gap-0 !px-0 before:!hidden"
-          }
-        >
-          <Tabs.Trigger
-            value="session"
-            class={props.compact ? undefined : "min-w-0 flex-1"}
-            classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
-            onClick={() => props.onSelect("session")}
-          >
-            {language.t("session.tab.session")}
-          </Tabs.Trigger>
-          <For each={props.views.tabs()}>
-            {(entry) => (
-              <Tabs.Trigger
-                value={entry.key}
-                class={props.compact ? undefined : "min-w-0 flex-1"}
-                classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
-                onClick={() => props.onSelect(entry.key)}
+      <Show
+        when={!props.compact}
+        fallback={
+          <div class="flex shrink-0 items-center gap-1" data-slot="session-mobile-view-tabs">
+            <Show when={props.current !== "session"}>
+              <button
+                type="button"
+                data-action="mobile-view-back-session"
+                class="flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base focus-visible:outline-none"
+                onClick={() => props.onSelect("session")}
               >
-                {entry.mobile.title}
-              </Tabs.Trigger>
-            )}
-          </For>
-          <Show when={props.views.menu().length}>
+                <Icon name="arrow-left" size="small" class="shrink-0" />
+                <span>{language.tr("返回", "Back")}</span>
+              </button>
+            </Show>
+            <Show when={hasCompactViews()}>
+              <Tooltip value={language.tr("更多面板", "Panels")} placement="bottom">
+                <IconButton
+                  ref={(element: HTMLButtonElement) => {
+                    trigger = element
+                  }}
+                  type="button"
+                  variant="ghost-muted"
+                  size="large"
+                  icon={<Icon name="layout-right" />}
+                  data-action="mobile-view-more"
+                  aria-label={language.tr("更多面板", "Panels")}
+                  aria-haspopup="dialog"
+                  aria-expanded={store.open}
+                  onClick={() => setStore({ open: true, loaded: true, drawer: undefined })}
+                />
+              </Tooltip>
+            </Show>
+          </div>
+        }
+      >
+        <Tabs
+          value={tab()}
+          variant="line"
+          class="!h-auto min-w-0 flex-1"
+          data-slot="session-mobile-view-tabs"
+        >
+          <Tabs.List
+            aria-label={language.t("session.view.select")}
+            class="!h-9 !gap-0 !px-0 before:!hidden"
+          >
             <Tabs.Trigger
-              value="more"
-              ref={(element: HTMLButtonElement) => {
-                trigger = element
-              }}
-              class={props.compact ? undefined : "min-w-0 flex-1"}
-              classes={{ button: props.compact ? "px-2" : "w-full justify-center" }}
-              aria-haspopup="dialog"
-              aria-expanded={store.open}
-              onClick={() => setStore({ open: true, loaded: true, drawer: undefined })}
+              value="session"
+              class="min-w-0 flex-1"
+              classes={{ button: "w-full justify-center" }}
+              onClick={() => props.onSelect("session")}
             >
-              {language.t("session.tab.more")}
+              {language.t("session.tab.session")}
             </Tabs.Trigger>
-          </Show>
-        </Tabs.List>
-      </Tabs>
+            <For each={props.views.tabs()}>
+              {(entry) => (
+                <Tabs.Trigger
+                  value={entry.key}
+                  class="min-w-0 flex-1"
+                  classes={{ button: "w-full justify-center" }}
+                  onClick={() => props.onSelect(entry.key)}
+                >
+                  {entry.mobile.title}
+                </Tabs.Trigger>
+              )}
+            </For>
+            <Show when={props.views.menu().length}>
+              <Tabs.Trigger
+                value="more"
+                ref={(element: HTMLButtonElement) => {
+                  trigger = element
+                }}
+                class="min-w-0 flex-1"
+                classes={{ button: "w-full justify-center" }}
+                aria-haspopup="dialog"
+                aria-expanded={store.open}
+                onClick={() => setStore({ open: true, loaded: true, drawer: undefined })}
+              >
+                {language.t("session.tab.more")}
+              </Tabs.Trigger>
+            </Show>
+          </Tabs.List>
+        </Tabs>
+      </Show>
       <Show when={store.loaded}>
         <Suspense>
           <MobilePanelDrawer
-            title={drawer()?.mobile.title ?? language.t("common.moreOptions")}
-            hideHeader
+            title={drawer()?.mobile.title ?? (props.compact ? language.tr("面板", "Panels") : language.t("common.moreOptions"))}
+            closeLabel={language.tr("返回对话", "Back")}
+            hideHeader={!props.compact}
             open={store.open}
             onOpenChange={(open) => setStore("open", open)}
             returnFocus={() => trigger}
@@ -156,13 +200,26 @@ export function MobileViewTabs(props: {
               fallback={
                 <div
                   data-slot="session-mobile-view-options"
-                  class="flex flex-col gap-0.5 rounded-[6px] bg-v2-background-bg-base p-0.5 shadow-[var(--v2-elevation-raised)] [[data-color-scheme=dark]_&]:bg-v2-background-bg-layer-01"
+                  class="flex flex-col gap-0.5 rounded-[8px] bg-v2-background-bg-base p-1 shadow-[var(--v2-elevation-raised)] [[data-color-scheme=dark]_&]:bg-v2-background-bg-layer-01"
                 >
-                  <For each={props.views.menu().filter((entry) => entry.mobile.kind === "menu")}>
+                  <Show when={props.compact && props.current !== "session"}>
+                    <button
+                      type="button"
+                      class="flex min-h-11 w-full items-center gap-2 rounded-[6px] py-1 ps-3 pe-2 text-start text-[13px] font-[440] leading-[var(--line-height-base)] text-v2-text-text-base hover:bg-[var(--v2-overlay-simple-overlay-hover)] focus-visible:outline-none focus-visible:bg-[var(--v2-overlay-simple-overlay-hover)]"
+                      onClick={() => {
+                        props.onSelect("session")
+                        setStore("open", false)
+                      }}
+                    >
+                      <Icon name="speech-bubble" class="shrink-0 text-v2-icon-icon-muted" />
+                      <span class="min-w-0 flex-1 truncate">{language.t("session.tab.session")}</span>
+                    </button>
+                  </Show>
+                  <For each={props.compact ? compactSelectable() : props.views.menu().filter((entry) => entry.mobile.kind === "menu")}>
                     {(entry) => (
                       <button
                         type="button"
-                        class="flex min-h-11 w-full items-center gap-2 rounded-[4px] py-1 ps-3 pe-2 text-start text-[13px] font-[440] leading-[var(--line-height-base)] text-v2-text-text-base hover:bg-[var(--v2-overlay-simple-overlay-hover)] focus-visible:outline-none focus-visible:bg-[var(--v2-overlay-simple-overlay-hover)] aria-pressed:bg-[var(--v2-overlay-simple-overlay-pressed)]"
+                        class="flex min-h-11 w-full items-center gap-2 rounded-[6px] py-1 ps-3 pe-2 text-start text-[13px] font-[440] leading-[var(--line-height-base)] text-v2-text-text-base hover:bg-[var(--v2-overlay-simple-overlay-hover)] focus-visible:outline-none focus-visible:bg-[var(--v2-overlay-simple-overlay-hover)] aria-pressed:bg-[var(--v2-overlay-simple-overlay-pressed)]"
                         aria-pressed={props.current === entry.key}
                         onClick={() => {
                           props.onSelect(entry.key)
@@ -179,11 +236,11 @@ export function MobileViewTabs(props: {
                       </button>
                     )}
                   </For>
-                  <For each={props.views.menu().filter((entry) => entry.mobile.kind === "drawer")}>
+                  <For each={compactDrawers()}>
                     {(entry) => (
                       <button
                         type="button"
-                        class="flex min-h-11 w-full items-center gap-2 rounded-[4px] py-1 ps-3 pe-2 text-start text-[13px] font-[440] leading-[var(--line-height-base)] text-v2-text-text-base hover:bg-[var(--v2-overlay-simple-overlay-hover)] focus-visible:outline-none focus-visible:bg-[var(--v2-overlay-simple-overlay-hover)]"
+                        class="flex min-h-11 w-full items-center gap-2 rounded-[6px] py-1 ps-3 pe-2 text-start text-[13px] font-[440] leading-[var(--line-height-base)] text-v2-text-text-base hover:bg-[var(--v2-overlay-simple-overlay-hover)] focus-visible:outline-none focus-visible:bg-[var(--v2-overlay-simple-overlay-hover)]"
                         onClick={() => setStore("drawer", entry.key)}
                       >
                         <Show when={entry.mobile.icon}>
@@ -198,14 +255,30 @@ export function MobileViewTabs(props: {
               }
             >
               {(entry) => (
-                <MobilePanel
-                  entry={entry}
-                  view={props.session}
-                  screen={props.screen}
-                  sidebar={props.sidebar}
-                  visible={store.open}
-                  open={() => props.region.openFor(entry.plugin)}
-                />
+                <div class="flex min-h-0 flex-1 flex-col">
+                  <Show when={props.compact}>
+                    <div class="mb-2 shrink-0">
+                      <Button
+                        variant="ghost"
+                        icon="arrow-left"
+                        class="!justify-start"
+                        onClick={() => setStore("drawer", undefined)}
+                      >
+                        {language.tr("面板列表", "Panels")}
+                      </Button>
+                    </div>
+                  </Show>
+                  <div class="flex min-h-0 flex-1 flex-col">
+                    <MobilePanel
+                      entry={entry}
+                      view={props.session}
+                      screen={props.screen}
+                      sidebar={props.sidebar}
+                      visible={store.open}
+                      open={() => props.region.openFor(entry.plugin)}
+                    />
+                  </div>
+                </div>
               )}
             </Show>
           </MobilePanelDrawer>

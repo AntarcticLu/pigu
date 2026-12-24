@@ -28,7 +28,7 @@ import { tabKey, useTabs } from "@/shell/tabs/tabs"
 import type { ComposerState } from "@/composer/persistence"
 import "./titlebar.css"
 import { MobileDrawer, MobileDrawerContent, MobileDrawerLabel, MobileDrawerTrigger } from "@/shell/mobile-drawer"
-import { mobileHeaderPickerSlot } from "@/shell/mobile-header-slot"
+import { mobileHeaderPickerSlot, setMobileHeaderActionsSlot } from "@/shell/mobile-header-slot"
 import { displayName } from "@opencode/ui/project-avatar"
 import { sessionTabTitle } from "./tab-title"
 import { SessionTabAvatarView } from "@/shell/layout/session-tab-avatar"
@@ -38,7 +38,6 @@ import { RecentlyClosedTabsMenu } from "./recently-closed-tabs-menu"
 import { useSettingsDialog } from "@/settings/command"
 import { TitlebarItems, useTitlebarItems } from "@/runtime/plugin/titlebar-items"
 import { createRouteTabSync } from "./route-sync"
-import { AccountCenter } from "./account-center"
 import { SidebarAppSwitcher, useActiveWorkspaceSidebar, WorkspaceSidebarView } from "./app-switcher"
 
 export const newTabCommand = { id: "tab.new", keybind: "mod+t,mod+n" }
@@ -51,6 +50,8 @@ export const goBackCommand = { id: "common.goBack", keybind: "mod+[" }
 export const goForwardCommand = { id: "common.goForward", keybind: "mod+]" }
 
 const titlebarHeight = 36
+
+const macCompactTitlebarHeight = 44 // 8px top inset + 36px content row -> 26pt center Y matching traffic lights.
 
 const windowsTitlebarHeight = 44 // Includes the content inset; matches the native Windows overlay.
 
@@ -90,7 +91,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
   const titlebarZoom = () => (windows() ? Math.max(zoom(), minTitlebarZoom) : zoom())
 
   const minHeight = () => {
-    if (mac()) return `${titlebarHeight / zoom()}px`
+    if (mac()) return `${(!bottom() ? macCompactTitlebarHeight : titlebarHeight) / zoom()}px`
 
     if (windows()) return `env(titlebar-area-height, ${windowsTitlebarHeight / Math.min(titlebarZoom(), 1)}px)`
 
@@ -198,7 +199,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
       data-slot="titlebar-v2"
       hidden={hideVerticalTitlebar()}
       classList={{
-        "shrink-0 relative flex flex-row h-9 bg-v2-background-bg-deep overflow-visible": true,
+        "shrink-0 relative flex flex-row bg-v2-background-bg-deep overflow-visible": true,
+        "h-11": mac() && !bottom(),
+        "h-9": !mac() || bottom(),
         "order-last": bottom(),
       }}
       style={{
@@ -551,6 +554,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
             })
 
             const currentProjectLabel = createMemo(() => {
+              if (activeWorkspaceSidebar()) return
               const project = currentProject()
 
               if (project) return displayName(project)
@@ -562,6 +566,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
             const mobilePickerPortaled = createMemo(() => (mobile() ? mobileHeaderPickerSlot() : undefined))
 
             const currentTitle = () => {
+              const workspace = activeWorkspaceSidebar()
+
+              if (workspace) return workspace.title
               const tab = currentTab()
 
               if (!tab) return language.t("home.title")
@@ -588,7 +595,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 classList={{
                   "max-w-full shrink": inSessionBar,
                   "flex-1": !inSessionBar && !desktopCompact(),
-                  "max-w-[calc(100%-108px)] shrink": !inSessionBar && desktopCompact(),
+                  "max-w-[calc(100%-88px)] shrink": !inSessionBar && desktopCompact(),
                 }}
                 aria-label={language.t("titlebar.tabs")}
               >
@@ -696,7 +703,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                         openSettings()
                       }}
                     >
-                      <Show when={mobilePickerPortaled()} keyed fallback={mobileTabsTrigger(false)}>
+                      <Show when={!desktopCompact() && mobilePickerPortaled()} keyed fallback={mobileTabsTrigger(false)}>
                         {(slot) => <Portal mount={slot}>{mobileTabsTrigger(true)}</Portal>}
                       </Show>
                       <MobileDrawerContent>
@@ -706,76 +713,120 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                           data-organized={settings.general.sidebarOrganize() === "projects" ? "" : undefined}
                           data-corvu-no-drag
                         >
-                          <div class="flex shrink-0 items-center gap-1 border-b border-v2-border-border-muted pb-2">
-                            <button
-                              type="button"
-                              data-action="mobile-tabs-new-session"
-                              class="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-base hover:bg-v2-background-bg-layer-02 focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
-                              onClick={() => {
-                                openNewTab()
-                                setMobileTabs("open", false)
-                              }}
+                          <Show when={desktopCompact()}>
+                            <div
+                              class="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-v2-border-border-muted pe-3 pt-2"
+                              classList={{ "ps-[84px]": macTrafficLights(), "ps-3": !macTrafficLights() }}
+                              data-tauri-drag-region
                             >
-                              <Icon name="plus" size="small" />
-                              <span class="truncate">{language.t("command.session.new")}</span>
-                            </button>
-                            <button
-                              type="button"
-                              data-action="mobile-tabs-search"
-                              class="flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
-                              onClick={() => {
-                                setMobileTabs("open", false)
-                                command.trigger("sessions.search")
-                              }}
-                            >
-                              <Icon name="magnifying-glass" size="small" />
-                              <span class="truncate">{language.tr("搜索", "Search")}</span>
-                            </button>
-                          </div>
-                          <div data-slot="mobile-tabs-drawer-list">
-                            <Show
-                              when={settings.general.sidebarOrganize() === "projects"}
-                              fallback={
-                                <TitlebarTabStrip
-                                  orientation="vertical"
-                                  tabs={tabsStore}
-                                  currentTab={currentTab()}
-                                  onNavigate={(tab) => {
-                                    tabs.select(tab)
-                                    setMobileTabs("open", false)
-                                  }}
-                                  onClose={(tab) => {
-                                    const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
-
-                                    if (index !== -1) tabsStoreActions.closeTab(index)
-                                  }}
-                                  onCloseTabs={(items, keep) => tabsStoreActions.closeTabs(items.map(tabKey), keep)}
-                                  onReorder={(keys) => tabsStoreActions.reorder(keys)}
-                                />
-                              }
-                            >
-                              <SidebarOrganized
-                                currentTab={currentTab()}
-                                onSelectSession={() => setMobileTabs("open", false)}
-                              >
-                                {(highlightActive) =>
-                                  verticalTabStrip(highlightActive, () => setMobileTabs("open", false))
-                                }
-                              </SidebarOrganized>
-                            </Show>
-                          </div>
-                          <div class="flex shrink-0 flex-col gap-1 border-t border-v2-border-border-muted pt-2">
-                            <div class="flex items-center gap-1">
+                              <div class="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
                               <button
                                 type="button"
-                                data-action="mobile-tabs-settings"
-                                class="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
-                                onClick={() => setMobileTabs({ open: false, settings: true })}
+                                data-action="mobile-tabs-close"
+                                class="flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base focus-visible:outline-none [app-region:no-drag]"
+                                onClick={() => setMobileTabs("open", false)}
                               >
-                                <Icon name="settings-gear" size="small" />
-                                {language.t("sidebar.settings")}
+                                <Icon name="arrow-left" size="small" />
+                                <span>{language.tr("返回", "Back")}</span>
                               </button>
                             </div>
+                          </Show>
+                          <div
+                            class="flex min-h-0 flex-1 flex-col gap-2"
+                            classList={{ "px-3 pb-3": desktopCompact() }}
+                          >
+                            <div class="flex shrink-0 flex-col gap-1 border-b border-v2-border-border-muted pb-2">
+                              <SidebarAppSwitcher onSelect={() => setMobileTabs("open", false)} />
+                              <div class="flex items-center gap-1 pt-1">
+                                <button
+                                  type="button"
+                                  data-action="mobile-tabs-new-session"
+                                  class="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-base hover:bg-v2-background-bg-layer-02 focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
+                                  onClick={() => {
+                                    openNewTab()
+                                    setMobileTabs("open", false)
+                                  }}
+                                >
+                                  <Icon name="plus" size="small" />
+                                  <span class="truncate">{language.t("command.session.new")}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-action="mobile-tabs-search"
+                                  class="flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
+                                  onClick={() => {
+                                    setMobileTabs("open", false)
+                                    command.trigger("sessions.search")
+                                  }}
+                                >
+                                  <Icon name="magnifying-glass" size="small" />
+                                  <span class="truncate">{language.tr("搜索", "Search")}</span>
+                                </button>
+                              </div>
+                            </div>
+                            <div data-slot="mobile-tabs-drawer-list">
+                              <Show
+                                when={activeWorkspaceSidebar()}
+                                keyed
+                                fallback={
+                                  <Show
+                                    when={settings.general.sidebarOrganize() === "projects"}
+                                    fallback={
+                                      <TitlebarTabStrip
+                                        orientation="vertical"
+                                        tabs={tabsStore}
+                                        currentTab={currentTab()}
+                                        onNavigate={(tab) => {
+                                          tabs.select(tab)
+                                          setMobileTabs("open", false)
+                                        }}
+                                        onClose={(tab) => {
+                                          const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
+
+                                          if (index !== -1) tabsStoreActions.closeTab(index)
+                                        }}
+                                        onCloseTabs={(items, keep) => tabsStoreActions.closeTabs(items.map(tabKey), keep)}
+                                        onReorder={(keys) => tabsStoreActions.reorder(keys)}
+                                      />
+                                    }
+                                  >
+                                    <SidebarOrganized
+                                      currentTab={currentTab()}
+                                      onSelectSession={() => setMobileTabs("open", false)}
+                                    >
+                                      {(highlightActive) =>
+                                        verticalTabStrip(highlightActive, () => setMobileTabs("open", false))
+                                      }
+                                    </SidebarOrganized>
+                                  </Show>
+                                }
+                              >
+                                {(sidebar) => (
+                                  <WorkspaceSidebarView
+                                    plugin={sidebar.plugin}
+                                    routeId={sidebar.routeId}
+                                    subpath={sidebar.subpath}
+                                    renderSidebar={sidebar.renderSidebar}
+                                    onNavigate={() => setMobileTabs("open", false)}
+                                  />
+                                )}
+                              </Show>
+                            </div>
+                            <Show when={!desktopCompact()}>
+                              <div class="flex shrink-0 flex-col gap-1 border-t border-v2-border-border-muted pt-2">
+                                <div class="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    data-action="mobile-tabs-settings"
+                                    class="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 focus-visible:outline-none focus-visible:bg-v2-background-bg-layer-02"
+                                    onClick={() => setMobileTabs({ open: false, settings: true })}
+                                  >
+                                    <Icon name="settings-gear" size="small" />
+                                    {language.t("sidebar.settings")}
+                                  </button>
+                                </div>
+                              </div>
+                            </Show>
                           </div>
                         </div>
                       </MobileDrawerContent>
@@ -826,7 +877,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                   together on the right (`SidebarToggle` remains `:last-child` for peek CSS). */}
                               <div
                                 data-slot="sidebar-header"
-                                class="mb-1.5 flex h-9 w-full shrink-0 items-center gap-0.5"
+                                class="mb-1 flex h-9 w-full shrink-0 items-center gap-0.5"
                                 style={{
                                   "min-height": macVerticalTabs()
                                     ? `${macTrafficLightsTopClearance / zoom()}px`
@@ -888,7 +939,6 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                 <TitlebarItems items={titlebarItems} vertical />
                               </div>
                             </Show>
-                            <AccountCenter />
                           </Portal>
                         )}
                       </Show>
@@ -896,12 +946,19 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                   </Show>
                 </Show>
                 <Show when={!mobile() || desktopCompact() || !!mobilePickerPortaled()}>
-                  <div data-slot="titlebar-drag-spacer" class="min-w-6 flex-1 self-stretch" />
+                  <div data-slot="titlebar-drag-spacer" class="min-w-3 flex-1 self-stretch" />
                 </Show>
                 <Show when={desktopCompact()}>
                   <div class="flex shrink-0 items-center gap-0.5 [app-region:no-drag]">
-                    {searchButton()}
                     {homeButton()}
+                    <div
+                      ref={(el) => {
+                        setMobileHeaderActionsSlot(el)
+                        onCleanup(() => setMobileHeaderActionsSlot((current) => (current === el ? undefined : current)))
+                      }}
+                      data-slot="titlebar-mobile-actions"
+                      class="flex shrink-0 items-center gap-0.5"
+                    />
                   </div>
                 </Show>
                 <Show when={!props.verticalTabs}>

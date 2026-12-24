@@ -2234,16 +2234,13 @@
   color: var(--v2-icon-icon-muted);
 }
 
-.settings-extensions-tabs[data-component="tabs-v2"][data-variant="pill"] > [data-slot="tabs-v2-list"] {
-  width: min(280px, 100%);
-}
-
-.settings-subtabs[data-component="tabs-v2"][data-variant="pill"] > [data-slot="tabs-v2-list"] {
+.settings-subtabs[data-component="tabs-v2"][data-variant="pill"] [data-slot="tabs-v2-list"] {
   padding-inline: 0 !important;
+  width: auto;
 }
 
 .settings-subtabs > [data-slot="tabs-v2-content"] {
-  padding-top: 24px;
+  padding-top: 16px;
 }
 
 .settings-extension-row {
@@ -2333,18 +2330,18 @@
   color: var(--v2-text-text-accent-hover) !important;
 }
 
-.settings-subtabs[data-component="tabs-v2"][data-variant="pill"] > [data-slot="tabs-v2-list"]::before {
+.settings-subtabs[data-component="tabs-v2"][data-variant="pill"] [data-slot="tabs-v2-list"]::before {
   display: none;
 }
 
 .settings-subtabs[data-component="tabs-v2"][data-variant="pill"]
-  > [data-slot="tabs-v2-list"]
+  [data-slot="tabs-v2-list"]
   [data-slot="tabs-v2-trigger-wrapper"] {
   border-radius: 6px;
 }
 
 .settings-subtabs[data-component="tabs-v2"][data-variant="pill"]
-  > [data-slot="tabs-v2-list"]
+  [data-slot="tabs-v2-list"]
   [data-slot="tabs-v2-trigger"] {
   padding-inline: 8px;
 }

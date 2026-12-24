@@ -1,7 +1,7 @@
 // Type-level contract of the registries, checked by `bun typecheck`. Nothing imports this file. Each `@ts-expect-error`
 // fails the typecheck if its line stops being an error.
 import { Plugin } from "./index.js"
-import { CodeBlock, CodeBlockAction, MenuItem, Theme, TitlebarItem } from "./index.js"
+import { CodeBlock, CodeBlockAction, MenuItem, Theme, TitlebarItem, Workspace } from "./index.js"
 
 const Fixture = Plugin.define({})
 
@@ -75,4 +75,17 @@ export const themes: Plugin.Setup<typeof Fixture> = (ctx) => {
 
   // @ts-expect-error a variant starts from seeds or a palette, not both
   ctx.add(Theme, { ...file, light: { palette, seeds } })
+}
+
+export const workspaces: Plugin.Setup<typeof Fixture> = (ctx) => {
+  ctx.add(Workspace, { id: "main", title: "Static", renderMain: () => null })
+  ctx.add(Workspace, {
+    id: "profile",
+    title: () => "Dynamic User",
+    description: () => "Account tab",
+    renderMain: () => null,
+  })
+  ctx.workspace.setTitle("Renamed")
+  ctx.workspace.setTitle("Renamed Profile", "profile")
+  ctx.workspace.setTitle(null)
 }

@@ -12,6 +12,7 @@ type DrawerView = { title: string; content: JSX.Element; trigger: HTMLElement }
 export function MobilePanelDrawer(
   props: ParentProps<{
     title: string
+    closeLabel?: string
     hideHeader?: boolean
     open: boolean
     onOpenChange: (open: boolean) => void
@@ -23,6 +24,7 @@ export function MobilePanelDrawer(
 ) {
   const language = useLanguage()
   const platform = usePlatform()
+  const macDesktop = () => platform.platform === "desktop" && platform.os === "macos" && !platform.windowFullscreen?.()
   const [store, setStore] = createStore<{ view?: DrawerView }>({})
   createEffect(
     on(
@@ -62,20 +64,28 @@ export function MobilePanelDrawer(
               when={!props.hideHeader}
               fallback={<MobileDrawerLabel class="sr-only">{store.view?.title ?? props.title}</MobileDrawerLabel>}
             >
-              <div data-slot="mobile-panel-header">
+              <div
+                data-slot="mobile-panel-header"
+                data-mac={macDesktop() ? "" : undefined}
+                data-tauri-drag-region={platform.platform === "desktop" ? "" : undefined}
+              >
                 <MobileDrawerLabel>{store.view?.title ?? props.title}</MobileDrawerLabel>
                 <MobileDrawerClose
                   as={Button}
                   variant="ghost"
+                  icon="arrow-left"
                   data-slot="mobile-panel-close"
-                  aria-label={language.t("common.close")}
+                  class="[app-region:no-drag]"
+                  aria-label={props.closeLabel ?? language.t("common.close")}
                 >
-                  {language.t("common.close")}
+                  {props.closeLabel ?? language.tr("返回", "Back")}
                 </MobileDrawerClose>
               </div>
             </Show>
             <div data-slot="mobile-panel-content">
-              <div hidden={!!store.view}>{props.children}</div>
+              <div class="flex min-h-0 flex-1 flex-col" hidden={!!store.view}>
+                {props.children}
+              </div>
               <Show when={store.view}>
                 {(view) => (
                   <>

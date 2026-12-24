@@ -132,6 +132,7 @@ const workspaceApi: WorkspaceApi = {
   companionOpen: () => false,
   toggleCompanion() {},
   setBadge() {},
+  setTitle() {},
 }
 
 const actorApi: ActorApi = {

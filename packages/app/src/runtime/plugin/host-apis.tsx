@@ -393,6 +393,7 @@ export function createHostApis() {
       register(() => {
         workspaceHost.clearPluginContext(plugin)
         workspaceHost.clearPluginBadge(plugin)
+        workspaceHost.clearPluginTitles(plugin)
         void platform.plugins
           ?.call({ ipc: "desktop.badge", method: "clear", input: { source: plugin } })
           .catch(() => undefined)
@@ -427,6 +428,9 @@ export function createHostApis() {
           void platform.plugins
             .call({ ipc: "desktop.badge", method: "set", input: { source: plugin, count: numericCount } })
             .catch(() => undefined)
+        },
+        setTitle: (title, workspaceId) => {
+          workspaceHost.setPluginTitle(plugin, title, workspaceId)
         },
       }
     },
@@ -1603,6 +1607,7 @@ export function createPluginAttachment(apis: HostApis) {
       openChat,
       sendToChat: sendWorkspacePrompt,
       badge: apis.workspaceHost.badgeFor,
+      title: apis.workspaceHost.titleFor,
       context: apis.workspaceHost.contextItems,
       removeContext: apis.workspaceHost.removeContext,
       companionOpen: apis.workspaceHost.companionOpen,
@@ -1611,7 +1616,7 @@ export function createPluginAttachment(apis: HostApis) {
       setActiveSessionId: apis.workspaceHost.setActiveSessionId,
       registerSendHandler: apis.workspaceHost.registerSendHandler,
     },
-    /** Unified Account & Space Center state shared across sidebar footer and plugins. */
+    /** Shared identity & token state across plugins. */
     actor: {
       current: currentActor,
       providers: actorProviders,

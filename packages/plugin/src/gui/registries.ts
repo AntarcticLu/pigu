@@ -1119,12 +1119,15 @@ export interface Workspace {
    * any other id resolves to `/workspace/<plugin>:<id>`.
    */
   readonly id: string
-  /** Label shown in the top-left App Switcher and workspace header. */
-  readonly title: string
+  /**
+   * Label shown in the top-left App Switcher and workspace header. Accepts either a static string or a reactive
+   * getter so plugins can dynamically reflect live state (such as a signed-in username or active context).
+   */
+  readonly title: string | (() => string)
   /** Optional icon from the app's icon catalog. Defaults to `"workspace"`. */
   readonly icon?: IconName
-  /** Optional short description shown in tooltips. */
-  readonly description?: string
+  /** Optional short description shown in tooltips. Accepts either a static string or a reactive getter. */
+  readonly description?: string | (() => string)
   /** Optional badge text shown beside the title in the switcher. */
   readonly badge?: string
   /** Ascending sort order in the switcher. Defaults to 0. */
@@ -1134,8 +1137,8 @@ export interface Workspace {
   /** Whether to show the bottom Floating AI Composer Bar while the Companion AI pane is collapsed. Defaults to true. */
   readonly floatingAiBar?: boolean
   /**
-   * Optional shared `AuthProvider.id` associated with this workspace (for example `"pigutoken"`). Lets multiple
-   * plugins reuse one bottom-left Account Center entry instead of registering duplicate sign-in providers.
+   * Optional shared `AuthProvider.id` associated with this workspace (for example `"acme-sso"`). Lets multiple
+   * plugins reuse one silent cross-plugin sign-in provider via `ctx.actor`.
    */
   readonly authProvider?: string
   /**
@@ -1219,13 +1222,13 @@ export interface InlineCard {
 }
 
 /**
- * A pluggable identity and space provider surfaced in the bottom-left Unified Account Center. Raw tokens must remain
+ * A headless pluggable identity and space provider shared across plugins via `ctx.actor`. Raw tokens must remain
  * inside native/server storage; only sanitized `CurrentActor` data is returned here.
  */
 export interface AuthProvider {
   /** Unique provider identifier (e.g. `"oidc"`, `"acme-sso"`). `"local"` is reserved for the built-in offline mode. */
   readonly id: string
-  /** Display title in the Account Center popover. */
+  /** Human-readable provider title. */
   readonly title: string
   /** Optional icon from the app's icon catalog. */
   readonly icon?: IconName

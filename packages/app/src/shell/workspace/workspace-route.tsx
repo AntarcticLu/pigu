@@ -1,16 +1,20 @@
 import { createEffect, createMemo, createSignal, Show } from "solid-js"
+import { Portal } from "solid-js/web"
 import { useParams } from "@solidjs/router"
 import { createMediaQuery } from "@solid-primitives/media"
 import type { WorkspaceContextItem, WorkspaceProps } from "@opencode/plugin/gui"
 import { Button } from "@opencode/ui/button"
 import { Icon } from "@opencode/ui/icon"
+import { IconButton } from "@opencode/ui/icon-button"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
 import { Tooltip } from "@opencode/ui/tooltip"
 import { useLanguage } from "@/runtime/i18n/language"
+import { usePlatform } from "@/runtime/platform/platform"
 import { usePluginAttachment } from "@/runtime/plugin/host-apis"
 import { Contribution } from "@/runtime/plugin/render"
-import { resolveWorkspaceItem } from "@/runtime/plugin/workspace-host"
+import { resolveWorkspaceItem, resolveWorkspaceTitle } from "@/runtime/plugin/workspace-host"
 import { SessionPanelFrame, SessionRouteFrame } from "@/session/session-frame"
+import { mobileHeaderActionsSlot } from "@/shell/mobile-header-slot"
 import { setPanelResizing } from "@/shell/panel-motion"
 import { CollapsedSidebarToggleSpace } from "@/shell/sidebar-toggle"
 import { CompanionChatPane } from "./companion-chat-pane"
@@ -19,8 +23,11 @@ import { FloatingAiBar } from "./floating-ai-bar"
 export function WorkspaceRoute() {
   const params = useParams<{ workspaceId: string; subpath?: string }>()
   const language = useLanguage()
+  const platform = usePlatform()
   const attachment = usePluginAttachment()
   const wide = createMediaQuery("(min-width: 1024px)")
+  const mobile = createMediaQuery("(max-width: 767px)")
+  const desktopCompact = () => platform.platform === "desktop" && mobile()
   const [companionWidth, setCompanionWidth] = createSignal(400)
 
   const workspaceId = () => decodeURIComponent(params.workspaceId ?? "")
@@ -98,84 +105,127 @@ export function WorkspaceRoute() {
 
           const showTitle = () => match.item.value.showTitle !== false
           const showFloatingBar = () => match.item.value.floatingAiBar !== false
+          const title = () =>
+            resolveWorkspaceTitle(match.item.value.title, attachment.workspace.title(match.item.plugin, match.item.value.id))
+
+          const companionToggle = (compact: boolean) => (
+            <Tooltip
+              value={
+                companionOpen()
+                  ? language.tr("收起 AI 协同栏", "Collapse AI Companion")
+                  : language.tr("打开 AI 协同栏", "Open AI Companion")
+              }
+              placement="bottom"
+            >
+              <Show
+                when={compact}
+                fallback={
+                  <button
+                    type="button"
+                    data-action="toggle-workspace-companion"
+                    data-state={companionOpen() ? "pressed" : undefined}
+                    aria-label={
+                      companionOpen()
+                        ? language.tr("收起 AI 协同栏", "Collapse AI Companion")
+                        : language.tr("打开 AI 协同栏", "Open AI Companion")
+                    }
+                    class="flex size-7 items-center justify-center rounded-[7px] text-v2-icon-icon-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base data-[state=pressed]:bg-v2-background-bg-layer-02 data-[state=pressed]:text-v2-text-text-base"
+                    onClick={() => attachment.workspace.toggleCompanion()}
+                  >
+                    <Icon name="layout-right" size="small" />
+                  </button>
+                }
+              >
+                <IconButton
+                  type="button"
+                  variant="ghost-muted"
+                  size="large"
+                  icon={<Icon name="layout-right" />}
+                  data-action="toggle-workspace-companion"
+                  data-state={companionOpen() ? "pressed" : undefined}
+                  aria-label={
+                    companionOpen()
+                      ? language.tr("收起 AI 协同栏", "Collapse AI Companion")
+                      : language.tr("打开 AI 协同栏", "Open AI Companion")
+                  }
+                  onClick={() => attachment.workspace.toggleCompanion()}
+                />
+              </Show>
+            </Tooltip>
+          )
 
           return (
             <div class="relative flex min-h-0 flex-1 flex-row gap-2">
+              <Show when={desktopCompact() && mobileHeaderActionsSlot()} keyed>
+                {(slot) => <Portal mount={slot}>{companionToggle(true)}</Portal>}
+              </Show>
               {/* Primary full-width Workspace canvas */}
               <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
                 <SessionPanelFrame raised>
-                  <div
-                    class="flex h-12 shrink-0 items-center justify-between gap-2 ps-2.5 pe-3.5"
-                    classList={{ "border-b border-v2-border-border-muted": showTitle() }}
-                    data-tauri-drag-region
-                  >
-                    <div class="flex min-w-0 flex-1 items-center gap-2" data-tauri-drag-region>
-                      <CollapsedSidebarToggleSpace />
-                      <Show
-                        when={match.item.value.renderHeader}
-                        keyed
-                        fallback={
-                          <Show when={showTitle()}>
-                            <Icon
-                              name={match.item.value.icon ?? "workspace"}
-                              size="small"
-                              class="shrink-0 text-v2-icon-icon-muted"
-                            />
-                            <span class="truncate text-[13px] font-medium text-v2-text-text-base">
-                              {match.item.value.title}
-                            </span>
-                            <Show when={subpath()}>
-                              {(segment) => (
-                                <>
-                                  <span class="text-v2-text-text-faint">/</span>
-                                  <span class="truncate text-[12px] text-v2-text-text-muted">{segment()}</span>
-                                </>
-                              )}
-                            </Show>
-                          </Show>
-                        }
-                      >
+                  <Show
+                    when={!desktopCompact()}
+                    fallback={
+                      <Show when={match.item.value.renderHeader} keyed>
                         {(renderHeader) => (
-                          <div class="flex min-w-0 flex-1 items-center" data-tauri-drag-region>
+                          <div
+                            class="flex h-11 shrink-0 items-center gap-2 border-b border-v2-border-border-muted px-3 empty:hidden"
+                            data-tauri-drag-region
+                          >
                             <Contribution plugin={match.item.plugin}>{() => renderHeader(workspaceProps)}</Contribution>
                           </div>
                         )}
                       </Show>
-                    </div>
-                    <div class="flex shrink-0 items-center gap-1.5" data-no-drag="true">
-                      <Show when={showTitle() && attachment.workspace.context().length > 0}>
-                        <span class="rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
-                          {language.tr(
-                            `${attachment.workspace.context().length} 项上下文`,
-                            `${attachment.workspace.context().length} context`,
-                          )}
-                        </span>
-                      </Show>
-                      <Tooltip
-                        value={
-                          companionOpen()
-                            ? language.tr("收起 AI 协同栏", "Collapse AI Companion")
-                            : language.tr("打开 AI 协同栏", "Open AI Companion")
-                        }
-                        placement="bottom"
-                      >
-                        <button
-                          type="button"
-                          data-action="toggle-workspace-companion"
-                          data-state={companionOpen() ? "pressed" : undefined}
-                          aria-label={
-                            companionOpen()
-                              ? language.tr("收起 AI 协同栏", "Collapse AI Companion")
-                              : language.tr("打开 AI 协同栏", "Open AI Companion")
+                    }
+                  >
+                    <div
+                      class="flex h-12 shrink-0 items-center justify-between gap-2 ps-2.5 pe-3.5"
+                      classList={{ "border-b border-v2-border-border-muted": showTitle() }}
+                      data-tauri-drag-region
+                    >
+                      <div class="flex min-w-0 flex-1 items-center gap-2" data-tauri-drag-region>
+                        <CollapsedSidebarToggleSpace />
+                        <Show
+                          when={match.item.value.renderHeader}
+                          keyed
+                          fallback={
+                            <Show when={showTitle()}>
+                              <Icon
+                                name={match.item.value.icon ?? "workspace"}
+                                size="small"
+                                class="shrink-0 text-v2-icon-icon-muted"
+                              />
+                              <span class="truncate text-[13px] font-medium text-v2-text-text-base">{title()}</span>
+                              <Show when={subpath()}>
+                                {(segment) => (
+                                  <>
+                                    <span class="text-v2-text-text-faint">/</span>
+                                    <span class="truncate text-[12px] text-v2-text-text-muted">{segment()}</span>
+                                  </>
+                                )}
+                              </Show>
+                            </Show>
                           }
-                          class="flex size-7 items-center justify-center rounded-[7px] text-v2-icon-icon-muted transition-colors hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base data-[state=pressed]:bg-v2-background-bg-layer-02 data-[state=pressed]:text-v2-text-text-base"
-                          onClick={() => attachment.workspace.toggleCompanion()}
                         >
-                          <Icon name="layout-right" size="small" />
-                        </button>
-                      </Tooltip>
+                          {(renderHeader) => (
+                            <div class="flex min-w-0 flex-1 items-center" data-tauri-drag-region>
+                              <Contribution plugin={match.item.plugin}>{() => renderHeader(workspaceProps)}</Contribution>
+                            </div>
+                          )}
+                        </Show>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1.5" data-no-drag="true">
+                        <Show when={showTitle() && attachment.workspace.context().length > 0}>
+                          <span class="rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-02 px-2 py-0.5 text-[11px] text-v2-text-text-muted">
+                            {language.tr(
+                              `${attachment.workspace.context().length} 项上下文`,
+                              `${attachment.workspace.context().length} context`,
+                            )}
+                          </span>
+                        </Show>
+                        {companionToggle(false)}
+                      </div>
                     </div>
-                  </div>
+                  </Show>
 
                   <div
                     data-slot="workspace-main-canvas"
@@ -191,7 +241,7 @@ export function WorkspaceRoute() {
                 {/* Bottom Floating AI Bar when enabled and third pane is collapsed */}
                 <Show when={showFloatingBar() && !companionOpen()}>
                   <FloatingAiBar
-                    workspaceTitle={match.item.value.title}
+                    workspaceTitle={title()}
                     contextItems={attachment.workspace.context()}
                     onRemoveContext={(id) => attachment.workspace.removeContext(id)}
                     onOpenContext={handleOpenContext}
@@ -217,7 +267,7 @@ export function WorkspaceRoute() {
                     onDraggingChange={setPanelResizing}
                   />
                   <CompanionChatPane
-                    workspaceTitle={match.item.value.title}
+                    workspaceTitle={title()}
                     workspaceId={match.routeId}
                     onClose={() => attachment.workspace.toggleCompanion(false)}
                     onOpenContext={handleOpenContext}
@@ -226,23 +276,20 @@ export function WorkspaceRoute() {
                 </div>
               </Show>
 
-              {/* Narrow screens (< 1024px): slide-over companion drawer so the Workspace stays full-width */}
+              {/* Narrow screens (< 1024px): full-screen companion view instead of a floating mini popup */}
               <Show when={companionOpen() && !wide()}>
                 <div
-                  class="fixed inset-0 z-40 flex justify-end bg-black/30 backdrop-blur-[1px]"
-                  onClick={(event) => {
-                    if (event.target === event.currentTarget) attachment.workspace.toggleCompanion(false)
-                  }}
+                  data-slot="workspace-companion-fullscreen"
+                  class="fixed inset-0 z-50 flex flex-col bg-v2-background-bg-deep"
                 >
-                  <div class="flex h-full w-[min(420px,92vw)] flex-col p-2">
-                    <CompanionChatPane
-                      workspaceTitle={match.item.value.title}
-                      workspaceId={match.routeId}
-                      onClose={() => attachment.workspace.toggleCompanion(false)}
-                      onOpenContext={handleOpenContext}
-                      registerSend={attachment.workspace.registerSendHandler}
-                    />
-                  </div>
+                  <CompanionChatPane
+                    workspaceTitle={title()}
+                    workspaceId={match.routeId}
+                    fullscreen
+                    onClose={() => attachment.workspace.toggleCompanion(false)}
+                    onOpenContext={handleOpenContext}
+                    registerSend={attachment.workspace.registerSendHandler}
+                  />
                 </div>
               </Show>
             </div>

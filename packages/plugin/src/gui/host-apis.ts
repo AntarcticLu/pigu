@@ -2975,6 +2975,15 @@ export interface WorkspaceApi {
    * @param badge - Unread count, short label, or `null` to clear.
    */
   setBadge(badge: number | string | null): void
+  /**
+   * Dynamically updates the label shown for this plugin's entry in the left App Switcher and workspace header
+   * (for example to reflect a signed-in username or active context). Pass `""` or `null` to restore the declared
+   * `Workspace.title`.
+   *
+   * @param title - Replacement label, or `null` to restore the declared title.
+   * @param workspaceId - Optional `Workspace.id` when a plugin registers multiple workspaces.
+   */
+  setTitle(title: string | null, workspaceId?: string): void
 }
 
 /** A tenant, organization, or space available under an `AuthProvider`. */

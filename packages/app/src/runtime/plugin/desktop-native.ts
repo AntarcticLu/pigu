@@ -205,6 +205,16 @@ const PluginCatalogUrlResponseSchema = Schema.Struct({
   catalogUrl: Schema.NullOr(Schema.String),
 })
 
+const PluginPickArchiveResponseSchema = Schema.Struct({
+  path: Schema.NullOr(Schema.String),
+})
+
+const PluginDevSkillResponseSchema = Schema.Struct({
+  id: Schema.String,
+  filename: Schema.String,
+  content: Schema.String,
+})
+
 const decodeSources = Schema.decodeUnknownOption(CaptureSourceListSchema)
 const decodeSession = Schema.decodeUnknownOption(CaptureSessionSchema)
 const decodeDisplay = Schema.decodeUnknownOption(DisplayInfoSchema)
@@ -231,6 +241,8 @@ const decodePluginUninstall = Schema.decodeUnknownOption(PluginUninstallResultSc
 const decodePluginUpdate = Schema.decodeUnknownOption(PluginUpdateResultSchema)
 const decodePluginCatalog = Schema.decodeUnknownOption(PluginCatalogResponseSchema)
 const decodePluginCatalogUrl = Schema.decodeUnknownOption(PluginCatalogUrlResponseSchema)
+const decodePluginPickArchive = Schema.decodeUnknownOption(PluginPickArchiveResponseSchema)
+const decodePluginDevSkill = Schema.decodeUnknownOption(PluginDevSkillResponseSchema)
 
 export type DesktopPluginInstallResult = typeof PluginInstallResultSchema.Type
 export type DesktopPluginUpdateResult = typeof PluginUpdateResultSchema.Type
@@ -803,6 +815,35 @@ export function createDesktopPluginInstaller(bridge: Bridge | undefined) {
       const parsed = Option.getOrUndefined(decodePluginInstall(raw))
       if (!parsed) throw new Error("Invalid desktop.plugins install response from host")
       return parsed
+    },
+
+    async installFromPath(localPath: string): Promise<DesktopPluginInstallResult> {
+      const raw = await bridge.call({
+        ipc: "desktop.plugins",
+        method: "install",
+        input: { localPath },
+      })
+      const parsed = Option.getOrUndefined(decodePluginInstall(raw))
+      if (!parsed) throw new Error("Invalid desktop.plugins install response from host")
+      return parsed
+    },
+
+    async pickArchive(title?: string): Promise<string | null> {
+      const raw = await bridge.call({
+        ipc: "desktop.plugins",
+        method: "pickArchive",
+        input: title ? { title } : {},
+      })
+      return Option.getOrUndefined(decodePluginPickArchive(raw))?.path ?? null
+    },
+
+    async getDevSkill(): Promise<{ id: string; filename: string; content: string } | null> {
+      const raw = await bridge.call({
+        ipc: "desktop.plugins",
+        method: "getDevSkill",
+        input: {},
+      })
+      return Option.getOrUndefined(decodePluginDevSkill(raw)) ?? null
     },
 
     async uninstall(id: string): Promise<boolean> {

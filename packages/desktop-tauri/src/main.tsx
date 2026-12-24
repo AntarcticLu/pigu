@@ -164,17 +164,47 @@ function createSyntheticDragEvent(type: "dragover" | "drop", files: readonly Fil
 }
 
 function installFileDropBridge() {
+  let pathDropClaimedAt = 0
+
   void listen("pigu-drag-enter", () => {
+    window.dispatchEvent(new CustomEvent("pigu:drag-enter"))
     document.dispatchEvent(createSyntheticDragEvent("dragover", []))
   })
 
   void listen("pigu-drag-leave", () => {
+    window.dispatchEvent(new CustomEvent("pigu:drag-leave"))
     window.dispatchEvent(new Event(DragCancelEvent))
+  })
+
+  void listen<{ paths?: string[]; x?: number; y?: number }>("pigu-path-drop", (event) => {
+    const paths = event.payload?.paths ?? []
+    window.dispatchEvent(new CustomEvent("pigu:drag-leave"))
+    if (paths.length === 0) return
+
+    const dropEvent = new CustomEvent("pigu:path-drop", {
+      detail: { paths, x: event.payload?.x, y: event.payload?.y },
+      cancelable: true,
+    })
+    window.dispatchEvent(dropEvent)
+    if (dropEvent.defaultPrevented) {
+      pathDropClaimedAt = Date.now()
+      window.dispatchEvent(new Event(DragCancelEvent))
+    }
   })
 
   void listen<FileDropPayload>("pigu-file-drop", (event) => {
     const payload = event.payload
     if (!payload?.token || !payload.files?.length) {
+      window.dispatchEvent(new Event(DragCancelEvent))
+      return
+    }
+
+    // Skip forwarding to chat composer when a dedicated drop target (e.g. P3 Plugin Installer) claimed the drop.
+    if (Date.now() - pathDropClaimedAt < 500) {
+      void invoke("desktop_rpc", {
+        tag: "FilesReleasePickedFiles",
+        payload: { token: payload.token },
+      }).catch(() => undefined)
       window.dispatchEvent(new Event(DragCancelEvent))
       return
     }

@@ -1,6 +1,6 @@
 [package]
 name = "pigu-desktop-tauri"
-version = "1.2.3"
+version = "1.2.4"
 description = "Pigu AI Desktop Workspace — Pure Rust + Tauri v2"
 authors = ["Pigu"]
 license = "MIT"
@@ -53,6 +53,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 xcap = "0.11"

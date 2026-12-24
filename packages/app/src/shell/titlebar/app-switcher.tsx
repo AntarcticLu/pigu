@@ -5,14 +5,19 @@ import { Tooltip } from "@opencode/ui/tooltip"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePluginAttachment } from "@/runtime/plugin/host-apis"
 import { Contribution } from "@/runtime/plugin/render"
-import { resolveWorkspaceItem, workspaceRouteId } from "@/runtime/plugin/workspace-host"
+import {
+  resolveWorkspaceItem,
+  resolveWorkspaceText,
+  resolveWorkspaceTitle,
+  workspaceRouteId,
+} from "@/runtime/plugin/workspace-host"
 import { useLayout } from "@/shell/state/layout"
 
 /**
  * Flat top-left primary navigation rows rendered directly beneath the compact top chrome bar:
  * "对话 / Chats" first, followed by any plugin-registered `Workspace` entries when present.
  */
-export function SidebarAppSwitcher() {
+export function SidebarAppSwitcher(props?: { onSelect?: () => void }) {
   const language = useLanguage()
   const layout = useLayout()
   const attachment = usePluginAttachment()
@@ -37,7 +42,10 @@ export function SidebarAppSwitcher() {
         data-state={onChat() ? "pressed" : undefined}
         aria-pressed={onChat()}
         class="group flex h-8 w-full shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] font-medium leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
-        onClick={() => attachment.workspace.openChat()}
+        onClick={() => {
+          attachment.workspace.openChat()
+          props?.onSelect?.()
+        }}
       >
         <Icon name="speech-bubble" class="shrink-0" />
         <span class="min-w-0 truncate">{language.tr("对话", "Chats")}</span>
@@ -46,6 +54,9 @@ export function SidebarAppSwitcher() {
         {(entry) => {
           const routeId = () => workspaceRouteId(entry.plugin, entry.value.id)
           const active = () => activeWorkspaceId() === routeId()
+          const title = () =>
+            resolveWorkspaceTitle(entry.value.title, attachment.workspace.title(entry.plugin, entry.value.id))
+          const description = () => resolveWorkspaceText(entry.value.description)
           const liveBadge = () => attachment.workspace.badge(entry.plugin) ?? entry.value.badge
           const numericBadge = () => {
             const val = liveBadge()
@@ -54,7 +65,7 @@ export function SidebarAppSwitcher() {
           }
 
           return (
-            <Tooltip value={entry.value.description ?? entry.value.title} placement="right">
+            <Tooltip value={description() ?? title()} placement="right">
               <button
                 type="button"
                 data-titlebar-tab-action
@@ -62,10 +73,13 @@ export function SidebarAppSwitcher() {
                 data-state={active() ? "pressed" : undefined}
                 aria-pressed={active()}
                 class="group flex h-8 w-full shrink-0 items-center gap-2.5 rounded-[8px] px-2.5 text-[13px] font-medium leading-4 text-v2-text-text-faint hover:text-v2-text-text-base data-[state=pressed]:text-v2-text-text-base"
-                onClick={() => attachment.workspace.open(routeId())}
+                onClick={() => {
+                  attachment.workspace.open(routeId())
+                  props?.onSelect?.()
+                }}
               >
                 <Icon name={entry.value.icon ?? "workspace"} class="shrink-0" />
-                <span class="min-w-0 flex-1 truncate text-left">{entry.value.title}</span>
+                <span class="min-w-0 flex-1 truncate text-left">{title()}</span>
                 <Show when={liveBadge() !== undefined}>
                   <span
                     class={
@@ -111,6 +125,10 @@ export function useActiveWorkspaceSidebar() {
     return {
       plugin: match.item.plugin,
       routeId: match.routeId,
+      title: resolveWorkspaceTitle(
+        match.item.value.title,
+        attachment.workspace.title(match.item.plugin, match.item.value.id),
+      ),
       renderSidebar: match.item.value.renderSidebar,
       subpath: route.subpath,
     }
@@ -122,6 +140,7 @@ export function WorkspaceSidebarView(props: {
   routeId: string
   subpath: string
   renderSidebar: NonNullable<Workspace["renderSidebar"]>
+  onNavigate?: () => void
 }) {
   const attachment = usePluginAttachment()
 
@@ -137,6 +156,7 @@ export function WorkspaceSidebarView(props: {
     },
     navigate(nextSubpath: string) {
       attachment.workspace.open(props.routeId, nextSubpath)
+      props.onNavigate?.()
     },
   }
 

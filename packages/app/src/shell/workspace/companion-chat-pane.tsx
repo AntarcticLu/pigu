@@ -14,6 +14,7 @@ import { IconButton } from "@opencode/ui/icon-button"
 import { Spinner } from "@opencode/ui/spinner"
 import { Tooltip } from "@opencode/ui/tooltip"
 import { useLanguage } from "@/runtime/i18n/language"
+import { usePlatform } from "@/runtime/platform/platform"
 import { usePluginAttachment } from "@/runtime/plugin/host-apis"
 import { PluginLinks } from "@/runtime/plugin/render"
 import { formatWorkspacePromptContext } from "@/runtime/plugin/workspace-host"
@@ -28,16 +29,20 @@ import { WorkspaceContextChips } from "./context-chips"
 export function CompanionChatPane(props: {
   workspaceTitle: string
   workspaceId: string
+  fullscreen?: boolean
   onClose: () => void
   onOpenContext: (item: WorkspaceContextItem) => void
   registerSend: (fn: (prompt: string, options?: WorkspaceSendOptions) => Promise<void>) => () => void
 }) {
   const language = useLanguage()
+  const platform = usePlatform()
   const global = useGlobal()
   const servers = useServers()
   const tabs = useTabs()
   const layout = useLayout()
   const attachment = usePluginAttachment()
+  const macTrafficLights = () =>
+    Boolean(props.fullscreen) && platform.platform === "desktop" && platform.os === "macos" && !platform.windowFullscreen?.()
 
   const [draft, setDraft] = createSignal("")
   const [sending, setSending] = createSignal(false)
@@ -257,12 +262,18 @@ export function CompanionChatPane(props: {
     void entry.ctx.sdk.api.session.interrupt({ sessionID: id }).catch(() => undefined)
   }
 
-  return (
-    <SessionPanelFrame raised>
+  const paneBody = () => (
       <div data-slot="workspace-companion-pane" class="flex min-h-0 flex-1 flex-col bg-v2-background-bg-base">
         {/* Header */}
-        <div class="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-v2-border-border-muted px-3">
-          <div class="flex min-w-0 flex-1 items-center gap-1.5">
+        <div
+          class="relative flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-v2-border-border-muted pe-3"
+          classList={{
+            "ps-[84px] pt-2": macTrafficLights(),
+            "ps-3": !macTrafficLights(),
+          }}
+          data-tauri-drag-region={props.fullscreen ? "" : undefined}
+        >
+          <div class="flex min-w-0 flex-1 items-center gap-1.5 [app-region:no-drag]">
             <Icon name="speech-bubble" size="small" class="shrink-0 text-v2-icon-icon-muted" />
             <button
               type="button"
@@ -275,7 +286,7 @@ export function CompanionChatPane(props: {
               <Icon name="chevron-down" size="small" class="shrink-0 text-v2-icon-icon-muted" />
             </button>
           </div>
-          <div class="flex shrink-0 items-center gap-0.5">
+          <div class="flex shrink-0 items-center gap-0.5 [app-region:no-drag]">
             <Tooltip value={language.tr("新建对话", "New chat")} placement="bottom">
               <IconButton
                 type="button"
@@ -296,16 +307,31 @@ export function CompanionChatPane(props: {
                 onClick={openInFullChat}
               />
             </Tooltip>
-            <Tooltip value={language.tr("收起为悬浮栏", "Collapse to floating bar")} placement="bottom">
-              <IconButton
+            <Show
+              when={props.fullscreen}
+              fallback={
+                <Tooltip value={language.tr("收起为悬浮栏", "Collapse to floating bar")} placement="bottom">
+                  <IconButton
+                    type="button"
+                    variant="ghost-muted"
+                    size="small"
+                    icon={<Icon name="close" size="small" />}
+                    aria-label={language.tr("收起 AI 协同栏", "Collapse AI Companion")}
+                    onClick={props.onClose}
+                  />
+                </Tooltip>
+              }
+            >
+              <button
                 type="button"
-                variant="ghost-muted"
-                size="small"
-                icon={<Icon name="close" size="small" />}
-                aria-label={language.tr("收起 AI 协同栏", "Collapse AI Companion")}
+                data-action="close-fullscreen-companion"
+                class="flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-v2-text-text-muted hover:bg-v2-background-bg-layer-02 hover:text-v2-text-text-base focus-visible:outline-none"
                 onClick={props.onClose}
-              />
-            </Tooltip>
+              >
+                <Icon name="arrow-left" size="small" />
+                <span>{language.tr("返回", "Back")}</span>
+              </button>
+            </Show>
           </div>
 
           <Show when={pickerOpen()}>
@@ -446,7 +472,12 @@ export function CompanionChatPane(props: {
           </div>
         </div>
       </div>
-    </SessionPanelFrame>
+  )
+
+  return (
+    <Show when={props.fullscreen} fallback={<SessionPanelFrame raised>{paneBody()}</SessionPanelFrame>}>
+      {paneBody()}
+    </Show>
   )
 }
 

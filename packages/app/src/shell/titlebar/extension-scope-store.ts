@@ -297,11 +297,27 @@ export function isProjectLocalSkill(skillPath: string, worktree?: string) {
 }
 
 export function resolveSkillOrigin(skillPath: string, worktree?: string, fromIdeGlobal?: boolean) {
+  if (skillPath.startsWith("builtin://")) {
+    return {
+      label: tr("Pigu 内置", "Built-in"),
+      isLocal: false,
+      class: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
+    }
+  }
+
   if (skillPath.startsWith("custom://")) {
     return {
       label: tr("自定义", "Custom"),
       isLocal: false,
       class: "bg-purple-500/15 text-purple-600 dark:text-purple-400",
+    }
+  }
+
+  if (skillPath.replaceAll("\\", "/").toLowerCase().includes("/.config/pigu/plugins/")) {
+    return {
+      label: tr("P3 插件", "P3 Plugin"),
+      isLocal: false,
+      class: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
     }
   }
 
@@ -532,55 +548,13 @@ export function useExtensionScopeStore() {
     })
   }
 
-  const isLocalAgentEnabled = (modelID: string, worktree?: string) => {
-    const baseID = localBaseEngineID(modelID)
-    const pluginID = `local:${baseID}`
+  // Built-in local CLI engines (Claude, Codex, Antigravity, OpenCode, Pi, Cursor, Grok, DSH, WorkBuddy)
+  // are native capabilities rather than user plugins and stay enabled automatically.
+  const isLocalAgentEnabled = (_modelID: string, _worktree?: string) => true
 
-    if (store.removedPlugins?.[pluginID]) return false
-    const custom = store.customPlugins?.[pluginID]
-    const globalEnabled = custom !== undefined ? custom.enabled : true
+  const isSessionSourceEnabled = (_source: string | undefined, _worktree?: string) => true
 
-    if (!globalEnabled) return false
-
-    if (worktree) return isProjectPluginEnabled(worktree, pluginID, globalEnabled)
-
-    return true
-  }
-
-  const isSessionSourceEnabled = (source: string | undefined, worktree?: string) => {
-    const raw = (source ?? "").trim().toLowerCase()
-
-    if (!raw || raw === "pigu") return true
-
-    if (
-      raw === "claude" ||
-      raw === "codex" ||
-      raw === "agy" ||
-      raw === "pi" ||
-      raw === "opencode" ||
-      raw === "cursor" ||
-      raw === "grok" ||
-      raw === "workbuddy"
-    ) {
-      return isLocalAgentEnabled(raw, worktree)
-    }
-
-    if (raw === "deepseek-harness" || raw === "dsh") {
-      return isLocalAgentEnabled("deepseek-harness", worktree)
-    }
-
-    return true
-  }
-
-  const localAgentLabel = (modelID: string, fallbackName: string) => {
-    const baseID = localBaseEngineID(modelID)
-    const pluginID = `local:${baseID}`
-    const custom = store.customPlugins?.[pluginID]
-
-    if (custom?.name?.trim()) return stripLegacyLocalPluginSuffix(custom.name)
-
-    return stripLegacyLocalPluginSuffix(fallbackName)
-  }
+  const localAgentLabel = (_modelID: string, fallbackName: string) => stripLegacyLocalPluginSuffix(fallbackName)
 
   const customSkills = () => Object.values(store.customSkills ?? {})
 

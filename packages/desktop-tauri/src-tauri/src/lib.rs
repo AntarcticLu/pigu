@@ -166,8 +166,8 @@ pub fn run(context: tauri::Context) {
                 title: "Pigu".into(),
                 width,
                 height,
-                min_width: Some(920.0),
-                min_height: Some(620.0),
+                min_width: Some(420.0),
+                min_height: Some(360.0),
                 center: true,
                 ..WindowConfig::default()
             };
@@ -176,10 +176,10 @@ pub fn run(context: tauri::Context) {
                 win_config.title_bar_style = tauri::TitleBarStyle::Overlay;
                 win_config.hidden_title = true;
                 // Align macOS traffic lights horizontally with the compact 36px sidebar header
-                // (`8px` top shell inset + `18px` half-header = `26pt` center Y; in tao's
-                // `inset_traffic_lights`, center_y = y - 2pt, so y = 28pt -> center 26pt).
+                // (`8px` top shell inset + `18px` half-header = `26pt` center Y; empirically verified
+                // on macOS with tao `inset_traffic_lights`: y=24 -> 21.75pt, y=28 -> 29.75pt, y=26 -> 25.75pt).
                 win_config.traffic_light_position =
-                    Some(tauri::utils::config::LogicalPosition { x: 16.0, y: 28.0 });
+                    Some(tauri::utils::config::LogicalPosition { x: 16.0, y: 26.0 });
             }
             #[cfg(target_os = "windows")]
             {
@@ -297,6 +297,23 @@ fn handle_main_drag_drop(app: &tauri::AppHandle, event: &DragDropEvent) {
             let _ = app.emit_to("main", "pigu-drag-leave", json!({}));
         }
         DragDropEvent::Drop { paths, position } => {
+            let raw_paths: Vec<String> = paths
+                .iter()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !raw_paths.is_empty() {
+                let _ = app.emit_to(
+                    "main",
+                    "pigu-path-drop",
+                    json!({
+                        "paths": raw_paths,
+                        "x": position.x,
+                        "y": position.y,
+                    }),
+                );
+            }
+
             let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
             if files.is_empty() {
                 let _ = app.emit_to("main", "pigu-drag-leave", json!({}));

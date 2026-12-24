@@ -14,6 +14,7 @@ import {
   type Accessor,
 } from "solid-js"
 import { createStore } from "solid-js/store"
+import { Portal } from "solid-js/web"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
 import type { BackgroundTask, MountedSession, SessionScreen } from "@opencode/plugin/gui"
 import { MessageTimeline } from "@/session/timeline/message-timeline"
@@ -48,7 +49,7 @@ import { ActiveSessionComposerRegion, createActiveSessionRegion } from "./compos
 import { isTimelineWarm, startSessionUiLoading, stopSessionUiLoading } from "./loading-state"
 import { SessionLoadingIndicator } from "./session-loading-indicator"
 import { SessionHeaderDrag, windowDragEnabled } from "./header/drag-area"
-import { setMobileHeaderPickerSlot } from "@/shell/mobile-header-slot"
+import { mobileHeaderActionsSlot, setMobileHeaderPickerSlot } from "@/shell/mobile-header-slot"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServer } from "@/runtime/server/current"
 import { useTabs } from "@/shell/tabs/tabs"
@@ -406,6 +407,8 @@ function SessionScreenContent(props: {
     return resolveSessionCollaborationMode({ metadata: info.metadata, hasChildren: false }) === "swarm"
   })
 
+  const desktopCompact = () => platform.platform === "desktop" && !isDesktop()
+
   const sessionPanelContent = () => (
     <>
       <ComposerDropzone
@@ -414,7 +417,10 @@ function SessionScreenContent(props: {
         identity={session.layout.tabKey}
       />
       <TimelineQuote controller={quote} />
-      <Show when={!isDesktop() && !!session.identity.params.id && !bottomMobileTabs()}>
+      <Show when={desktopCompact() && !!session.identity.params.id && mobileHeaderActionsSlot()} keyed>
+        {(slot) => <Portal mount={slot}>{mobileTabs(true)}</Portal>}
+      </Show>
+      <Show when={!isDesktop() && !desktopCompact() && !!session.identity.params.id && !bottomMobileTabs()}>
         <div
           data-slot="session-compact-bar"
           class="flex h-9 shrink-0 items-center gap-2 border-b border-v2-border-border-base px-2"

@@ -6,7 +6,8 @@
 //! flags from `DesktopStorage`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -15,9 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 use url::Url;
 use uuid::Uuid;
+use zip::ZipArchive;
 
 use crate::AppState;
 use crate::error::{DesktopError, DesktopResult};
@@ -25,10 +28,22 @@ use crate::storage::DesktopStorage;
 
 /// Maximum GUI bundle size accepted from disk or network (16 MiB).
 const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum plugin archive size accepted for `.zip` / `.p3` installation (18 MiB).
+const MAX_ARCHIVE_BYTES: u64 = 18 * 1024 * 1024;
+/// Maximum uncompressed total bytes read from a plugin archive (24 MiB).
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 24 * 1024 * 1024;
+/// Maximum number of entries accepted inside a plugin archive.
+const MAX_ARCHIVE_ENTRIES: usize = 256;
+/// Maximum number of bundled skill markdown files copied alongside a plugin.
+const MAX_BUNDLED_SKILLS: usize = 64;
+/// Maximum size per bundled skill markdown file (256 KiB).
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 /// Maximum plugin manifest size accepted from network (256 KiB).
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum plugin catalog JSON size accepted from network (1 MiB).
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+/// Official built-in P3 Plugin Developer Skill embedded directly from `pigu-pty`.
+const P3_DEV_SKILL_MARKDOWN: &str = include_str!("../../../../crates/pigu-pty/src/p3_plugin_dev.md");
 /// Storage namespace for generic plugin installer settings (e.g. configured catalog URL).
 const PLUGIN_SETTINGS_NS: &str = "pigu.plugins";
 /// Storage key for the optional plugin catalog URL.
@@ -822,6 +837,7 @@ fn write_plugin_dir_atomically(
     id: &str,
     manifest_json: &str,
     bundle_bytes: &[u8],
+    extra_files: &[(PathBuf, Vec<u8>)],
 ) -> DesktopResult<()> {
     std::fs::create_dir_all(root)?;
     let staging = root.join(format!(".staging-{id}-{}", Uuid::new_v4()));
@@ -832,6 +848,13 @@ fn write_plugin_dir_atomically(
     if let Err(err) = (|| -> DesktopResult<()> {
         std::fs::write(staging.join("plugin.json"), manifest_json)?;
         std::fs::write(staging.join("gui.js"), bundle_bytes)?;
+        for (rel_path, bytes) in extra_files {
+            let dest = staging.join(rel_path);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(dest, bytes)?;
+        }
         Ok(())
     })() {
         let _ = std::fs::remove_dir_all(&staging);
@@ -856,6 +879,324 @@ fn write_plugin_dir_atomically(
         let _ = std::fs::remove_dir_all(&backup);
     }
     Ok(())
+}
+
+fn collect_dir_bundled_skills(source_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for root_name in ["skills", "skill"] {
+        let root_path = source_dir.join(root_name);
+        if !root_path.is_dir() {
+            continue;
+        }
+        collect_skill_md_recursive(source_dir, &root_path, 0, &mut files);
+    }
+    files
+}
+
+fn collect_skill_md_recursive(
+    base_dir: &Path,
+    current_dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, Vec<u8>)>,
+) {
+    if depth > 4 || out.len() >= MAX_BUNDLED_SKILLS {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(current_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_BUNDLED_SKILLS {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_skill_md_recursive(base_dir, &path, depth + 1, out);
+            continue;
+        }
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() <= MAX_SKILL_FILE_BYTES
+            && let Ok(rel) = path.strip_prefix(base_dir)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            out.push((rel.to_path_buf(), bytes));
+        }
+    }
+}
+
+fn sanitize_archive_rel_path(raw: &str) -> Option<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let path = Path::new(&normalized);
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => {
+                let text = seg.to_string_lossy();
+                if text.is_empty() || text == "__MACOSX" || text == ".DS_Store" {
+                    return None;
+                }
+                clean.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn install_from_archive_into(
+    root: &Path,
+    archive_path: &Path,
+) -> DesktopResult<InstalledPluginSummary> {
+    let canonical = std::fs::canonicalize(archive_path)
+        .map_err(|err| DesktopError::InvalidArgument(format!("invalid plugin archive: {err}")))?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(DesktopError::InvalidArgument(
+            "plugin archive path is not a file".into(),
+        ));
+    }
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(DesktopError::Plugin {
+            code: "size_limit".into(),
+            message: "plugin archive exceeds 18 MiB limit".into(),
+        });
+    }
+
+    let file = std::fs::File::open(&canonical)?;
+    let mut archive = ZipArchive::new(file).map_err(|err| {
+        DesktopError::InvalidArgument(format!("invalid .zip/.p3 plugin archive: {err}"))
+    })?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(DesktopError::Plugin {
+            code: "archive_limit".into(),
+            message: format!("plugin archive exceeds {MAX_ARCHIVE_ENTRIES} entry limit"),
+        });
+    }
+
+    let mut entries: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).map_err(|err| {
+            DesktopError::InvalidArgument(format!("failed reading archive entry: {err}"))
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().to_owned();
+        if raw_name.starts_with("__MACOSX/")
+            || raw_name.contains("/__MACOSX/")
+            || raw_name.ends_with("/.DS_Store")
+            || raw_name == ".DS_Store"
+        {
+            continue;
+        }
+        let Some(rel_path) = sanitize_archive_rel_path(&raw_name) else {
+            return Err(DesktopError::InvalidArgument(format!(
+                "unsafe path in plugin archive: `{raw_name}`"
+            )));
+        };
+        if entry.size() > MAX_BUNDLE_BYTES {
+            return Err(DesktopError::Plugin {
+                code: "size_limit".into(),
+                message: format!("archive entry `{raw_name}` exceeds 16 MiB limit"),
+            });
+        }
+        let max_remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
+        let mut buf = Vec::new();
+        entry
+            .take(max_remaining.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        let read_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        total_bytes = total_bytes.saturating_add(read_len);
+        if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(DesktopError::Plugin {
+                code: "size_limit".into(),
+                message: "plugin archive exceeds 24 MiB uncompressed limit".into(),
+            });
+        }
+        entries.insert(rel_path, buf);
+    }
+
+    // Locate `plugin.json` or `manifest.json` either at archive root or inside a single top-level wrapper folder.
+    let manifest_rel = ["plugin.json", "manifest.json"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|candidate| entries.contains_key(candidate))
+        .or_else(|| {
+            let top_dirs: HashSet<String> = entries
+                .keys()
+                .filter_map(|p| {
+                    p.components()
+                        .next()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                })
+                .collect();
+            if top_dirs.len() != 1 {
+                return None;
+            }
+            let wrapper = top_dirs.into_iter().next()?;
+            ["plugin.json", "manifest.json"]
+                .into_iter()
+                .map(|name| PathBuf::from(&wrapper).join(name))
+                .find(|candidate| entries.contains_key(candidate))
+        })
+        .ok_or_else(|| {
+            DesktopError::InvalidArgument(
+                "archive must contain plugin.json or manifest.json at root (or inside a single top-level folder)"
+                    .into(),
+            )
+        })?;
+
+    let base_prefix = manifest_rel.parent().unwrap_or_else(|| Path::new(""));
+    let manifest_bytes = entries.get(&manifest_rel).ok_or_else(|| {
+        DesktopError::InvalidArgument("missing plugin manifest in archive".into())
+    })?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(DesktopError::Plugin {
+            code: "size_limit".into(),
+            message: "plugin manifest exceeds 256 KiB limit".into(),
+        });
+    }
+
+    let mut manifest: PluginManifest = serde_json::from_slice(manifest_bytes).map_err(|err| {
+        DesktopError::InvalidArgument(format!("invalid plugin manifest JSON: {err}"))
+    })?;
+
+    let fallback_id = canonical
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let id = manifest
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(fallback_id, str::to_owned);
+
+    if !is_valid_plugin_id(&id) {
+        return Err(DesktopError::InvalidArgument(
+            "invalid plugin id in manifest".into(),
+        ));
+    }
+    if !plugin_id_available(&id) {
+        return Err(DesktopError::Plugin {
+            code: "reserved".into(),
+            message: format!("plugin id `{id}` is reserved by a built-in plugin"),
+        });
+    }
+    if manifest.os.as_ref().is_some_and(|allowed| {
+        !allowed
+            .iter()
+            .any(|os| os.eq_ignore_ascii_case(current_os()))
+    }) {
+        return Err(DesktopError::Plugin {
+            code: "unsupported_os".into(),
+            message: format!("plugin `{id}` does not support {}", current_os()),
+        });
+    }
+
+    let entry_candidates: Vec<&str> = match manifest.entry.as_deref().or(manifest.gui.as_deref()) {
+        Some(explicit) if !explicit.trim().is_empty() => vec![explicit.trim()],
+        _ => vec!["gui.js", "dist/gui.js", "index.js"],
+    };
+    let bundle_bytes = entry_candidates
+        .iter()
+        .filter_map(|candidate| sanitize_archive_rel_path(candidate))
+        .map(|rel| base_prefix.join(rel))
+        .find_map(|full| entries.get(&full))
+        .ok_or_else(|| {
+            DesktopError::InvalidArgument(format!(
+                "GUI bundle not found in archive (checked: {})",
+                entry_candidates.join(", ")
+            ))
+        })?;
+
+    if u64::try_from(bundle_bytes.len()).unwrap_or(u64::MAX) > MAX_BUNDLE_BYTES {
+        return Err(DesktopError::Plugin {
+            code: "size_limit".into(),
+            message: "plugin bundle exceeds 16 MiB limit".into(),
+        });
+    }
+    let _ = std::str::from_utf8(bundle_bytes).map_err(|_| {
+        DesktopError::InvalidArgument("plugin GUI bundle must be valid UTF-8 JavaScript".into())
+    })?;
+    let actual_sha = verify_optional_sha256(bundle_bytes, manifest.sha256.as_deref())?;
+
+    // Preserve any optional bundled skills (`skills/**/*.md` or `skill/**/*.md`) inside the archive.
+    let mut bundled_skills = Vec::new();
+    for (entry_path, bytes) in &entries {
+        if bundled_skills.len() >= MAX_BUNDLED_SKILLS {
+            break;
+        }
+        let Ok(rel) = entry_path.strip_prefix(base_prefix) else {
+            continue;
+        };
+        let is_skill_root = rel.components().next().is_some_and(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name == "skills" || name == "skill"
+        });
+        if is_skill_root
+            && rel
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            && u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_SKILL_FILE_BYTES
+        {
+            bundled_skills.push((rel.to_path_buf(), bytes.clone()));
+        }
+    }
+
+    manifest.id = Some(id.clone());
+    manifest.entry = Some("gui.js".to_owned());
+    manifest.gui = None;
+    manifest.sha256 = Some(actual_sha.clone());
+    let serialized = serde_json::to_string_pretty(&manifest)?;
+    write_plugin_dir_atomically(root, &id, &serialized, bundle_bytes, &bundled_skills)?;
+
+    Ok(InstalledPluginSummary {
+        id,
+        name: clean_opt_str(manifest.name.as_deref()),
+        version: clean_opt_str(manifest.version.as_deref()),
+        description: clean_opt_str(manifest.description.as_deref()),
+        manifest_url: clean_opt_str(manifest.manifest_url.as_deref()),
+        sha256: actual_sha,
+    })
+}
+
+fn install_from_path_into(root: &Path, source: &Path) -> DesktopResult<InstalledPluginSummary> {
+    if source.is_dir() {
+        return install_from_dir_into(root, source);
+    }
+    if source.is_file() {
+        let is_archive = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("p3"));
+        if is_archive {
+            return install_from_archive_into(root, source);
+        }
+    }
+    Err(DesktopError::InvalidArgument(
+        "expected a plugin folder or a .zip / .p3 plugin archive".into(),
+    ))
 }
 
 fn verify_optional_sha256(bundle: &[u8], expected: Option<&str>) -> DesktopResult<String> {
@@ -946,7 +1287,8 @@ fn install_from_dir_into(root: &Path, source_dir: &Path) -> DesktopResult<Instal
     manifest.gui = None;
     manifest.sha256 = Some(actual_sha.clone());
     let serialized = serde_json::to_string_pretty(&manifest)?;
-    write_plugin_dir_atomically(root, &id, &serialized, &bundle_bytes)?;
+    let bundled_skills = collect_dir_bundled_skills(&canonical_src);
+    write_plugin_dir_atomically(root, &id, &serialized, &bundle_bytes, &bundled_skills)?;
 
     Ok(InstalledPluginSummary {
         id,
@@ -1029,7 +1371,7 @@ async fn install_from_url_into(
     manifest.manifest_url = Some(manifest_url.as_str().to_owned());
     manifest.sha256 = Some(actual_sha.clone());
     let serialized = serde_json::to_string_pretty(&manifest)?;
-    write_plugin_dir_atomically(root, &id, &serialized, &bundle_bytes)?;
+    write_plugin_dir_atomically(root, &id, &serialized, &bundle_bytes, &[])?;
 
     Ok(InstalledPluginSummary {
         id,
@@ -1104,16 +1446,17 @@ pub(crate) async fn handle_desktop_plugins_call(
             {
                 let sha = input.get("sha256").and_then(Value::as_str);
                 install_from_url_into(&root, url, sha).await?
-            } else if let Some(dir) = input
-                .get("localDir")
+            } else if let Some(local_path) = input
+                .get("localPath")
+                .or_else(|| input.get("localDir"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                install_from_dir_into(&root, Path::new(dir))?
+                install_from_path_into(&root, Path::new(local_path))?
             } else {
                 return Err(DesktopError::InvalidArgument(
-                    "provide either `manifestUrl` or `localDir`".into(),
+                    "provide `manifestUrl`, `localPath`, or `localDir`".into(),
                 ));
             };
 
@@ -1122,6 +1465,34 @@ pub(crate) async fn handle_desktop_plugins_call(
             emit_all_plugin_updates(app, &state.storage);
             Ok(serde_json::to_value(summary)?)
         }
+        "pickArchive" => {
+            let title = input
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Select P3 Plugin (.zip / .p3)");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.dialog()
+                .file()
+                .set_title(title)
+                .add_filter("P3 Plugin Archive", &["zip", "p3"])
+                .pick_file(move |picked| {
+                    let _ = tx.send(picked);
+                });
+            let path = rx
+                .await
+                .ok()
+                .flatten()
+                .and_then(|file| file.into_path().ok())
+                .map(|p| p.to_string_lossy().into_owned());
+            Ok(json!({ "path": path }))
+        }
+        "getDevSkill" => Ok(json!({
+            "id": "p3-plugin-dev",
+            "filename": "SKILL.md",
+            "content": P3_DEV_SKILL_MARKDOWN,
+        })),
         "uninstall" => {
             let id = input
                 .get("id")
@@ -1525,5 +1896,75 @@ mod tests {
         assert!(validate_plugin_url("http://localhost:3000/catalog.json").is_ok());
         assert!(validate_plugin_url("http://evil.example.com/plugin.json").is_err());
         assert!(validate_plugin_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn installs_flat_and_wrapped_zip_archives_with_bundled_skills() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let root = temp_dir("pigu-plugins-zip-root");
+        let work = temp_dir("pigu-plugins-zip-src");
+
+        // 1. Flat .zip archive with plugin.json + gui.js at root.
+        let flat_zip = work.join("flat.zip");
+        {
+            let file = std::fs::File::create(&flat_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            writer.start_file("plugin.json", opts).unwrap();
+            writer
+                .write_all(br#"{"id":"acme.flat","name":"Flat Zip","version":"0.2.0","entry":"gui.js"}"#)
+                .unwrap();
+            writer.start_file("gui.js", opts).unwrap();
+            writer
+                .write_all(b"module.exports = { setup() {} };")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let flat_summary = install_from_path_into(&root, &flat_zip).unwrap();
+        assert_eq!(flat_summary.id, "acme.flat");
+        assert_eq!(flat_summary.version.as_deref(), Some("0.2.0"));
+        assert!(root.join("acme.flat/gui.js").is_file());
+
+        // 2. macOS Finder-wrapped .p3 archive with __MACOSX metadata and bundled skills/.
+        let wrapped_p3 = work.join("notes.p3");
+        {
+            let file = std::fs::File::create(&wrapped_p3).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            writer.start_file("__MACOSX/._notes", opts).unwrap();
+            writer.write_all(b"junk").unwrap();
+            writer.start_file("notes/plugin.json", opts).unwrap();
+            writer
+                .write_all(br#"{"id":"acme.notes","name":"Acme Notes","version":"1.0.0","entry":"gui.js"}"#)
+                .unwrap();
+            writer.start_file("notes/gui.js", opts).unwrap();
+            writer
+                .write_all(b"module.exports = { setup() {} };")
+                .unwrap();
+            writer
+                .start_file("notes/skills/note-helper/SKILL.md", opts)
+                .unwrap();
+            writer
+                .write_all(b"---\nname: note-helper\ndescription: Helps\n---\nBody\n")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let wrapped_summary = install_from_path_into(&root, &wrapped_p3).unwrap();
+        assert_eq!(wrapped_summary.id, "acme.notes");
+        assert!(root.join("acme.notes/gui.js").is_file());
+        assert!(
+            root.join("acme.notes/skills/note-helper/SKILL.md")
+                .is_file()
+        );
+
+        // 3. Rejects unsupported file extensions.
+        let txt_path = work.join("readme.txt");
+        std::fs::write(&txt_path, "not a plugin").unwrap();
+        assert!(install_from_path_into(&root, &txt_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

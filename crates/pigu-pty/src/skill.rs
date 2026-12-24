@@ -8,6 +8,7 @@ use pigu_schema::skill::SkillInfo;
 use crate::error::HostResult;
 
 const MAX_SCAN_DEPTH: usize = 6;
+const BUILTIN_P3_PLUGIN_DEV_SKILL: &str = include_str!("p3_plugin_dev.md");
 const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -28,13 +29,19 @@ pub struct SkillDiscoveryConfig {
     pub config_dir: PathBuf,
 }
 
-/// Discovers all skills visible from `location_dir` (global + ancestor project skill roots).
+/// Discovers all skills visible from `location_dir` (built-in, global, plugin-bundled, and project roots).
 pub fn discover_skills(
     location_dir: &Path,
     config: &SkillDiscoveryConfig,
 ) -> HostResult<Vec<SkillInfo>> {
-    let roots = collect_skill_roots(location_dir, config);
     let mut by_id: BTreeMap<String, SkillInfo> = BTreeMap::new();
+
+    // Seed Pigu built-in skills first (lowest precedence so global/project overrides win by ID).
+    if let Some(skill) = parse_builtin_skill("p3-plugin-dev", BUILTIN_P3_PLUGIN_DEV_SKILL) {
+        by_id.insert(skill.id.clone(), skill);
+    }
+
+    let roots = collect_skill_roots(location_dir, config);
 
     for root in roots {
         if !root.is_dir() {
@@ -93,6 +100,21 @@ fn collect_skill_roots(location_dir: &Path, config: &SkillDiscoveryConfig) -> Ve
             .join("skills"),
     ] {
         push(dir);
+    }
+
+    // Installed P3 plugin skill bundles (`~/.config/pigu/plugins/<plugin>/skills`).
+    let p3_plugins_dir = config.config_dir.join("plugins");
+    if let Ok(entries) = std::fs::read_dir(&p3_plugins_dir) {
+        let mut plugin_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        plugin_dirs.sort();
+        for plugin_dir in plugin_dirs {
+            push(plugin_dir.join("skills"));
+            push(plugin_dir.join("skill"));
+        }
     }
 
     // Installed Antigravity plugin skill bundles (`~/.gemini/config/plugins/<plugin>/skills`).
@@ -195,6 +217,26 @@ fn scan_skill_files(root: &Path) -> Vec<PathBuf> {
 
     files.sort();
     files
+}
+
+fn parse_builtin_skill(id: &str, raw: &str) -> Option<SkillInfo> {
+    let (frontmatter, body) = split_frontmatter(raw)?;
+    let parsed = parse_simple_yaml_frontmatter(frontmatter);
+    let name = parsed.name.unwrap_or_else(|| id.to_owned());
+    let autoinvoke = parsed.explicit_autoinvoke.or_else(|| {
+        parsed
+            .disable_model_invocation
+            .and_then(|d| d.then_some(false))
+    });
+
+    Some(SkillInfo {
+        id: id.to_owned(),
+        name,
+        description: parsed.description,
+        autoinvoke,
+        path: format!("builtin://{id}/SKILL.md"),
+        content: body.to_owned(),
+    })
 }
 
 fn parse_skill_file(root: &Path, file_path: &Path, raw: &str) -> Option<SkillInfo> {
@@ -391,7 +433,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(skills.len(), 2);
+        assert_eq!(skills.len(), 3);
+        let p3_dev = skills.iter().find(|s| s.id == "p3-plugin-dev").unwrap();
+        assert_eq!(p3_dev.path, "builtin://p3-plugin-dev/SKILL.md");
+        assert!(p3_dev.content.contains("@pigu/plugin/gui"));
+
         let global = skills.iter().find(|s| s.id == "global-helper").unwrap();
         assert_eq!(global.name, "Global Helper");
         assert_eq!(global.description.as_deref(), Some("Helps globally"));
@@ -443,5 +489,32 @@ mod tests {
 
         assert!(skills.iter().any(|s| s.id == "automation"));
         assert!(skills.iter().any(|s| s.id == "a11y-debugging"));
+    }
+
+    #[test]
+    fn discovers_p3_plugin_bundled_skills() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = home.join(".config/pigu");
+        let project = dir.path().join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(config_dir.join("plugins/acme.notes/skills/note-summary")).unwrap();
+        std::fs::write(
+            config_dir.join("plugins/acme.notes/skills/note-summary/SKILL.md"),
+            "---\nname: note-summary\ndescription: Summarize Acme notes\n---\nUse Acme Notes.\n",
+        )
+        .unwrap();
+
+        let skills = discover_skills(
+            &project,
+            &SkillDiscoveryConfig {
+                home_dir: home,
+                config_dir,
+            },
+        )
+        .unwrap();
+
+        assert!(skills.iter().any(|s| s.id == "p3-plugin-dev"));
+        assert!(skills.iter().any(|s| s.id == "note-summary"));
     }
 }

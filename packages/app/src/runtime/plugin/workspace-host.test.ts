@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { createRoot } from "solid-js"
+import { createRoot, createSignal } from "solid-js"
 import {
   createWorkspaceHostState,
   DEFAULT_LOCAL_ACTOR,
   formatWorkspacePromptContext,
   parseActorResponse,
   parseWorkspaceDeepLink,
+  resolveWorkspaceText,
+  resolveWorkspaceTitle,
   workspaceRouteId,
   workspaceUrl,
 } from "./workspace-host"
@@ -75,6 +77,39 @@ describe("workspace-host", () => {
       expect(state.companionOpen()).toBe(true)
       state.toggleCompanion(false)
       expect(state.companionOpen()).toBe(false)
+
+      dispose()
+    })
+  })
+
+  test("supports reactive workspace titles and runtime title overrides", () => {
+    createRoot((dispose) => {
+      const state = createWorkspaceHostState()
+      const [name, setName] = createSignal("未登录")
+
+      expect(resolveWorkspaceTitle("Static Tab")).toBe("Static Tab")
+      expect(resolveWorkspaceTitle(name)).toBe("未登录")
+      expect(resolveWorkspaceText(() => `用户：${name()}`)).toBe("用户：未登录")
+
+      setName("芦思远")
+      expect(resolveWorkspaceTitle(name)).toBe("芦思远")
+      expect(resolveWorkspaceText(() => `用户：${name()}`)).toBe("用户：芦思远")
+
+      state.setPluginTitle("acme.app", "动态标题")
+      expect(state.titleFor("acme.app", "main")).toBe("动态标题")
+      expect(state.titleFor("acme.app", "profile")).toBeUndefined()
+      expect(resolveWorkspaceTitle(name, state.titleFor("acme.app", "main"))).toBe("动态标题")
+
+      state.setPluginTitle("acme.app", "芦思远", "profile")
+      expect(state.titleFor("acme.app", "profile")).toBe("芦思远")
+      expect(state.titleFor("acme.app", "main")).toBe("动态标题")
+
+      state.setPluginTitle("acme.app", null, "profile")
+      expect(state.titleFor("acme.app", "profile")).toBeUndefined()
+
+      state.clearPluginTitles("acme.app")
+      expect(state.titleFor("acme.app", "main")).toBeUndefined()
+      expect(resolveWorkspaceTitle(name, state.titleFor("acme.app", "main"))).toBe("芦思远")
 
       dispose()
     })

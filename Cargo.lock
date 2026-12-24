@@ -1041,7 +1041,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pigu-cli"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-core"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-db"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "hex",
  "pigu-schema",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-mobile"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "aes",
  "async-trait",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-providers"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-pty"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-schema"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-server"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-swarm"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "pigu-tools"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "async-trait",
  "axum",
