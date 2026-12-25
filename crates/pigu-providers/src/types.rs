@@ -86,6 +86,17 @@ pub struct NativeMcpBridgeConfig {
     pub collaboration_mode: Option<String>,
 }
 
+/// Optional Pigu workbench context forwarded into native CLI agent invocations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeCliContext {
+    /// True when the active session agent is `plan` (read-only planning mode).
+    pub plan_mode: bool,
+    /// Formatted enabled Pigu persistent memories block, if any.
+    pub memories: Option<String>,
+    /// Formatted live VS Code active editor/selection context, if any.
+    pub ide_context: Option<String>,
+}
+
 /// Parameters for one explicit LLM streaming step.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -109,6 +120,8 @@ pub struct ChatRequest {
     pub native_session_id: Option<String>,
     /// Optional loopback Pigu Built-in MCP Bridge lease for native CLI engines.
     pub mcp_bridge: Option<NativeMcpBridgeConfig>,
+    /// Optional workbench context (Plan mode, persistent memories, VS Code selection) for native CLIs.
+    pub native_context: Option<NativeCliContext>,
 }
 
 /// Incremental streaming chunk yielded by any cloud HTTP protocol or native CLI runner.

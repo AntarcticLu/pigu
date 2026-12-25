@@ -1,20 +1,86 @@
 //! Durable SQLite persistence for sessions, inbox delivery, messages/parts, execution claims, and saved permissions.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use pigu_schema::api::LocationRef;
 use pigu_schema::permission::{PermissionRule, PermissionSaved};
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    AssistantContent, CreatedTime, InboxDelivery, SessionCreateInput, SessionInfo, SessionMessage,
-    SessionOutcome, SessionTime, SessionUpdateInput, TokenCacheUsage, TokenUsage, ToolCallState,
-    ToolTime,
+    AssistantContent, CreatedTime, InboxDelivery, SessionCreateInput, SessionForkBoundary,
+    SessionForkRef, SessionInfo, SessionMessage, SessionOutcome, SessionRevert, SessionTime,
+    SessionUpdateInput, StepSnapshot, TokenCacheUsage, TokenUsage, ToolCallState, ToolTime,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
 use crate::migrate::now_millis;
 use crate::store::{PiguDb, ensure_project_for_directory};
+
+const BASE62_CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static MONOTONIC_MSG_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a chronologically ascending `msg_<12-hex-time-counter><14-base62>` identifier
+/// wire-compatible with `@opencode/schema`'s `SessionMessage.ID.create()`.
+#[must_use]
+pub fn generate_ascending_message_id() -> String {
+    let ts_ms = u64::try_from(now_millis().max(0)).unwrap_or(0);
+    let candidate = ts_ms.saturating_mul(0x1000).saturating_add(1);
+    let mut prev = MONOTONIC_MSG_CLOCK.load(Ordering::Relaxed);
+    let packed = loop {
+        let next = if candidate > prev {
+            candidate
+        } else {
+            prev.saturating_add(1)
+        };
+        match MONOTONIC_MSG_CLOCK.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next,
+            Err(actual) => prev = actual,
+        }
+    };
+    let mut id = String::with_capacity(30);
+    id.push_str("msg_");
+    let bytes = packed.to_be_bytes();
+    for byte in &bytes[2..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    let rand_bytes = *Uuid::new_v4().as_bytes();
+    for byte in &rand_bytes[..14] {
+        id.push(char::from(BASE62_CHARS[usize::from(*byte) % 62]));
+    }
+    id
+}
+
+/// Summary returned by [`PiguDb::commit_session_revert`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitRevertResult {
+    /// Boundary message ID that was committed (`to` field of `session.revert.committed`).
+    pub boundary_message_id: String,
+    /// Number of messages truncated at or after the boundary.
+    pub deleted_messages: usize,
+    /// Updated session metadata after detaching `nativeSessionID`.
+    pub metadata: Option<Value>,
+}
+
+/// Aggregated shadow-Git snapshot range for one turn (or turn range) in `session_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSnapshotRange {
+    /// Earliest pre-step shadow-Git tree ID recorded in the turn range.
+    pub start_tree: String,
+    /// Latest post-step shadow-Git tree ID recorded in the turn range (`None` while step is running).
+    pub end_tree: Option<String>,
+    /// Deduplicated list of project-relative paths touched across assistant steps in the turn range.
+    pub files: Vec<String>,
+}
 
 /// Filter parameters for [`PiguDb::list_sessions_full`].
 #[derive(Debug, Clone, Default)]
@@ -477,7 +543,7 @@ impl PiguDb {
     ) -> DbResult<EnqueueInboxOutcome> {
         let now = now_millis();
         let is_idempotent_kind = matches!(item_type, "user" | "synthetic");
-        let item_id = id.unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple()));
+        let item_id = id.unwrap_or_else(generate_ascending_message_id);
         let payload_json = serde_json::to_string(payload)?;
 
         self.with_conn_mut(|conn| {
@@ -885,11 +951,23 @@ impl PiguDb {
     /// `compaction` message if one exists, otherwise from the beginning of the session).
     pub fn load_session_context(&self, session_id: &str) -> DbResult<Vec<SessionMessage>> {
         self.with_conn(|conn| {
-            if get_session_inner(conn, session_id)?.is_none() {
+            let Some(session_info) = get_session_inner(conn, session_id)? else {
                 return Err(DbError::SessionNotFound(session_id.to_owned()));
-            }
+            };
 
-            // Find the sequence number of the latest completed compaction message, if any.
+            let max_seq: Option<i64> = if let Some(ref revert) = session_info.revert {
+                conn.query_row(
+                    "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                    params![session_id, revert.message_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+
+            // Find the sequence number of the latest completed compaction message before any
+            // staged revert boundary.
             let mut compaction_stmt = conn.prepare(
                 "SELECT seq, data
                  FROM session_message
@@ -901,6 +979,9 @@ impl PiguDb {
                 .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (seq, raw) in compactions {
+                if max_seq.is_some_and(|bound| seq >= bound) {
+                    continue;
+                }
                 if let Ok(val) = serde_json::from_str::<Value>(&raw)
                     && val.get("status").and_then(Value::as_str) == Some("completed")
                 {
@@ -909,15 +990,27 @@ impl PiguDb {
                 }
             }
 
-            let mut stmt = conn.prepare(
-                "SELECT id, data
-                 FROM session_message
-                 WHERE session_id = ?1 AND seq >= ?2
-                 ORDER BY seq ASC",
-            )?;
-            let raw_rows: Vec<(String, String)> = stmt
-                .query_map(params![session_id, min_seq], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let raw_rows: Vec<(String, String)> = if let Some(bound) = max_seq {
+                let mut stmt = conn.prepare(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1 AND seq >= ?2 AND seq < ?3
+                     ORDER BY seq ASC",
+                )?;
+                stmt.query_map(params![session_id, min_seq, bound], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1 AND seq >= ?2
+                     ORDER BY seq ASC",
+                )?;
+                stmt.query_map(params![session_id, min_seq], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
 
             let mut messages = Vec::with_capacity(raw_rows.len());
             for (msg_id, raw_json) in raw_rows {
@@ -1162,6 +1255,7 @@ impl PiguDb {
     }
 
     /// Moves a session to a new directory (and updates its owning project record).
+    /// Moves a session to another project directory and updates its owning `project_id`.
     pub fn move_session_directory(
         &self,
         session_id: &str,
@@ -1181,6 +1275,424 @@ impl PiguDb {
                 .ok_or_else(|| DbError::SessionNotFound(session_id.to_owned()))
         })
     }
+
+    /// Computes the map of `project_relative_path -> earliest pre-step snapshot tree ID`
+    /// across all assistant steps strictly after `boundary_message_id`.
+    pub fn plan_revert_files(
+        &self,
+        session_id: &str,
+        boundary_message_id: &str,
+    ) -> DbResult<BTreeMap<String, String>> {
+        self.with_conn(|conn| {
+            if get_session_inner(conn, session_id)?.is_none() {
+                return Err(DbError::SessionNotFound(session_id.to_owned()));
+            }
+            let boundary_seq: i64 = conn
+                .query_row(
+                    "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                    params![session_id, boundary_message_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::MessageNotFound(boundary_message_id.to_owned()))?;
+
+            let mut stmt = conn.prepare(
+                "SELECT data
+                 FROM session_message
+                 WHERE session_id = ?1 AND type = 'assistant' AND seq > ?2
+                 ORDER BY seq ASC",
+            )?;
+            let raw_rows: Vec<String> = stmt
+                .query_map(params![session_id, boundary_seq], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut files: BTreeMap<String, String> = BTreeMap::new();
+            for raw in raw_rows {
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(snap_val) = val.get("snapshot") else {
+                    continue;
+                };
+                let Ok(snap) = serde_json::from_value::<StepSnapshot>(snap_val.clone()) else {
+                    continue;
+                };
+                let Some(start) = snap.start.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                for file in snap.files.unwrap_or_default() {
+                    if !file.trim().is_empty() {
+                        files.entry(file).or_insert_with(|| start.clone());
+                    }
+                }
+            }
+            Ok(files)
+        })
+    }
+
+    /// Resolves the shadow-Git snapshot range (`start_tree`, `end_tree`, touched `files`) for the
+    /// turn containing `from` (or the newest user turn when `from` is `None`), optionally extended
+    /// through `to`'s turn.
+    pub fn resolve_turn_snapshot_range(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> DbResult<Option<TurnSnapshotRange>> {
+        self.with_conn(|conn| {
+            let Some(session) = get_session_inner(conn, session_id)? else {
+                return Err(DbError::SessionNotFound(session_id.to_owned()));
+            };
+
+            let mut stmt = conn.prepare(
+                "SELECT id, type, data
+                 FROM session_message
+                 WHERE session_id = ?1
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows: Vec<(String, String, String)> = stmt
+                .query_map(params![session_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            // Hide messages at or after a staged revert boundary.
+            if let Some(ref revert) = session.revert
+                && let Some(pos) = rows.iter().position(|(id, _, _)| id == &revert.message_id)
+            {
+                rows.truncate(pos);
+            }
+
+            let from_idx = if let Some(from_id) = from {
+                rows.iter()
+                    .position(|(id, _, _)| id == from_id)
+                    .ok_or_else(|| DbError::MessageNotFound(from_id.to_owned()))?
+            } else {
+                let Some(idx) = rows.iter().rposition(|(_, ty, _)| ty == "user") else {
+                    return Ok(None);
+                };
+                idx
+            };
+
+            let to_idx = if let Some(to_id) = to {
+                let idx = rows
+                    .iter()
+                    .position(|(id, _, _)| id == to_id)
+                    .ok_or_else(|| DbError::MessageNotFound(to_id.to_owned()))?;
+                if idx < from_idx { from_idx } else { idx }
+            } else {
+                from_idx
+            };
+
+            let has_idle = rows.iter().any(|(_, ty, _)| ty == "idle");
+            let range_start = if has_idle {
+                rows[..from_idx]
+                    .iter()
+                    .rposition(|(_, ty, _)| ty == "idle")
+                    .map_or(0, |idle_idx| idle_idx + 1)
+            } else {
+                from_idx
+            };
+            let range_end = if has_idle {
+                rows[(to_idx + 1)..]
+                    .iter()
+                    .position(|(_, ty, _)| ty == "idle")
+                    .map_or(rows.len(), |offset| to_idx + 1 + offset)
+            } else {
+                rows[(to_idx + 1)..]
+                    .iter()
+                    .position(|(_, ty, _)| ty == "user")
+                    .map_or(rows.len(), |offset| to_idx + 1 + offset)
+            };
+
+            let mut start_tree: Option<String> = None;
+            let mut end_tree: Option<String> = None;
+            let mut files: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+
+            for (_, ty, raw) in &rows[range_start..range_end] {
+                if ty != "assistant" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                let Some(snap_val) = val.get("snapshot") else {
+                    continue;
+                };
+                let Ok(snap) = serde_json::from_value::<StepSnapshot>(snap_val.clone()) else {
+                    continue;
+                };
+                if start_tree.is_none() {
+                    start_tree = snap.start.filter(|s| !s.trim().is_empty());
+                }
+                end_tree = snap.end.filter(|s| !s.trim().is_empty());
+                for file in snap.files.unwrap_or_default() {
+                    if !file.trim().is_empty() && seen.insert(file.clone()) {
+                        files.push(file);
+                    }
+                }
+            }
+
+            Ok(start_tree.map(|start| TurnSnapshotRange {
+                start_tree: start,
+                end_tree,
+                files,
+            }))
+        })
+    }
+
+    /// Persists or clears the staged `revert` column on `session_v2`.
+    pub fn set_session_revert(
+        &self,
+        session_id: &str,
+        revert: Option<&SessionRevert>,
+    ) -> DbResult<SessionInfo> {
+        let now = now_millis();
+        let revert_json = revert.map(serde_json::to_string).transpose()?;
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE session_v2 SET revert = ?2, time_updated = ?3 WHERE id = ?1",
+                params![session_id, revert_json, now],
+            )?;
+            if changed == 0 {
+                return Err(DbError::SessionNotFound(session_id.to_owned()));
+            }
+            get_session_inner(conn, session_id)?
+                .ok_or_else(|| DbError::SessionNotFound(session_id.to_owned()))
+        })
+    }
+
+    /// Atomically commits a staged session revert:
+    /// - deletes all `session_message` / `session_part` rows at or after the staged boundary;
+    /// - drops pending `session_inbox` items hidden by the revert;
+    /// - detaches `metadata.nativeSessionID` and marks `metadata.nativeSessionDetached = true`
+    ///   so any subsequent native CLI turn spawns a fresh upstream thread from the surviving history;
+    /// - clears `session_v2.revert`.
+    pub fn commit_session_revert(&self, session_id: &str) -> DbResult<Option<CommitRevertResult>> {
+        let now = now_millis();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let Some(session) = get_session_inner(&tx, session_id)? else {
+                return Err(DbError::SessionNotFound(session_id.to_owned()));
+            };
+            let Some(revert) = session.revert else {
+                return Ok(None);
+            };
+
+            let boundary_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                    params![session_id, revert.message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let deleted_messages = if let Some(seq) = boundary_seq {
+                tx.execute(
+                    "DELETE FROM session_part
+                     WHERE session_id = ?1
+                       AND message_id IN (
+                           SELECT id FROM session_message WHERE session_id = ?1 AND seq >= ?2
+                       )",
+                    params![session_id, seq],
+                )?;
+                tx.execute(
+                    "DELETE FROM session_message WHERE session_id = ?1 AND seq >= ?2",
+                    params![session_id, seq],
+                )?
+            } else {
+                0
+            };
+
+            tx.execute(
+                "DELETE FROM session_inbox WHERE session_id = ?1",
+                params![session_id],
+            )?;
+
+            // Detach upstream native CLI session ID so Codex/Claude/Agy/DSH/Cursor/OpenCode
+            // never resume a stale un-reverted upstream thread on the next turn.
+            let mut meta = session.metadata.unwrap_or_else(|| json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("nativeSessionID");
+                obj.insert("nativeSessionDetached".to_owned(), Value::Bool(true));
+            }
+            let meta_json = serde_json::to_string(&meta)?;
+
+            tx.execute(
+                "UPDATE session_v2
+                 SET revert = NULL, metadata = ?2, time_updated = ?3
+                 WHERE id = ?1",
+                params![session_id, meta_json, now],
+            )?;
+            tx.commit()?;
+
+            Ok(Some(CommitRevertResult {
+                boundary_message_id: revert.message_id,
+                deleted_messages,
+                metadata: Some(meta),
+            }))
+        })
+    }
+
+    /// Forks a session by copying projected history before `before_message_id` (or full active
+    /// history when `before_message_id` is `None`) into a new independent session.
+    ///
+    /// Strips `nativeSessionID` and sets `nativeSessionDetached = true` on the fork so continuing
+    /// the forked session starts a fresh upstream native CLI thread instead of mutating the parent's.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        before_message_id: Option<&str>,
+    ) -> DbResult<SessionInfo> {
+        let now = now_millis();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let source = get_session_inner(&tx, source_session_id)?
+                .ok_or_else(|| DbError::SessionNotFound(source_session_id.to_owned()))?;
+
+            let (cutoff_seq, explicit_before): (Option<i64>, Option<String>) =
+                if let Some(before_id) = before_message_id {
+                    let seq: i64 = tx
+                        .query_row(
+                            "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                            params![source_session_id, before_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| DbError::MessageNotFound(before_id.to_owned()))?;
+                    (Some(seq), Some(before_id.to_owned()))
+                } else if let Some(ref revert) = source.revert {
+                    let seq: Option<i64> = tx
+                        .query_row(
+                            "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                            params![source_session_id, revert.message_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    (seq, seq.map(|_| revert.message_id.clone()))
+                } else {
+                    (None, None)
+                };
+
+            let rows: Vec<(String, String)> = if let Some(bound) = cutoff_seq {
+                let mut stmt = tx.prepare(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1 AND seq < ?2
+                     ORDER BY seq ASC",
+                )?;
+                stmt.query_map(params![source_session_id, bound], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT id, data
+                     FROM session_message
+                     WHERE session_id = ?1
+                     ORDER BY seq ASC",
+                )?;
+                stmt.query_map(params![source_session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let mut decoded_messages = Vec::with_capacity(rows.len());
+            let mut last_source_id: Option<String> = None;
+            for (msg_id, raw_json) in rows {
+                if let Some(msg) = decode_stored_message(&tx, source_session_id, &msg_id, &raw_json)?
+                {
+                    last_source_id = Some(msg_id);
+                    decoded_messages.push(msg);
+                }
+            }
+
+            let fork_boundary = if let Some(bid) = explicit_before {
+                Some(SessionForkBoundary::Before { message_id: bid })
+            } else {
+                last_source_id.map(|lid| SessionForkBoundary::Through { message_id: lid })
+            };
+
+            let new_id = format!("ses_{}", Uuid::new_v4().simple());
+            let slug = format!("s-{}", &new_id[..new_id.len().min(12)]);
+            let fork_title = source.title.as_deref().map(|t| {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    "Forked session".to_owned()
+                } else if trimmed.ends_with(" (fork)") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed} (fork)")
+                }
+            });
+
+            let mut meta = source.metadata.unwrap_or_else(|| json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("nativeSessionID");
+                obj.remove("externalID");
+                obj.remove("filePath");
+                obj.remove("syncedFileSize");
+                obj.remove("syncedMtimeMs");
+                obj.insert("nativeSessionDetached".to_owned(), Value::Bool(true));
+            }
+            let meta_json = serde_json::to_string(&meta)?;
+            let model_json = source
+                .model
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let permission_json = source
+                .permissions
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let boundary_json = fork_boundary
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+
+            tx.execute(
+                "INSERT INTO session_v2 (
+                    id, project_id, workspace_id, parent_id, fork_session_id, fork_boundary,
+                    slug, directory, path, title, version, metadata, permission, agent, model,
+                    time_created, time_updated, time_idle, idle_outcome
+                ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?14, 'succeeded')",
+                params![
+                    new_id,
+                    source.project_id,
+                    source_session_id,
+                    boundary_json,
+                    slug,
+                    source.location.directory,
+                    source.subpath,
+                    fork_title,
+                    env!("CARGO_PKG_VERSION"),
+                    meta_json,
+                    permission_json,
+                    source.agent,
+                    model_json,
+                    now,
+                ],
+            )?;
+
+            for msg in decoded_messages {
+                let mut val = serde_json::to_value(&msg)?;
+                let new_msg_id = generate_ascending_message_id();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("id".to_owned(), Value::String(new_msg_id));
+                    obj.insert("sessionID".to_owned(), Value::String(new_id.clone()));
+                }
+                if let Ok(rewritten) = serde_json::from_value::<SessionMessage>(val) {
+                    insert_message_in_tx(&tx, &new_id, &rewritten, now)?;
+                }
+            }
+
+            let created = get_session_inner(&tx, &new_id)?
+                .ok_or_else(|| DbError::SessionNotFound(new_id.clone()))?;
+            tx.commit()?;
+            Ok(created)
+        })
+    }
 }
 
 const SESSION_COLUMNS: &str = "
@@ -1188,7 +1700,7 @@ const SESSION_COLUMNS: &str = "
     metadata, cost, tokens_input, tokens_output, tokens_reasoning,
     tokens_cache_read, tokens_cache_write, permission, agent, model,
     time_created, time_updated, time_busy, time_idle, time_viewed,
-    idle_outcome, time_archived
+    idle_outcome, time_archived, revert, fork_session_id, fork_boundary
 ";
 
 fn get_session_inner(conn: &Connection, session_id: &str) -> DbResult<Option<SessionInfo>> {
@@ -1204,6 +1716,9 @@ fn map_session_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo
     let permission_raw: Option<String> = row.get(15)?;
     let model_raw: Option<String> = row.get(17)?;
     let outcome_raw: Option<String> = row.get(23)?;
+    let revert_raw: Option<String> = row.get(25)?;
+    let fork_session_id: Option<String> = row.get(26)?;
+    let fork_boundary_raw: Option<String> = row.get(27)?;
 
     let metadata: Option<Value> = metadata_raw
         .as_deref()
@@ -1226,11 +1741,24 @@ fn map_session_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo
             }
         })
     });
+    let revert: Option<SessionRevert> = revert_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let fork: Option<SessionForkRef> = fork_session_id.and_then(|sid| {
+        let boundary = fork_boundary_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<SessionForkBoundary>(raw).ok())?;
+        Some(SessionForkRef {
+            session_id: sid,
+            boundary,
+        })
+    });
 
     Ok(SessionInfo {
         id: row.get(0)?,
         project_id: row.get(1)?,
         parent_id: row.get(3)?,
+        fork,
         slug: row.get(4)?,
         agent: row.get(16)?,
         model,
@@ -1258,6 +1786,7 @@ fn map_session_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo
         subpath: row.get(6)?,
         metadata,
         permissions,
+        revert,
     })
 }
 
@@ -1678,5 +2207,152 @@ mod tests {
             .unwrap();
         assert_eq!(updated.resource, "cargo *");
         assert!(db.remove_saved_permission(&saved.id).unwrap());
+    }
+
+    #[test]
+    fn revert_commit_truncates_messages_detaches_native_session_and_fork_copies_prefix() {
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        let id1 = generate_ascending_message_id();
+        let id2 = generate_ascending_message_id();
+        let id3 = generate_ascending_message_id();
+        assert!(
+            id1 < id2 && id2 < id3,
+            "ascending IDs must sort monotonically"
+        );
+
+        let session = db
+            .create_session(
+                &SessionCreateInput {
+                    title: Some("Revert Demo".into()),
+                    metadata: Some(json!({
+                        "source": "codex",
+                        "externalID": "thread-ext-1",
+                        "nativeSessionID": "thread-live-1",
+                    })),
+                    ..SessionCreateInput::default()
+                },
+                "/tmp/proj",
+            )
+            .unwrap();
+
+        db.append_message(
+            &session.id,
+            &SessionMessage::User {
+                id: id1.clone(),
+                session_id: session.id.clone(),
+                text: "turn 1".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: CreatedTime { created: 10 },
+            },
+        )
+        .unwrap();
+        db.append_message(
+            &session.id,
+            &SessionMessage::User {
+                id: id2.clone(),
+                session_id: session.id.clone(),
+                text: "turn 2".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: CreatedTime { created: 20 },
+            },
+        )
+        .unwrap();
+        db.append_message(
+            &session.id,
+            &SessionMessage::Assistant {
+                id: id3.clone(),
+                session_id: session.id.clone(),
+                agent: "build".into(),
+                model: ModelRef {
+                    provider_id: "local".into(),
+                    id: "codex/gpt-6.2-sol".into(),
+                    variant: None,
+                },
+                content: vec![AssistantContent::Text {
+                    text: "edited foo.rs".into(),
+                    native: None,
+                    created: Some(21),
+                    completed: Some(22),
+                }],
+                snapshot: Some(json!({
+                    "start": "1111111111111111111111111111111111111111",
+                    "end": "2222222222222222222222222222222222222222",
+                    "files": ["src/foo.rs"]
+                })),
+                finish: Some("stop".into()),
+                raw_finish: None,
+                native: None,
+                error: None,
+                retry: None,
+                metadata: None,
+                cost: 0.0,
+                tokens: TokenUsage::default(),
+                time: pigu_schema::session::AssistantTime {
+                    created: 21,
+                    streamed: Some(22),
+                    completed: Some(22),
+                },
+            },
+        )
+        .unwrap();
+
+        // Fork before turn 2 copies only turn 1 and detaches native session ID.
+        let forked = db.fork_session(&session.id, Some(&id2)).unwrap();
+        assert_eq!(forked.title.as_deref(), Some("Revert Demo (fork)"));
+        assert_eq!(
+            forked.fork.as_ref().map(|f| f.session_id.as_str()),
+            Some(session.id.as_str())
+        );
+        let fork_meta = forked.metadata.unwrap();
+        assert!(fork_meta.get("nativeSessionID").is_none());
+        assert_eq!(fork_meta["nativeSessionDetached"], json!(true));
+        let (fork_msgs, _) = db.list_messages(&forked.id, 10, 0, false).unwrap();
+        assert_eq!(fork_msgs.len(), 1);
+
+        // Plan revert files at turn 2 boundary.
+        let planned = db.plan_revert_files(&session.id, &id2).unwrap();
+        assert_eq!(
+            planned.get("src/foo.rs").map(String::as_str),
+            Some("1111111111111111111111111111111111111111")
+        );
+
+        // Stage revert and verify context hides boundary and later messages.
+        let staged_revert = SessionRevert {
+            message_id: id2.clone(),
+            part_id: None,
+            snapshot: Some("3333333333333333333333333333333333333333".into()),
+            files: Some(Vec::new()),
+        };
+        let staged = db
+            .set_session_revert(&session.id, Some(&staged_revert))
+            .unwrap();
+        assert_eq!(
+            staged.revert.as_ref().map(|r| r.message_id.as_str()),
+            Some(id2.as_str())
+        );
+        let ctx_staged = db.load_session_context(&session.id).unwrap();
+        assert_eq!(ctx_staged.len(), 1);
+        assert_eq!(ctx_staged[0].id(), id1);
+
+        // Commit revert truncates turn 2 + assistant and detaches nativeSessionID.
+        let committed = db.commit_session_revert(&session.id).unwrap().unwrap();
+        assert_eq!(committed.boundary_message_id, id2);
+        assert_eq!(committed.deleted_messages, 2);
+        let after = db.get_session(&session.id).unwrap().unwrap();
+        assert!(after.revert.is_none());
+        let after_meta = after.metadata.unwrap();
+        assert!(after_meta.get("nativeSessionID").is_none());
+        assert_eq!(after_meta["nativeSessionDetached"], json!(true));
+        let (remaining, _) = db.list_messages(&session.id, 10, 0, false).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id(), id1);
     }
 }

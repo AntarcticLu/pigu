@@ -6,7 +6,7 @@ use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use pigu_pty::git::{DiffOptions, vcs_diff};
@@ -791,21 +791,52 @@ pub async fn credential_remove(
 // 4. Session Diff, Command, Skill, and Move
 // ============================================================================
 
-/// `GET /api/session/{session_id}/diff`: computes Git file diffs for the session's workspace.
+/// Query params for `GET /api/session/{session_id}/diff`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionDiffQuery {
+    /// Optional user message ID whose turn to diff (defaults to newest turn).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Optional later user message ID extending the diff range through that turn.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Optional hunk context lines (omit for full-file patches).
+    #[serde(default)]
+    pub context: Option<u32>,
+}
+
+/// `GET /api/session/{session_id}/diff`: computes per-turn snapshot diffs (falling back to
+/// workspace Git diffs when no snapshots exist and no explicit turn boundary was requested).
 pub async fn session_diff(
     State(state): State<PiguServerState>,
     AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<SessionDiffQuery>,
 ) -> HandlerResult<impl IntoResponse> {
     let engine = state
         .engine()
         .ok_or_else(|| ApiError::unavailable("pigu-core", "SessionEngine unavailable"))?;
+    if let Some(turn_diffs) = engine
+        .session_diff(
+            &session_id,
+            query.from.as_deref(),
+            query.to.as_deref(),
+            query.context,
+        )
+        .await?
+    {
+        return Ok(Json(json!({ "data": turn_diffs })));
+    }
     let session = engine.get_session(&session_id)?;
     let dir = std::path::PathBuf::from(session.location.directory);
+    let context = query.context;
     let diffs = tokio::task::spawn_blocking(move || {
         vcs_diff(
             &dir,
             pigu_schema::vcs::VcsMode::Working,
-            &DiffOptions::default(),
+            &DiffOptions {
+                context,
+                ..DiffOptions::default()
+            },
         )
         .unwrap_or_default()
     })
@@ -999,13 +1030,22 @@ pub async fn session_command(
 #[derive(Debug, Deserialize)]
 pub struct SessionSkillPayload {
     /// Skill name / ID.
+    #[serde(alias = "id")]
     pub name: String,
     /// Optional user prompt accompanying the skill.
     #[serde(default)]
     pub arguments: Option<String>,
+    /// Optional resume flag (defaults to `true`).
+    #[serde(default = "default_resume_true")]
+    pub resume: bool,
 }
 
-/// `POST /api/experimental/session/{session_id}/skill`: invokes a skill inside the session.
+fn default_resume_true() -> bool {
+    true
+}
+
+/// `POST /api/experimental/session/{session_id}/skill`: invokes a skill inside the session,
+/// expanding its `SKILL.md` instructions when discovered on disk.
 pub async fn session_skill(
     State(state): State<PiguServerState>,
     AxumPath(session_id): AxumPath<String>,
@@ -1014,17 +1054,48 @@ pub async fn session_skill(
     let engine = state
         .engine()
         .ok_or_else(|| ApiError::unavailable("pigu-core", "SessionEngine unavailable"))?;
-    let prompt_text = match payload.arguments.as_deref().map(str::trim) {
-        Some(args) if !args.is_empty() => format!("Use skill `{}`: {args}", payload.name.trim()),
-        _ => format!("Use skill `{}`.", payload.name.trim()),
+    let session = engine.get_session(&session_id)?;
+    let dir = std::path::PathBuf::from(&session.location.directory);
+    let cfg = state.skill_config().clone();
+    let needle = payload.name.trim().to_owned();
+    let matched_skill = tokio::task::spawn_blocking(move || {
+        discover_skills(&dir, &cfg).ok().and_then(|skills| {
+            skills.into_iter().find(|s| {
+                s.id.eq_ignore_ascii_case(&needle) || s.name.eq_ignore_ascii_case(&needle)
+            })
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let args = payload.arguments.as_deref().map_or("", str::trim);
+    let prompt_text = if let Some(skill) = matched_skill {
+        let body = skill.content.trim();
+        if args.is_empty() {
+            format!(
+                "<skill name=\"{}\" path=\"{}\">\n{body}\n</skill>\n\nFollow the `{}` skill instructions for this workspace.",
+                skill.id, skill.path, skill.id
+            )
+        } else {
+            format!(
+                "<skill name=\"{}\" path=\"{}\">\n{body}\n</skill>\n\n{args}",
+                skill.id, skill.path
+            )
+        }
+    } else if !args.is_empty() {
+        format!("Use skill `{}`: {args}", payload.name.trim())
+    } else {
+        format!("Use skill `{}`.", payload.name.trim())
     };
+
     let id = engine
         .prompt(
             &session_id,
             SessionPromptInput {
                 text: prompt_text,
                 delivery: InboxDelivery::Steer,
-                resume: true,
+                resume: payload.resume,
                 ..SessionPromptInput::default()
             },
         )

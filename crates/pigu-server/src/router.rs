@@ -182,6 +182,22 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
             post(phase2_handlers::session_wait),
         )
         .route(
+            "/api/session/{session_id}/fork",
+            post(phase2_handlers::session_fork),
+        )
+        .route(
+            "/api/session/{session_id}/revert/stage",
+            post(phase2_handlers::session_revert_stage),
+        )
+        .route(
+            "/api/session/{session_id}/revert",
+            delete(phase2_handlers::session_revert_clear),
+        )
+        .route(
+            "/api/session/{session_id}/revert/commit",
+            post(phase2_handlers::session_revert_commit),
+        )
+        .route(
             "/api/session/{session_id}/diff",
             get(phase4_handlers::session_diff),
         )
@@ -1384,6 +1400,193 @@ mod tests {
         .unwrap();
         assert_eq!(reread_actor["displayName"], "Alice");
         assert_eq!(reread_actor["workspaceName"], "Field Ops");
+
+        state.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_router_serves_session_revert_and_fork_endpoints() {
+        use pigu_providers::ProviderRegistry;
+        use pigu_schema::session::{CreatedTime, SessionMessage};
+        use pigu_tools::McpManager;
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let cfg = PiguServerConfig {
+            default_directory: workspace.clone(),
+            home_dir: dir.path().join("home"),
+            config_dir: dir.path().join("config"),
+            memory_data_dir: dir.path().join("data"),
+            advertised_urls: vec!["http://127.0.0.1:4096".into()],
+            password: None,
+        };
+        let state = PiguServerState::with_engine_parts(
+            cfg,
+            db.clone(),
+            ProviderRegistry::empty(),
+            McpManager::new(),
+            true,
+        );
+        let app = build_standalone_router(state.clone());
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "title": "Undo HTTP Test" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let session_id = created["data"]["id"].as_str().unwrap().to_owned();
+
+        let m1 = pigu_db::generate_ascending_message_id();
+        let m2 = pigu_db::generate_ascending_message_id();
+        db.append_message(
+            &session_id,
+            &SessionMessage::User {
+                id: m1.clone(),
+                session_id: session_id.clone(),
+                text: "first".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: CreatedTime { created: 10 },
+            },
+        )
+        .unwrap();
+        db.append_message(
+            &session_id,
+            &SessionMessage::User {
+                id: m2.clone(),
+                session_id: session_id.clone(),
+                text: "second".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: CreatedTime { created: 20 },
+            },
+        )
+        .unwrap();
+
+        // 1. Fork before m2
+        let fork_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/fork"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "before": m2 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), StatusCode::OK);
+        let forked: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(fork_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let fork_id = forked["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(forked["data"]["fork"]["sessionID"], session_id);
+        let (fork_msgs, _) = db.list_messages(&fork_id, 10, 0, false).unwrap();
+        assert_eq!(fork_msgs.len(), 1);
+
+        // 2. Stage revert at m2
+        let stage_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/revert/stage"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "messageID": m2 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stage_resp.status(), StatusCode::OK);
+        let staged: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(stage_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(staged["data"]["messageID"], m2);
+
+        // 3. Clear (redo) revert
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/session/{session_id}/revert"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            db.get_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .revert
+                .is_none()
+        );
+
+        // 4. Stage again & commit revert -> m2 truncated
+        let restage_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/revert/stage"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "messageID": m2 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restage_resp.status(), StatusCode::OK);
+
+        let commit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/revert/commit"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_resp.status(), StatusCode::NO_CONTENT);
+        let (after_msgs, _) = db.list_messages(&session_id, 10, 0, false).unwrap();
+        assert_eq!(after_msgs.len(), 1);
+        assert_eq!(after_msgs[0].id(), m1);
 
         state.shutdown_async().await;
     }

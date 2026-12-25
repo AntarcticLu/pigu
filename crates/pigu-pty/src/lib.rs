@@ -8,5 +8,6 @@ pub mod git;
 pub mod memory;
 pub mod pty;
 pub mod skill;
+pub mod snapshot;
 
 pub use error::{HostError, HostResult};

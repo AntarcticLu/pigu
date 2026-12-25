@@ -2,19 +2,22 @@
 //! process-local [`SessionEngine`] run coordinator.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pigu_db::{DbError, EnqueueInboxOutcome, PiguDb, SessionListFilter};
+use pigu_db::{
+    DbError, EnqueueInboxOutcome, PiguDb, SessionListFilter, generate_ascending_message_id,
+};
 use pigu_providers::{
-    AssistantMessageBlock, ChatMessage, ChatRequest, NativeMcpBridgeConfig, ProviderRegistry,
-    StreamChunk, UserContentPart, parse_image_data_uri, run_native_compact,
+    AssistantMessageBlock, ChatMessage, ChatRequest, NativeCliContext, NativeMcpBridgeConfig,
+    ProviderRegistry, StreamChunk, UserContentPart, parse_image_data_uri, run_native_compact,
     supports_native_slash_command,
 };
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
-use pigu_pty::skill::SkillDiscoveryConfig;
+use pigu_pty::skill::{SkillDiscoveryConfig, discover_skills};
+use pigu_pty::snapshot::SnapshotStore;
 use pigu_schema::event::event_types;
 use pigu_schema::memory::MemorySnapshotInput;
 use pigu_schema::permission::PermissionDecision;
@@ -23,12 +26,13 @@ use pigu_schema::session::{
     AssistantContent, AssistantTime, CreatedTime, ExternalSourceApp, InboxDelivery,
     PromptFileAttachment, ReasoningTime, SessionCompactInput, SessionCreateInput, SessionError,
     SessionInboxItem, SessionInfo, SessionMessage, SessionOutcome, SessionPromptInput,
-    SessionSyntheticInput, SessionUpdateInput, ShellTime, TokenUsage, ToolCallState,
-    ToolOutputContent, ToolTime,
+    SessionRevert, SessionRevertStageInput, SessionSyntheticInput, SessionUpdateInput, ShellTime,
+    StepSnapshot, TokenUsage, ToolCallState, ToolOutputContent, ToolTime,
 };
 use pigu_schema::swarm::{
     SWARM_MEMBER_METADATA_KEY, SWARM_ROLE_METADATA_KEY, SWARM_ROOT_SESSION_METADATA_KEY,
 };
+use pigu_schema::vcs::FileDiffInfo;
 use pigu_tools::vscode::{default_bridge_config_path, fetch_vscode_state, format_vscode_context};
 use pigu_tools::{McpManager, TodoStore, ToolContext, ToolRegistry};
 use serde_json::{Value, json};
@@ -94,6 +98,7 @@ struct EngineInner {
     forms: FormBroker,
     memory: MemoryStore,
     skill_config: SkillDiscoveryConfig,
+    snapshots: SnapshotStore,
     todos: TodoStore,
     active: Mutex<BTreeMap<String, ActiveDrain>>,
     shutting_down: AtomicBool,
@@ -128,6 +133,7 @@ impl SessionEngine {
             home_dir: config.home_dir.clone(),
             config_dir: config.config_dir.clone(),
         };
+        let snapshots = SnapshotStore::new(config.memory_data_dir.clone());
         Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -141,6 +147,7 @@ impl SessionEngine {
                 forms,
                 memory,
                 skill_config,
+                snapshots,
                 todos: TodoStore::new(),
                 active: Mutex::new(BTreeMap::new()),
                 shutting_down: AtomicBool::new(false),
@@ -291,7 +298,7 @@ impl SessionEngine {
             .set_session_agent(session_id, agent_id)
             .map_err(map_db_err)?;
         let marker = SessionMessage::AgentSwitched {
-            id: format!("msg_{}", Uuid::new_v4().simple()),
+            id: generate_ascending_message_id(),
             session_id: session_id.to_owned(),
             agent: agent_id.to_owned(),
             previous: prev.clone(),
@@ -318,7 +325,7 @@ impl SessionEngine {
             .set_session_model(session_id, model)
             .map_err(map_db_err)?;
         let marker = SessionMessage::ModelSwitched {
-            id: format!("msg_{}", Uuid::new_v4().simple()),
+            id: generate_ascending_message_id(),
             session_id: session_id.to_owned(),
             model: model.clone(),
             previous: prev.clone(),
@@ -368,6 +375,277 @@ impl SessionEngine {
     pub async fn active_sessions(&self) -> Vec<String> {
         let guard = self.inner.active.lock().await;
         guard.keys().cloned().collect()
+    }
+
+    /// Returns whether `session_id` currently has an active drain loop in this process.
+    pub async fn is_active(&self, session_id: &str) -> bool {
+        let guard = self.inner.active.lock().await;
+        guard.contains_key(session_id)
+    }
+
+    /// Stages (or moves) a reversible rollback boundary at `input.message_id`, restoring workspace
+    /// files captured by shadow-Git snapshots unless `input.files == Some(false)`.
+    pub async fn revert_stage(
+        &self,
+        session_id: &str,
+        input: SessionRevertStageInput,
+    ) -> CoreResult<SessionRevert> {
+        let session = self.get_session(session_id)?;
+        if self.is_active(session_id).await {
+            return Err(CoreError::SessionBusy(session_id.to_owned()));
+        }
+
+        let next_files = self
+            .inner
+            .db
+            .plan_revert_files(session_id, &input.message_id)
+            .map_err(map_db_err)?;
+        let apply_files = input.files.unwrap_or(true);
+
+        let snapshots = self.inner.snapshots.clone();
+        let project_id = session.project_id.clone();
+        let cwd = PathBuf::from(&session.location.directory);
+        let prior_revert = session.revert.clone();
+        let next_files_clone = next_files.clone();
+
+        let (original_snapshot, diff_files) = tokio::task::spawn_blocking(move || {
+            let original = prior_revert
+                .as_ref()
+                .and_then(|r| r.snapshot.clone())
+                .or_else(|| match snapshots.capture(&project_id, &cwd) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        warn!(error = %err, "failed to capture pre-revert workspace snapshot");
+                        None
+                    }
+                });
+
+            let mut restore_map: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(ref orig) = original
+                && let Some(ref prior) = prior_revert
+            {
+                for file in prior.files.as_deref().unwrap_or_default() {
+                    restore_map.insert(file.file.clone(), orig.clone());
+                }
+            }
+            if apply_files {
+                for (file, start_tree) in &next_files_clone {
+                    restore_map.insert(file.clone(), start_tree.clone());
+                }
+            }
+            if !restore_map.is_empty()
+                && let Err(err) = snapshots.restore_files(&project_id, &cwd, &restore_map)
+            {
+                warn!(error = %err, "failed to restore workspace files during revert.stage");
+            }
+
+            let paths: Vec<String> = if apply_files {
+                next_files_clone.keys().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let diffs = if let Some(ref orig) = original
+                && !paths.is_empty()
+            {
+                let after = snapshots
+                    .capture(&project_id, &cwd)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| orig.clone());
+                snapshots
+                    .diff_trees(&project_id, &cwd, orig, &after, &paths)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (original, diffs)
+        })
+        .await
+        .map_err(|err| CoreError::InvalidRequest(format!("snapshot task failed: {err}")))?;
+
+        let revert = SessionRevert {
+            message_id: input.message_id,
+            part_id: None,
+            snapshot: original_snapshot,
+            files: Some(diff_files),
+        };
+        let _ = self
+            .inner
+            .db
+            .set_session_revert(session_id, Some(&revert))
+            .map_err(map_db_err)?;
+        self.inner.bus.publish(
+            event_types::SESSION_REVERT_STAGED,
+            Some(&session.location.directory),
+            json!({
+                "sessionID": session_id,
+                "revert": revert,
+            }),
+        );
+        Ok(revert)
+    }
+
+    /// Clears a staged revert (redo), restoring any reverted workspace files back to the
+    /// pre-revert snapshot and resuming queued work if present.
+    pub async fn revert_clear(&self, session_id: &str) -> CoreResult<()> {
+        let session = self.get_session(session_id)?;
+        if self.is_active(session_id).await {
+            return Err(CoreError::SessionBusy(session_id.to_owned()));
+        }
+        let Some(revert) = session.revert else {
+            return Ok(());
+        };
+
+        if let Some(original) = revert.snapshot
+            && let Some(files) = revert.files
+            && !files.is_empty()
+        {
+            let snapshots = self.inner.snapshots.clone();
+            let project_id = session.project_id.clone();
+            let cwd = PathBuf::from(&session.location.directory);
+            let restore_map: BTreeMap<String, String> = files
+                .into_iter()
+                .map(|f| (f.file, original.clone()))
+                .collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = snapshots.restore_files(&project_id, &cwd, &restore_map) {
+                    warn!(error = %err, "failed to restore workspace files during revert.clear");
+                }
+            })
+            .await;
+        }
+
+        let _ = self
+            .inner
+            .db
+            .set_session_revert(session_id, None)
+            .map_err(map_db_err)?;
+        self.inner.bus.publish(
+            event_types::SESSION_REVERT_CLEARED,
+            Some(&session.location.directory),
+            json!({ "sessionID": session_id }),
+        );
+        if !self
+            .inner
+            .db
+            .list_inbox(session_id)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            self.wake(session_id).await;
+        }
+        Ok(())
+    }
+
+    /// Permanently commits a staged revert: truncates messages at or after the staged boundary,
+    /// drops hidden pending inputs, and detaches any upstream native CLI session ID so the next
+    /// prompt continues from the surviving history in a fresh upstream thread.
+    pub async fn revert_commit(&self, session_id: &str) -> CoreResult<()> {
+        let session = self.get_session(session_id)?;
+        if self.is_active(session_id).await {
+            return Err(CoreError::SessionBusy(session_id.to_owned()));
+        }
+        let Some(committed) = self
+            .inner
+            .db
+            .commit_session_revert(session_id)
+            .map_err(map_db_err)?
+        else {
+            return Ok(());
+        };
+        let dir = Some(session.location.directory.as_str());
+        self.inner.bus.publish(
+            event_types::SESSION_REVERT_COMMITTED,
+            dir,
+            json!({
+                "sessionID": session_id,
+                "to": committed.boundary_message_id,
+            }),
+        );
+        if let Some(meta) = committed.metadata {
+            self.inner.bus.publish(
+                event_types::SESSION_METADATA_UPDATED,
+                dir,
+                json!({
+                    "sessionID": session_id,
+                    "metadata": meta,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Forks a session by copying projected history before `before` (or full active history when
+    /// omitted) into a new independent session with detached upstream native CLI state.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        before: Option<&str>,
+    ) -> CoreResult<SessionInfo> {
+        let forked = self
+            .inner
+            .db
+            .fork_session(source_session_id, before)
+            .map_err(map_db_err)?;
+        self.inner.bus.publish(
+            event_types::SESSION_CREATED,
+            Some(&forked.location.directory),
+            serde_json::to_value(&forked).unwrap_or(Value::Null),
+        );
+        Ok(forked)
+    }
+
+    /// Computes structured per-turn diffs from recorded shadow-Git snapshots.
+    ///
+    /// Returns `Ok(None)` only when neither `from` nor `to` was specified AND no recorded
+    /// snapshot exists (signaling callers to fall back to working-tree `vcs_diff`).
+    pub async fn session_diff(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        context: Option<u32>,
+    ) -> CoreResult<Option<Vec<FileDiffInfo>>> {
+        let session = self.get_session(session_id)?;
+        let range = self
+            .inner
+            .db
+            .resolve_turn_snapshot_range(session_id, from, to)
+            .map_err(map_db_err)?;
+        let Some(range) = range else {
+            if from.is_some() || to.is_some() {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(None);
+        };
+        let snapshots = self.inner.snapshots.clone();
+        let project_id = session.project_id.clone();
+        let cwd = PathBuf::from(&session.location.directory);
+        let diffs = tokio::task::spawn_blocking(move || {
+            let end_tree = match range.end_tree {
+                Some(end) => Some(end),
+                None => snapshots.capture(&project_id, &cwd).ok().flatten(),
+            };
+            let Some(end_tree) = end_tree else {
+                return Vec::new();
+            };
+            if range.start_tree == end_tree {
+                return Vec::new();
+            }
+            snapshots
+                .diff_trees_with_context(
+                    &project_id,
+                    &cwd,
+                    &range.start_tree,
+                    &end_tree,
+                    &range.files,
+                    context,
+                )
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        Ok(Some(diffs))
     }
 
     /// Resolves the effective model for `session` (`session.model -> agent.model -> default`).
@@ -422,6 +700,9 @@ impl SessionEngine {
         input: SessionPromptInput,
     ) -> CoreResult<SessionInboxItem> {
         let session = self.get_session(session_id)?;
+        if session.revert.is_some() {
+            self.revert_commit(session_id).await?;
+        }
         let payload = json!({
             "text": input.text,
             "files": input.files,
@@ -519,7 +800,7 @@ impl SessionEngine {
             }
         };
 
-        if input.resume {
+        if input.resume && self.get_session(session_id)?.revert.is_none() {
             self.wake(session_id).await;
         }
         Ok(item)
@@ -542,6 +823,9 @@ impl SessionEngine {
         input: SessionCompactInput,
     ) -> CoreResult<SessionInboxItem> {
         let session = self.get_session(session_id)?;
+        if session.revert.is_some() {
+            self.revert_commit(session_id).await?;
+        }
         let outcome = self
             .inner
             .db
@@ -804,7 +1088,7 @@ impl SessionEngine {
             .and_then(|c| i32::try_from(c).ok());
         let now = now_millis();
         let msg = SessionMessage::Shell {
-            id: id.unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple())),
+            id: id.unwrap_or_else(generate_ascending_message_id),
             session_id: session_id.to_owned(),
             shell_id: Some(format!("shl_{}", Uuid::new_v4().simple())),
             command,
@@ -1065,7 +1349,7 @@ impl SessionEngine {
             );
         } else {
             let idle_msg = SessionMessage::Idle {
-                id: format!("msg_{}", Uuid::new_v4().simple()),
+                id: generate_ascending_message_id(),
                 session_id: session_id.clone(),
                 outcome: final_outcome,
                 error: final_error.clone(),
@@ -1137,7 +1421,13 @@ impl SessionEngine {
         let provider = self.inner.providers.resolve_provider(&model)?;
 
         let context_messages = self.inner.db.load_session_context(&session.id)?;
-        let chat_messages = build_chat_history(&context_messages);
+        let workspace_dir = PathBuf::from(&session.location.directory);
+        let skill_cfg = self.inner.skill_config.clone();
+        let chat_messages = tokio::task::spawn_blocking(move || {
+            build_chat_history(&context_messages, &workspace_dir, &skill_cfg)
+        })
+        .await
+        .unwrap_or_default();
         let tool_ctx = self.build_tool_context(session, cancel.clone());
         let collab_mode = resolve_collaboration_mode(session);
         let (enable_subagent, enable_swarm) = collab_mode.tool_flags();
@@ -1164,16 +1454,8 @@ impl SessionEngine {
             })
             .collect();
 
-        let system_blocks = self.build_system_prompts(session, agent).await;
-        let native_session_id = session
-            .metadata
-            .as_ref()
-            .and_then(|m| {
-                m.get("nativeSessionID")
-                    .or_else(|| m.get("externalID"))
-                    .and_then(Value::as_str)
-            })
-            .map(ToOwned::to_owned);
+        let (system_blocks, native_context) = self.build_system_prompts(session, agent).await;
+        let native_session_id = resolve_native_session_id(session);
 
         // When executing through a local native CLI engine (Codex, Claude, Antigravity, OpenCode,
         // DSH, etc.), acquire an ephemeral loopback Streamable-HTTP MCP Bridge lease so the CLI
@@ -1217,9 +1499,25 @@ impl SessionEngine {
             None
         };
 
-        let assistant_msg_id = format!("msg_{}", Uuid::new_v4().simple());
+        let assistant_msg_id = generate_ascending_message_id();
         let step_started = now_millis();
         let dir = Some(session.location.directory.as_str());
+
+        let step_start_snapshot = {
+            let snapshots = self.inner.snapshots.clone();
+            let project_id = session.project_id.clone();
+            let cwd = PathBuf::from(&session.location.directory);
+            tokio::task::spawn_blocking(move || match snapshots.capture(&project_id, &cwd) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    warn!(error = %err, "failed to capture pre-step workspace snapshot");
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        };
 
         let mut assistant_msg = SessionMessage::Assistant {
             id: assistant_msg_id.clone(),
@@ -1227,7 +1525,14 @@ impl SessionEngine {
             agent: agent.id.clone(),
             model: model.clone(),
             content: Vec::new(),
-            snapshot: None,
+            snapshot: step_start_snapshot.as_ref().map(|start| {
+                serde_json::to_value(StepSnapshot {
+                    start: Some(start.clone()),
+                    end: None,
+                    files: None,
+                })
+                .unwrap_or(Value::Null)
+            }),
             finish: None,
             raw_finish: None,
             native: None,
@@ -1267,6 +1572,7 @@ impl SessionEngine {
             session_id: session.id.clone(),
             native_session_id,
             mcp_bridge: mcp_bridge_cfg,
+            native_context: is_native_cli_model(&model).then_some(native_context),
         };
 
         let mut text_acc = String::new();
@@ -1955,7 +2261,7 @@ impl SessionEngine {
                 }
 
                 let synthetic_msg = SessionMessage::Synthetic {
-                    id: format!("msg_{}", Uuid::new_v4().simple()),
+                    id: generate_ascending_message_id(),
                     session_id: session.id.clone(),
                     text: CONTINUE_AFTER_INCOMPLETE_STREAM.to_owned(),
                     description: Some("Continue after interrupted stream".to_owned()),
@@ -2032,6 +2338,12 @@ impl SessionEngine {
 
             let structured = err.to_session_error();
             finalize_failed_assistant_message(&mut assistant_msg, structured.clone());
+            self.finalize_step_snapshot(
+                session,
+                step_start_snapshot.as_deref(),
+                &mut assistant_msg,
+            )
+            .await;
             let _ = self.inner.db.update_message(&session.id, &assistant_msg);
             self.inner.bus.publish(
                 event_types::SESSION_STEP_FAILED,
@@ -2278,6 +2590,8 @@ impl SessionEngine {
         }
 
         let completed_at = now_millis();
+        self.finalize_step_snapshot(session, step_start_snapshot.as_deref(), &mut assistant_msg)
+            .await;
         if let SessionMessage::Assistant { finish, time, .. } = &mut assistant_msg {
             *finish = Some(if had_tools {
                 "tool-calls".to_owned()
@@ -2329,10 +2643,9 @@ impl SessionEngine {
         cancel: CancellationToken,
     ) -> CoreResult<()> {
         let dir = Some(session.location.directory.as_str());
-        let msg_id = input_id.filter(|s| !s.is_empty()).map_or_else(
-            || format!("msg_{}", Uuid::new_v4().simple()),
-            ToOwned::to_owned,
-        );
+        let msg_id = input_id
+            .filter(|s| !s.is_empty())
+            .map_or_else(generate_ascending_message_id, ToOwned::to_owned);
         self.inner.bus.publish(
             event_types::SESSION_COMPACTION_STARTED,
             dir,
@@ -2350,18 +2663,9 @@ impl SessionEngine {
 
         // Delegate to vendor-native compaction first for supported native CLI engines
         // (Antigravity `/compact`, Claude Code `/compact`, Codex `thread/compact/start`).
-        let native_session_id = session
-            .metadata
-            .as_ref()
-            .and_then(|m| {
-                m.get("nativeSessionID")
-                    .or_else(|| m.get("externalID"))
-                    .and_then(Value::as_str)
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let native_session_id = resolve_native_session_id(session);
 
-        if let Some(native_sid) = native_session_id
+        if let Some(ref native_sid) = native_session_id
             && let Some((native_engine, binary_path)) =
                 self.inner.providers.resolve_native_engine(&model)
             && supports_native_slash_command(
@@ -2449,7 +2753,13 @@ impl SessionEngine {
 
         let provider = self.inner.providers.resolve_provider(&model)?;
 
-        let mut messages = build_chat_history(&context);
+        let workspace_dir = PathBuf::from(&session.location.directory);
+        let skill_cfg = self.inner.skill_config.clone();
+        let mut messages = tokio::task::spawn_blocking(move || {
+            build_chat_history(&context, &workspace_dir, &skill_cfg)
+        })
+        .await
+        .unwrap_or_default();
         messages.push(ChatMessage::User(vec![UserContentPart::Text(
             "Produce a concise, high-signal technical summary of our conversation so far (goals, completed changes, key file paths, open tasks, and constraints) so future steps can continue seamlessly."
                 .to_owned(),
@@ -2469,6 +2779,7 @@ impl SessionEngine {
             session_id: session.id.clone(),
             native_session_id: None,
             mcp_bridge: None,
+            native_context: None,
         };
 
         let (tx, mut rx) = mpsc::channel(64);
@@ -2560,7 +2871,7 @@ impl SessionEngine {
         &self,
         session: &SessionInfo,
         agent: &pigu_schema::provider::AgentInfo,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, NativeCliContext) {
         let mut blocks = Vec::new();
         if let Some(prompt) = &agent.prompt {
             blocks.push(prompt.clone());
@@ -2578,7 +2889,8 @@ impl SessionEngine {
             blocks.push(collab_instructions);
         }
 
-        // Inject enabled long-term Visual Memories.
+        // Inject enabled long-term Visual Memories (shared with both cloud models and native CLIs).
+        let mut memories_block = None;
         let store = self.inner.memory.clone();
         let dir_for_mem = session.location.directory.clone();
         if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
@@ -2594,14 +2906,15 @@ impl SessionEngine {
                 .map(|item| format!("- **{}**: {}", item.title, item.content.trim()))
                 .collect();
             if !active_memories.is_empty() {
-                blocks.push(format!(
-                    "# Pigu Persistent Memories\n{}",
-                    active_memories.join("\n")
-                ));
+                let formatted =
+                    format!("# Pigu Persistent Memories\n{}", active_memories.join("\n"));
+                blocks.push(formatted.clone());
+                memories_block = Some(formatted);
             }
         }
 
         // Layer 1 VS Code IDE context injection (ONLY for top-level user-facing sessions).
+        let mut ide_context_block = None;
         if is_top_level_session(session) {
             let bridge_cfg = default_bridge_config_path(&self.inner.config.home_dir);
             if let Some(state_resp) = fetch_vscode_state(
@@ -2613,11 +2926,61 @@ impl SessionEngine {
                 && state_resp.active
                 && let Some(state) = state_resp.state
             {
-                blocks.push(format_vscode_context(&state, &session.location.directory));
+                let formatted = format_vscode_context(&state, &session.location.directory);
+                blocks.push(formatted.clone());
+                ide_context_block = Some(formatted);
             }
         }
 
-        blocks
+        let native_context = NativeCliContext {
+            plan_mode: agent.id.eq_ignore_ascii_case("plan"),
+            memories: memories_block,
+            ide_context: ide_context_block,
+        };
+
+        (blocks, native_context)
+    }
+
+    async fn finalize_step_snapshot(
+        &self,
+        session: &SessionInfo,
+        start_tree: Option<&str>,
+        assistant_msg: &mut SessionMessage,
+    ) {
+        let Some(start) = start_tree.map(ToOwned::to_owned) else {
+            return;
+        };
+        let snapshots = self.inner.snapshots.clone();
+        let project_id = session.project_id.clone();
+        let cwd = PathBuf::from(&session.location.directory);
+        let start_for_task = start.clone();
+        let computed = tokio::task::spawn_blocking(move || {
+            let end = match snapshots.capture(&project_id, &cwd) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    warn!(error = %err, "failed to capture post-step workspace snapshot");
+                    None
+                }
+            };
+            let files = if let Some(ref end_tree) = end {
+                snapshots
+                    .changed_files(&project_id, &cwd, &start_for_task, end_tree)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            StepSnapshot {
+                start: Some(start_for_task),
+                end,
+                files: (!files.is_empty()).then_some(files),
+            }
+        })
+        .await;
+        if let Ok(step_snapshot) = computed
+            && let SessionMessage::Assistant { snapshot, .. } = assistant_msg
+        {
+            *snapshot = serde_json::to_value(step_snapshot).ok();
+        }
     }
 
     fn build_tool_context(&self, session: &SessionInfo, cancel: CancellationToken) -> ToolContext {
@@ -2636,6 +2999,26 @@ impl SessionEngine {
             cancel,
         }
     }
+}
+
+fn resolve_native_session_id(session: &SessionInfo) -> Option<String> {
+    let meta = session.metadata.as_ref()?;
+    if let Some(nsid) = meta
+        .get("nativeSessionID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(nsid.to_owned());
+    }
+    if meta.get("nativeSessionDetached").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    meta.get("externalID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 enum StepOutcome {
@@ -2776,6 +3159,18 @@ fn inbox_item_to_message(item: &SessionInboxItem) -> Option<SessionMessage> {
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let agents: Option<Vec<Value>> = item
+                .payload
+                .get("agents")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+                .cloned();
+            let skills: Option<Vec<Value>> = item
+                .payload
+                .get("skills")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+                .cloned();
             let metadata = item
                 .payload
                 .get("metadata")
@@ -2786,8 +3181,8 @@ fn inbox_item_to_message(item: &SessionInboxItem) -> Option<SessionMessage> {
                 session_id: item.session_id.clone(),
                 text,
                 files,
-                agents: None,
-                skills: None,
+                agents,
+                skills,
                 metadata,
                 time: item.time,
             })
@@ -2822,12 +3217,197 @@ fn inbox_item_to_message(item: &SessionInboxItem) -> Option<SessionMessage> {
     }
 }
 
-fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            )
+        {
+            out.push(u8::try_from((hi << 4) | lo).unwrap_or(b'?'));
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_file_uri_and_lines(raw_uri: &str) -> Option<(PathBuf, Option<(usize, usize)>)> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("media:") {
+        return None;
+    }
+    let (base, query) = trimmed
+        .split_once('?')
+        .map_or((trimmed, None), |(b, q)| (b, Some(q)));
+    let raw_path = base
+        .strip_prefix("file://localhost")
+        .or_else(|| base.strip_prefix("file://"))
+        .unwrap_or(base);
+    let decoded = percent_decode_path(raw_path);
+    if decoded.is_empty() {
+        return None;
+    }
+
+    let mut start_line: Option<usize> = None;
+    let mut end_line: Option<usize> = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "start" {
+                    start_line = v.parse::<usize>().ok().filter(|n| *n > 0);
+                } else if k == "end" {
+                    end_line = v.parse::<usize>().ok().filter(|n| *n > 0);
+                }
+            }
+        }
+    }
+    let lines = start_line.map(|s| {
+        let e = end_line.unwrap_or(s).max(s);
+        (s, e)
+    });
+    Some((PathBuf::from(decoded), lines))
+}
+
+fn format_attached_file_part(file: &PromptFileAttachment, workspace_dir: &Path) -> String {
+    const MAX_INLINE_LINES: usize = 200;
+    const MAX_INLINE_BYTES: usize = 16_384;
+
+    let candidate_uri = if file.uri.trim().is_empty() {
+        file.source
+            .as_ref()
+            .and_then(|s| s.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        file.uri.as_str()
+    };
+
+    if let Some((path, lines)) = parse_file_uri_and_lines(candidate_uri) {
+        let display_path = path
+            .strip_prefix(workspace_dir)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        if let Some((start, end)) = lines {
+            let abs_path = if path.is_absolute() {
+                path.clone()
+            } else {
+                workspace_dir.join(&path)
+            };
+            if let Ok(content) = std::fs::read_to_string(&abs_path) {
+                use std::fmt::Write;
+                let mut snippet = String::new();
+                for (zero_idx, line) in content.lines().enumerate() {
+                    let line_no = zero_idx + 1;
+                    if line_no < start {
+                        continue;
+                    }
+                    if line_no > end || (line_no - start) >= MAX_INLINE_LINES {
+                        break;
+                    }
+                    if snippet.len() + line.len() + 16 > MAX_INLINE_BYTES {
+                        snippet.push_str("... [truncated]\n");
+                        break;
+                    }
+                    let _ = writeln!(&mut snippet, "{line_no}: {line}");
+                }
+                if !snippet.is_empty() {
+                    return format!(
+                        "<attached_file path=\"{display_path}\" lines=\"{start}-{end}\">\n{}</attached_file>",
+                        snippet.trim_end()
+                    );
+                }
+            }
+            return format!("[Attached file: {display_path}#L{start}-L{end}]");
+        }
+        return match file
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(desc) => format!("[Attached file: {display_path} — {desc}]"),
+            None => format!("[Attached file: {display_path}]"),
+        };
+    }
+
+    let label = file
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(candidate_uri);
+    format!("[Attached file: {label}]")
+}
+
+fn build_chat_history(
+    messages: &[SessionMessage],
+    workspace_dir: &Path,
+    skill_config: &SkillDiscoveryConfig,
+) -> Vec<ChatMessage> {
+    let mut cached_skills = None;
     let mut out = Vec::new();
     for msg in messages {
         match msg {
-            SessionMessage::User { text, files, .. } => {
+            SessionMessage::User {
+                text,
+                files,
+                skills,
+                ..
+            } => {
                 let mut parts = Vec::new();
+                if let Some(skill_vals) = skills {
+                    for skill_val in skill_vals {
+                        let id = skill_val
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        let name = skill_val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id);
+                        if id.is_empty() && name.is_empty() {
+                            continue;
+                        }
+                        if let Some(inline_text) = skill_val
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(UserContentPart::Text(format!(
+                                "<skill name=\"{name}\">\n{inline_text}\n</skill>"
+                            )));
+                            continue;
+                        }
+                        let catalog = cached_skills.get_or_insert_with(|| {
+                            discover_skills(workspace_dir, skill_config).unwrap_or_default()
+                        });
+                        if let Some(found) = catalog.iter().find(|s| {
+                            s.id.eq_ignore_ascii_case(id) || s.name.eq_ignore_ascii_case(name)
+                        }) {
+                            parts.push(UserContentPart::Text(format!(
+                                "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
+                                found.id,
+                                found.path,
+                                found.content.trim()
+                            )));
+                        } else {
+                            parts.push(UserContentPart::Text(format!("[Attached skill: {name}]")));
+                        }
+                    }
+                }
                 if !text.is_empty() {
                     parts.push(UserContentPart::Text(text.clone()));
                 }
@@ -2842,12 +3422,22 @@ fn build_chat_history(messages: &[SessionMessage]) -> Vec<ChatMessage> {
                     } else if let Some((mime, data)) = parse_image_data_uri(&file.uri) {
                         parts.push(UserContentPart::ImageBase64 { mime, data });
                     } else {
-                        let label = file.name.as_deref().unwrap_or(&file.uri);
-                        parts.push(UserContentPart::Text(format!("[Attached file: {label}]")));
+                        parts.push(UserContentPart::Text(format_attached_file_part(
+                            file,
+                            workspace_dir,
+                        )));
                     }
                 }
                 if !parts.is_empty() {
                     out.push(ChatMessage::User(parts));
+                }
+            }
+            SessionMessage::Skill { skill, text, .. } => {
+                if !text.trim().is_empty() {
+                    out.push(ChatMessage::User(vec![UserContentPart::Text(format!(
+                        "<skill name=\"{skill}\">\n{}\n</skill>",
+                        text.trim()
+                    ))]));
                 }
             }
             SessionMessage::Synthetic { text, .. } => {
@@ -3769,5 +4359,481 @@ mod tests {
             } if id == "nat_1" && name == "shell" && matches!(out.first(), Some(ToolOutputContent::Text { text }) if text == "HI\n")
         ));
         assert!(matches!(&content[2], AssistantContent::Text { text, .. } if text == "All done."));
+    }
+
+    #[tokio::test]
+    async fn multi_turn_revert_restores_files_clears_native_session_and_resyncs_context() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+
+        struct NativeEditMockProvider {
+            calls: AtomicUsize,
+            seen_native_ids: std::sync::Mutex<Vec<Option<String>>>,
+            seen_message_counts: std::sync::Mutex<Vec<usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for NativeEditMockProvider {
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen_native_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.native_session_id.clone());
+                self.seen_message_counts
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.len());
+
+                match n {
+                    0 => {
+                        // Turn 1: simulate native CLI modifying app.txt to v1 and emitting thread ID
+                        std::fs::write(request.cwd.join("app.txt"), "turn1\n").unwrap();
+                        let _ = tx
+                            .send(Ok(StreamChunk::NativeSessionId("upstream_thread_1".into())))
+                            .await;
+                        let _ = tx
+                            .send(Ok(StreamChunk::TextDelta("wrote turn1".into())))
+                            .await;
+                    }
+                    1 => {
+                        // Turn 2: simulate native CLI modifying app.txt to v2 + creating extra.txt
+                        std::fs::write(request.cwd.join("app.txt"), "turn2\n").unwrap();
+                        std::fs::write(request.cwd.join("extra.txt"), "temp\n").unwrap();
+                        let _ = tx
+                            .send(Ok(StreamChunk::TextDelta("wrote turn2".into())))
+                            .await;
+                    }
+                    _ => {
+                        // Turn 2 (replacement after revert): native CLI should start a fresh thread!
+                        std::fs::write(request.cwd.join("app.txt"), "turn2_alt\n").unwrap();
+                        let _ = tx
+                            .send(Ok(StreamChunk::NativeSessionId("upstream_thread_2".into())))
+                            .await;
+                        let _ = tx
+                            .send(Ok(StreamChunk::TextDelta("wrote turn2_alt".into())))
+                            .await;
+                    }
+                }
+                let _ = tx
+                    .send(Ok(StreamChunk::Finish {
+                        reason: "stop".into(),
+                    }))
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        Command::new("git")
+            .args(["config", "user.email", "test@pigu.local"])
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Pigu Test"])
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+        std::fs::write(workspace.join("app.txt"), "initial\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&workspace)
+            .status()
+            .unwrap();
+
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let providers = ProviderRegistry::empty();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "codex/gpt-6.2-sol".into(),
+            ModelInfo {
+                id: "codex/gpt-6.2-sol".into(),
+                provider_id: "local".into(),
+                name: "Codex".into(),
+                protocol: None,
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+            },
+        );
+        let provider = Arc::new(NativeEditMockProvider {
+            calls: AtomicUsize::new(0),
+            seen_native_ids: std::sync::Mutex::new(Vec::new()),
+            seen_message_counts: std::sync::Mutex::new(Vec::new()),
+        });
+        providers.register_override(
+            ProviderInfo {
+                id: "local".into(),
+                name: "Local CLI".into(),
+                source: "local".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models,
+            },
+            provider.clone(),
+        );
+
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: workspace.clone(),
+                home_dir: dir.path().join("home"),
+                config_dir: dir.path().join("config"),
+                memory_data_dir: dir.path().join("data"),
+                auto_approve_permissions: true,
+            },
+            db,
+            providers,
+            McpManager::new(),
+        );
+        let session = engine
+            .create_session(&SessionCreateInput::default())
+            .unwrap();
+
+        // Turn 1
+        let turn1_id = engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "edit v1".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+            "turn1\n"
+        );
+
+        // Turn 2
+        let turn2_id = engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "edit v2".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+            "turn2\n"
+        );
+        assert!(workspace.join("extra.txt").exists());
+        assert!(turn1_id < turn2_id);
+
+        // Stage revert to Turn 2 -> workspace files roll back to Turn 1's state!
+        let staged = engine
+            .revert_stage(
+                &session.id,
+                SessionRevertStageInput {
+                    message_id: turn2_id.clone(),
+                    files: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.message_id, turn2_id);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+            "turn1\n"
+        );
+        assert!(!workspace.join("extra.txt").exists());
+        assert!(staged.files.as_ref().is_some_and(|f| f.len() == 2));
+
+        // Redo (clear) -> Turn 2's workspace files come right back!
+        engine.revert_clear(&session.id).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+            "turn2\n"
+        );
+        assert!(workspace.join("extra.txt").exists());
+
+        // Stage revert to Turn 2 again, then send a brand-new Turn 2 (auto-commits revert!).
+        let _ = engine
+            .revert_stage(
+                &session.id,
+                SessionRevertStageInput {
+                    message_id: turn2_id.clone(),
+                    files: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "edit v2 alt".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+            "turn2_alt\n"
+        );
+        assert!(!workspace.join("extra.txt").exists());
+
+        // Verify native CLI thread lifecycle:
+        // Call 0 (Turn 1): native_session_id = None -> binds "upstream_thread_1"
+        // Call 1 (Turn 2): native_session_id = Some("upstream_thread_1")
+        // Call 2 (Post-revert Turn 2 alt): native_session_id = None (detached!) and receives
+        // ONLY Turn 1 + new Turn 2 alt (3 chat messages: User1, Asst1, User2_alt)!
+        let seen_ids = provider.seen_native_ids.lock().unwrap().clone();
+        assert_eq!(seen_ids, vec![None, Some("upstream_thread_1".into()), None]);
+        let seen_counts = provider.seen_message_counts.lock().unwrap().clone();
+        assert_eq!(seen_counts, vec![1, 3, 3]);
+
+        // After Turn 2 alt completes, session binds the new upstream thread ID!
+        let final_session = engine.get_session(&session.id).unwrap();
+        assert_eq!(
+            final_session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("nativeSessionID"))
+                .and_then(Value::as_str),
+            Some("upstream_thread_2")
+        );
+
+        // Per-turn diff (`?from=turn1_id`) returns only Turn 1's change (`app.txt`), NOT Turn 2's!
+        let turn1_diffs = engine
+            .session_diff(&session.id, Some(&turn1_id), None, Some(3))
+            .await
+            .unwrap()
+            .expect("turn 1 snapshot diff present");
+        assert_eq!(turn1_diffs.len(), 1);
+        assert_eq!(turn1_diffs[0].file, "app.txt");
+    }
+
+    #[tokio::test]
+    async fn forwards_attached_skills_file_line_ranges_plan_mode_and_memories_to_native_cli() {
+        struct CaptureNativeReqProvider {
+            captured: std::sync::Mutex<Option<ChatRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for CaptureNativeReqProvider {
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                *self.captured.lock().unwrap() = Some(request);
+                let _ = tx.send(Ok(StreamChunk::TextDelta("planned".into()))).await;
+                let _ = tx
+                    .send(Ok(StreamChunk::Finish {
+                        reason: "stop".into(),
+                    }))
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("proj");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(workspace.join(".agents/skills/rust-check")).unwrap();
+        std::fs::write(
+            workspace.join("src/demo.rs"),
+            "fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".agents/skills/rust-check/SKILL.md"),
+            "---\nname: Rust Check\ndescription: Check Rust\n---\nAlways run cargo clippy.\n",
+        )
+        .unwrap();
+
+        let data_dir = dir.path().join("data");
+        let memory_store = MemoryStore::new(MemoryStoreConfig {
+            data_dir: data_dir.clone(),
+            home_dir: dir.path().join("home"),
+            config_dir: dir.path().join("config"),
+        });
+        memory_store
+            .upsert(
+                &workspace.display().to_string(),
+                &pigu_schema::memory::MemoryUpsertInput {
+                    id: None,
+                    scope: pigu_schema::memory::MemoryScope::Global,
+                    directory: None,
+                    file_name: None,
+                    title: "Team Rule".into(),
+                    description: None,
+                    content: "Never use unwrap in production.".into(),
+                    category: None,
+                    tags: None,
+                    enabled: Some(true),
+                    pinned: None,
+                    source: None,
+                    session_id: None,
+                },
+            )
+            .unwrap();
+
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let providers = ProviderRegistry::empty();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "codex/gpt-6.2-sol".into(),
+            ModelInfo {
+                id: "codex/gpt-6.2-sol".into(),
+                provider_id: "local".into(),
+                name: "Codex".into(),
+                protocol: None,
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+            },
+        );
+        let provider = Arc::new(CaptureNativeReqProvider {
+            captured: std::sync::Mutex::new(None),
+        });
+        providers.register_override(
+            ProviderInfo {
+                id: "local".into(),
+                name: "Local".into(),
+                source: "local".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models,
+            },
+            provider.clone(),
+        );
+
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: workspace.clone(),
+                home_dir: dir.path().join("home"),
+                config_dir: dir.path().join("config"),
+                memory_data_dir: data_dir,
+                auto_approve_permissions: true,
+            },
+            db,
+            providers,
+            McpManager::new(),
+        );
+
+        let session = engine
+            .create_session(&SessionCreateInput {
+                agent: Some("plan".into()),
+                ..SessionCreateInput::default()
+            })
+            .unwrap();
+        let file_uri = format!(
+            "file://{}?start=2&end=3",
+            workspace.join("src/demo.rs").display()
+        );
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "Review these lines".into(),
+                    files: vec![PromptFileAttachment {
+                        uri: file_uri,
+                        name: Some("demo.rs".into()),
+                        mime: Some("text/plain".into()),
+                        ..PromptFileAttachment::default()
+                    }],
+                    skills: vec![pigu_schema::session::PromptSkillAttachment {
+                        id: "rust-check".into(),
+                        name: Some("Rust Check".into()),
+                        text: None,
+                        mention: None,
+                    }],
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        let captured = provider
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("native request captured");
+        let native_ctx = captured
+            .native_context
+            .expect("native_context must be populated for local CLI models");
+        assert!(native_ctx.plan_mode, "plan agent must set plan_mode=true");
+        assert!(
+            native_ctx
+                .memories
+                .as_deref()
+                .is_some_and(|m| m.contains("Never use unwrap in production.")),
+            "enabled Pigu memories must be forwarded into native_context"
+        );
+
+        let joined: String = match &captured.messages[0] {
+            ChatMessage::User(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    UserContentPart::Text(t) => Some(t.as_str()),
+                    UserContentPart::ImageBase64 { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => {
+                assert!(
+                    matches!(other, ChatMessage::User(_)),
+                    "expected user message, got {other:?}"
+                );
+                String::new()
+            }
+        };
+        assert!(
+            joined.contains("<skill name=\"rust-check\""),
+            "attached skill chip must be expanded: {joined}"
+        );
+        assert!(
+            joined.contains("Always run cargo clippy."),
+            "skill body must be injected: {joined}"
+        );
+        assert!(
+            joined.contains("path=\"src/demo.rs\" lines=\"2-3\""),
+            "attached @file must preserve relative path and line range: {joined}"
+        );
+        assert!(joined.contains("2: fn two() {}") && joined.contains("3: fn three() {}"));
     }
 }

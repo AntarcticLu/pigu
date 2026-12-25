@@ -22,6 +22,9 @@ pub enum CoreError {
     /// Unknown session ID.
     #[error("session not found: {0}")]
     SessionNotFound(String),
+    /// Session is currently running and cannot accept this mutation yet.
+    #[error("session is busy: {0}")]
+    SessionBusy(String),
     /// Unknown message ID.
     #[error("message not found: {0}")]
     MessageNotFound(String),

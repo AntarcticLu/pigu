@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use pigu_schema::session::{ExternalSourceApp, TokenCacheUsage, TokenUsage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
 use crate::types::{
-    ChatMessage, ChatRequest, LlmProvider, NativeMcpBridgeConfig, StreamChunk, UserContentPart,
+    ChatMessage, ChatRequest, LlmProvider, NativeCliContext, NativeMcpBridgeConfig, StreamChunk,
+    UserContentPart,
 };
 
 #[cfg(windows)]
@@ -331,6 +333,21 @@ fn looks_like_git_commit_sha(token: &str) -> bool {
     (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Optional per-invocation overrides passed to [`build_cli_invocation`].
+#[derive(Debug, Clone, Default)]
+pub struct NativeCliInvocationOptions<'a> {
+    /// Loopback Pigu Built-in MCP Bridge URL.
+    pub mcp_url: Option<&'a str>,
+    /// Temporary Claude MCP JSON config file path.
+    pub claude_mcp_config: Option<&'a Path>,
+    /// Optional extra system prompt passed via Claude `--append-system-prompt`.
+    pub claude_append_system: Option<&'a str>,
+    /// Materialized temporary image files attached to the current turn.
+    pub image_paths: &'a [PathBuf],
+    /// When `true`, configure read-only planning flags instead of auto-bypassing writes.
+    pub plan_mode: bool,
+}
+
 /// Builds the exact command-line invocation for each of the 9 native CLI engines.
 #[must_use]
 pub fn build_cli_invocation(
@@ -339,8 +356,7 @@ pub fn build_cli_invocation(
     sub_model: Option<&str>,
     variant: Option<&str>,
     native_session_id: Option<&str>,
-    mcp_url: Option<&str>,
-    claude_mcp_config: Option<&Path>,
+    opts: &NativeCliInvocationOptions<'_>,
 ) -> NativeCliInvocation {
     let sub_model = sub_model.filter(|m| !m.trim().is_empty() && *m != "default");
     let effort = variant.filter(|v| matches!(*v, "low" | "medium" | "high" | "xhigh" | "max"));
@@ -358,8 +374,13 @@ pub fn build_cli_invocation(
                 "stream-json".to_owned(),
                 "--verbose".to_owned(),
                 "--include-partial-messages".to_owned(),
-                "--dangerously-skip-permissions".to_owned(),
             ]);
+            if opts.plan_mode {
+                args.push("--permission-mode".to_owned());
+                args.push("plan".to_owned());
+            } else {
+                args.push("--dangerously-skip-permissions".to_owned());
+            }
             if let Some(m) = sub_model {
                 args.push("--model".to_owned());
                 args.push(m.to_owned());
@@ -368,7 +389,15 @@ pub fn build_cli_invocation(
                 args.push("--effort".to_owned());
                 args.push(e.to_owned());
             }
-            if let Some(cfg) = claude_mcp_config {
+            if let Some(append) = opts
+                .claude_append_system
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("--append-system-prompt".to_owned());
+                args.push(append.to_owned());
+            }
+            if let Some(cfg) = opts.claude_mcp_config {
                 args.push("--mcp-config".to_owned());
                 args.push(cfg.display().to_string());
             }
@@ -448,8 +477,23 @@ pub fn build_cli_invocation(
             }
             args.push("-".to_owned());
             args.push("--json".to_owned());
-            args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+            if opts.plan_mode {
+                if native_session_id.is_none() {
+                    args.push("--sandbox".to_owned());
+                    args.push("read-only".to_owned());
+                } else {
+                    args.push("-c".to_owned());
+                    args.push("sandbox_mode=\"read-only\"".to_owned());
+                }
+                args.push("-c".to_owned());
+                args.push("approval_policy=\"never\"".to_owned());
+            } else {
+                args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+            }
             args.push("--skip-git-repo-check".to_owned());
+            for img in opts.image_paths {
+                args.push(format!("--image={}", img.display()));
+            }
             if let Some(m) = sub_model {
                 args.push("-c".to_owned());
                 args.push(format!("model=\"{m}\""));
@@ -458,7 +502,7 @@ pub fn build_cli_invocation(
                 args.push("-c".to_owned());
                 args.push(format!("model_reasoning_effort=\"{e}\""));
             }
-            if let Some(url) = mcp_url {
+            if let Some(url) = opts.mcp_url {
                 let quoted_url =
                     serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
                 args.push("-c".to_owned());
@@ -482,11 +526,13 @@ pub fn build_cli_invocation(
                 args.push("--input-format".to_owned());
                 args.push("stream-json".to_owned());
             }
-            args.extend([
-                "--output-format".to_owned(),
-                "stream-json".to_owned(),
-                "--dangerously-skip-permissions".to_owned(),
-            ]);
+            args.extend(["--output-format".to_owned(), "stream-json".to_owned()]);
+            if opts.plan_mode {
+                args.push("--mode".to_owned());
+                args.push("plan".to_owned());
+            } else {
+                args.push("--dangerously-skip-permissions".to_owned());
+            }
             if let Some(m) = sub_model {
                 args.push("--model".to_owned());
                 args.push(m.to_owned());
@@ -828,36 +874,162 @@ fn ensure_agy_pigu_mcp_config() {
     }
 }
 
-fn format_cli_prompt(
-    base_prompt: &str,
-    native_session_id: Option<&str>,
-    bridge: Option<&NativeMcpBridgeConfig>,
-) -> String {
-    // Native slash commands (`/plan`, `/goal`, `/review`, `/boost`, `/<skill>`, etc.) must remain
-    // at index 0 so upstream CLIs recognize and expand them natively.
-    if base_prompt.trim_start().starts_with('/') {
-        return base_prompt.to_owned();
+fn image_extension_for_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        _ => "png",
     }
-    let Some(bridge) = bridge else {
-        return base_prompt.to_owned();
+}
+
+/// Decodes base64 image attachments from the latest user message into temporary files owned
+/// by RAII guards so they are automatically removed once the native CLI subprocess finishes.
+fn materialize_latest_user_images(request: &ChatRequest) -> Vec<(TempFileGuard, String)> {
+    let Some(parts) = request.messages.iter().rev().find_map(|msg| match msg {
+        ChatMessage::User(parts) => Some(parts),
+        _ => None,
+    }) else {
+        return Vec::new();
     };
-    let Some(instructions) = bridge
-        .instructions
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if let UserContentPart::ImageBase64 { mime, data } = part {
+            let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) else {
+                continue;
+            };
+            let ext = image_extension_for_mime(mime);
+            let path = std::env::temp_dir().join(format!("pigu-img-{pid}-{nanos}-{idx}.{ext}"));
+            if std::fs::write(&path, &bytes).is_ok() {
+                out.push((TempFileGuard(path), mime.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn build_claude_append_system(context: Option<&NativeCliContext>) -> Option<String> {
+    let ctx = context?;
+    let mut blocks = Vec::new();
+    if let Some(mem) = ctx
+        .memories
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
+    {
+        blocks.push(mem.to_owned());
+    }
+    if let Some(ide) = ctx
+        .ide_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        blocks.push(ide.to_owned());
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+}
+
+fn format_cli_prompt(
+    engine: ExternalSourceApp,
+    base_prompt: &str,
+    native_session_id: Option<&str>,
+    bridge: Option<&NativeMcpBridgeConfig>,
+    context: Option<&NativeCliContext>,
+    attached_images: &[(PathBuf, String)],
+) -> String {
+    let trimmed_base = base_prompt.trim();
+    // Native slash commands (`/plan`, `/goal`, `/review`, `/boost`, `/<skill>`, etc.) must remain
+    // at index 0 so upstream CLIs recognize and expand them natively.
+    if trimmed_base.starts_with('/') {
         return base_prompt.to_owned();
-    };
-    let is_multi_agent = matches!(
-        bridge.collaboration_mode.as_deref(),
-        Some("subagent" | "swarm")
-    );
-    if native_session_id.is_none() || is_multi_agent {
-        format!("<collaboration_mode>\n{instructions}\n</collaboration_mode>\n\n{base_prompt}")
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let plan_mode = context.is_some_and(|c| c.plan_mode);
+
+    if plan_mode && !matches!(engine, ExternalSourceApp::Claude | ExternalSourceApp::Agy) {
+        sections.push(
+            "<execution_mode>\nPLAN MODE (read-only): Inspect the codebase and produce a concise, concrete step-by-step plan for user approval. Do NOT modify files or run mutating commands.\n</execution_mode>".to_owned(),
+        );
+    }
+
+    // Claude receives persistent memories and VS Code context cleanly via `--append-system-prompt`.
+    // Other native CLIs receive structured context tags directly ahead of the user prompt.
+    if engine != ExternalSourceApp::Claude
+        && let Some(ctx) = context
+    {
+        if native_session_id.is_none()
+            && let Some(mem) = ctx
+                .memories
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            sections.push(format!("<pigu_memories>\n{mem}\n</pigu_memories>"));
+        }
+        if let Some(ide) = ctx
+            .ide_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sections.push(format!("<ide_context>\n{ide}\n</ide_context>"));
+        }
+    }
+
+    if let Some(bridge) = bridge
+        && let Some(instructions) = bridge
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let is_multi_agent = matches!(
+            bridge.collaboration_mode.as_deref(),
+            Some("subagent" | "swarm")
+        );
+        if native_session_id.is_none() || is_multi_agent {
+            sections.push(format!(
+                "<collaboration_mode>\n{instructions}\n</collaboration_mode>"
+            ));
+        }
+    }
+
+    let body = if trimmed_base.is_empty() && !attached_images.is_empty() {
+        "Please inspect the attached image(s).".to_owned()
     } else {
         base_prompt.to_owned()
+    };
+    if !body.is_empty() {
+        sections.push(body);
     }
+
+    // Codex natively attaches images via `--image=<path>`; other CLIs inspect them via local path.
+    if engine != ExternalSourceApp::Codex && !attached_images.is_empty() {
+        let lines: Vec<String> = attached_images
+            .iter()
+            .map(|(path, mime)| {
+                format!(
+                    "- {} ({mime}) — inspect this image directly with your file-reading/vision tool",
+                    path.display()
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "<attached_images>\n{}\n</attached_images>",
+            lines.join("\n")
+        ));
+    }
+
+    sections.join("\n\n")
 }
 
 #[async_trait]
@@ -868,11 +1040,21 @@ impl LlmProvider for NativeCliProvider {
         tx: mpsc::Sender<ProviderResult<StreamChunk>>,
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
+        let image_guards = materialize_latest_user_images(&request);
+        let image_meta: Vec<(PathBuf, String)> = image_guards
+            .iter()
+            .map(|(guard, mime)| (guard.0.clone(), mime.clone()))
+            .collect();
+        let image_paths: Vec<PathBuf> = image_guards.iter().map(|(g, _)| g.0.clone()).collect();
+
         let raw_prompt = build_cli_prompt_from_request(&request);
         let prompt = format_cli_prompt(
+            self.engine,
             &raw_prompt,
             request.native_session_id.as_deref(),
             request.mcp_bridge.as_ref(),
+            request.native_context.as_ref(),
+            &image_meta,
         );
         let sub_model = extract_native_sub_model(self.engine, &request.model.id);
         let mcp_url = request
@@ -886,18 +1068,29 @@ impl LlmProvider for NativeCliProvider {
         } else {
             None
         };
+        let claude_append_system = if self.engine == ExternalSourceApp::Claude {
+            build_claude_append_system(request.native_context.as_ref())
+        } else {
+            None
+        };
         if self.engine == ExternalSourceApp::Agy && mcp_url.is_some() {
             ensure_agy_pigu_mcp_config();
         }
 
+        let invocation_opts = NativeCliInvocationOptions {
+            mcp_url,
+            claude_mcp_config: claude_mcp_guard.as_ref().map(|g| g.0.as_path()),
+            claude_append_system: claude_append_system.as_deref(),
+            image_paths: &image_paths,
+            plan_mode: request.native_context.as_ref().is_some_and(|c| c.plan_mode),
+        };
         let invocation = build_cli_invocation(
             self.engine,
             &prompt,
             sub_model,
             request.model.variant.as_deref(),
             request.native_session_id.as_deref(),
-            mcp_url,
-            claude_mcp_guard.as_ref().map(|g| g.0.as_path()),
+            &invocation_opts,
         );
 
         let mut cmd = Command::new(&self.binary_path);
@@ -3172,8 +3365,13 @@ mod tests {
             Some("claude-sonnet-4-6"),
             Some("high"),
             Some("sess-1"),
-            Some("http://127.0.0.1:9999/mcp/tok"),
-            Some(&claude_cfg),
+            &NativeCliInvocationOptions {
+                mcp_url: Some("http://127.0.0.1:9999/mcp/tok"),
+                claude_mcp_config: Some(&claude_cfg),
+                claude_append_system: Some("# Pigu Persistent Memories\n- Always use Rust"),
+                image_paths: &[],
+                plan_mode: false,
+            },
         );
         assert!(claude.json_lines);
         assert!(claude.args.contains(&"--resume".to_owned()));
@@ -3181,20 +3379,31 @@ mod tests {
         assert!(claude.args.contains(&"--effort".to_owned()));
         assert!(claude.args.contains(&"--mcp-config".to_owned()));
         assert!(claude.args.contains(&"/tmp/pigu-mcp.json".to_owned()));
+        assert!(claude.args.contains(&"--append-system-prompt".to_owned()));
+        assert!(
+            claude
+                .args
+                .contains(&"--dangerously-skip-permissions".to_owned())
+        );
 
+        let codex_img = vec![PathBuf::from("/tmp/shot.png")];
         let codex = build_cli_invocation(
             ExternalSourceApp::Codex,
             "fix test",
             Some("gpt-5.4"),
             Some("medium"),
             None,
-            Some("http://127.0.0.1:9999/mcp/tok"),
-            None,
+            &NativeCliInvocationOptions {
+                mcp_url: Some("http://127.0.0.1:9999/mcp/tok"),
+                image_paths: &codex_img,
+                ..NativeCliInvocationOptions::default()
+            },
         );
         assert!(codex.json_lines);
         assert_eq!(codex.stdin_payload.as_deref(), Some("fix test"));
         assert!(codex.args.contains(&"exec".to_owned()));
         assert!(codex.args.contains(&"--json".to_owned()));
+        assert!(codex.args.contains(&"--image=/tmp/shot.png".to_owned()));
         assert!(
             codex
                 .args
@@ -3212,8 +3421,7 @@ mod tests {
             None,
             None,
             Some("conv-9"),
-            None,
-            None,
+            &NativeCliInvocationOptions::default(),
         );
         assert!(agy.args.contains(&"--conversation".to_owned()));
         assert!(agy.args.contains(&"conv-9".to_owned()));
@@ -3224,11 +3432,163 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
+            &NativeCliInvocationOptions::default(),
         );
         assert!(dsh.args.contains(&"headless".to_owned()));
         assert!(dsh.args.contains(&"--json".to_owned()));
+    }
+
+    #[test]
+    fn enforces_plan_mode_and_forwards_images_memories_and_ide_context() {
+        let plan_opts = NativeCliInvocationOptions {
+            plan_mode: true,
+            ..NativeCliInvocationOptions::default()
+        };
+        let claude_plan = build_cli_invocation(
+            ExternalSourceApp::Claude,
+            "design auth",
+            None,
+            None,
+            None,
+            &plan_opts,
+        );
+        assert!(claude_plan.args.contains(&"--permission-mode".to_owned()));
+        assert!(claude_plan.args.contains(&"plan".to_owned()));
+        assert!(
+            !claude_plan
+                .args
+                .contains(&"--dangerously-skip-permissions".to_owned())
+        );
+
+        let agy_plan = build_cli_invocation(
+            ExternalSourceApp::Agy,
+            "design auth",
+            None,
+            None,
+            None,
+            &plan_opts,
+        );
+        assert!(agy_plan.args.contains(&"--mode".to_owned()));
+        assert!(agy_plan.args.contains(&"plan".to_owned()));
+        assert!(
+            !agy_plan
+                .args
+                .contains(&"--dangerously-skip-permissions".to_owned())
+        );
+
+        let codex_plan_new = build_cli_invocation(
+            ExternalSourceApp::Codex,
+            "design auth",
+            None,
+            None,
+            None,
+            &plan_opts,
+        );
+        assert!(codex_plan_new.args.contains(&"--sandbox".to_owned()));
+        assert!(codex_plan_new.args.contains(&"read-only".to_owned()));
+        assert!(
+            !codex_plan_new
+                .args
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned())
+        );
+
+        let codex_plan_resume = build_cli_invocation(
+            ExternalSourceApp::Codex,
+            "refine plan",
+            None,
+            None,
+            Some("tid-1"),
+            &plan_opts,
+        );
+        assert!(
+            codex_plan_resume
+                .args
+                .contains(&"sandbox_mode=\"read-only\"".to_owned())
+        );
+        assert!(
+            !codex_plan_resume
+                .args
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned())
+        );
+
+        // Non-Claude CLIs receive memories (first turn), IDE context (every turn), and image paths.
+        let ctx = NativeCliContext {
+            plan_mode: true,
+            memories: Some("# Pigu Persistent Memories\n- Prefer pure Rust".to_owned()),
+            ide_context: Some("# Active VS Code Context\nFile: src/lib.rs".to_owned()),
+        };
+        let imgs = vec![(
+            PathBuf::from("/tmp/pigu-img-test.png"),
+            "image/png".to_owned(),
+        )];
+        let agy_prompt = format_cli_prompt(
+            ExternalSourceApp::Agy,
+            "what is in this screenshot?",
+            None,
+            None,
+            Some(&ctx),
+            &imgs,
+        );
+        assert!(agy_prompt.contains("<pigu_memories>"));
+        assert!(agy_prompt.contains("<ide_context>"));
+        assert!(agy_prompt.contains("<attached_images>"));
+        assert!(agy_prompt.contains("/tmp/pigu-img-test.png"));
+        // Agy uses native `--mode plan` so it does not duplicate `<execution_mode>`.
+        assert!(!agy_prompt.contains("<execution_mode>"));
+
+        // Follow-up turn on existing native thread skips memories but keeps live IDE context.
+        let agy_followup = format_cli_prompt(
+            ExternalSourceApp::Agy,
+            "check current selection",
+            Some("conv-1"),
+            None,
+            Some(&ctx),
+            &[],
+        );
+        assert!(!agy_followup.contains("<pigu_memories>"));
+        assert!(agy_followup.contains("<ide_context>"));
+
+        // Codex gets `<execution_mode>` in plan mode and attaches images via `--image=`, not text block.
+        let codex_prompt = format_cli_prompt(
+            ExternalSourceApp::Codex,
+            "inspect",
+            None,
+            None,
+            Some(&ctx),
+            &imgs,
+        );
+        assert!(codex_prompt.contains("<execution_mode>"));
+        assert!(!codex_prompt.contains("<attached_images>"));
+
+        // Materialize a real base64 1x1 PNG and verify automatic RAII cleanup on drop.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let req = ChatRequest {
+            model: pigu_schema::provider::ModelRef {
+                id: "codex/gpt-6.2-sol".to_owned(),
+                provider_id: "local".to_owned(),
+                variant: None,
+            },
+            system: Vec::new(),
+            messages: vec![ChatMessage::User(vec![UserContentPart::ImageBase64 {
+                mime: "image/png".to_owned(),
+                data: png_b64.to_owned(),
+            }])],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            cwd: PathBuf::from("/tmp"),
+            session_id: "ses_img".to_owned(),
+            native_session_id: None,
+            mcp_bridge: None,
+            native_context: None,
+        };
+        let temp_path = {
+            let guards = materialize_latest_user_images(&req);
+            assert_eq!(guards.len(), 1);
+            assert!(guards[0].0.0.is_file());
+            guards[0].0.0.clone()
+        };
+        assert!(!temp_path.exists(), "temp image must be cleaned up on drop");
     }
 
     #[tokio::test]
@@ -3551,12 +3911,26 @@ mod tests {
             collaboration_mode: Some("subagent".to_owned()),
         };
         assert_eq!(
-            format_cli_prompt("/plan add multiply", None, Some(&bridge)),
+            format_cli_prompt(
+                ExternalSourceApp::Agy,
+                "/plan add multiply",
+                None,
+                Some(&bridge),
+                None,
+                &[],
+            ),
             "/plan add multiply"
         );
         assert!(
-            format_cli_prompt("hello world", None, Some(&bridge))
-                .starts_with("<collaboration_mode>")
+            format_cli_prompt(
+                ExternalSourceApp::Codex,
+                "hello world",
+                None,
+                Some(&bridge),
+                None,
+                &[],
+            )
+            .starts_with("<collaboration_mode>")
         );
 
         let rev_default = build_cli_invocation(
@@ -3565,8 +3939,7 @@ mod tests {
             Some("gpt-6.2-sol"),
             Some("low"),
             Some("thread-existing"),
-            None,
-            None,
+            &NativeCliInvocationOptions::default(),
         );
         assert_eq!(rev_default.args[0], "exec");
         assert_eq!(rev_default.args[1], "review");
@@ -3581,8 +3954,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
+            &NativeCliInvocationOptions::default(),
         );
         assert!(rev_sha.args.contains(&"--commit".to_owned()));
         assert!(rev_sha.args.contains(&"a19e259".to_owned()));
@@ -3594,8 +3966,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
+            &NativeCliInvocationOptions::default(),
         );
         assert!(rev_custom.args.contains(&"-".to_owned()));
         assert_eq!(
@@ -3627,6 +3998,7 @@ mod tests {
             session_id: "ses_1".to_owned(),
             native_session_id: None,
             mcp_bridge: None,
+            native_context: None,
         };
         let prompt = build_cli_prompt_from_request(&req);
         assert!(prompt.contains("<conversation_history>"));

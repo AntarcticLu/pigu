@@ -216,6 +216,13 @@ impl From<CoreError> for ApiError {
                     session_id,
                 },
             ),
+            CoreError::SessionBusy(session_id) => Self::new(
+                StatusCode::CONFLICT,
+                ApiErrorBody::SessionBusyError {
+                    message: format!("Session is busy: {session_id}"),
+                    session_id,
+                },
+            ),
             CoreError::MessageNotFound(message_id) => Self::new(
                 StatusCode::NOT_FOUND,
                 ApiErrorBody::MessageNotFoundError {

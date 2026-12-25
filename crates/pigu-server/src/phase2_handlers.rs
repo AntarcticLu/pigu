@@ -24,8 +24,9 @@ use pigu_schema::permission::{
 };
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    ListCursor, PaginatedResponse, SessionCompactInput, SessionCreateInput,
-    SessionInboxUpdateInput, SessionPromptInput, SessionSyntheticInput, SessionUpdateInput,
+    ListCursor, PaginatedResponse, SessionCompactInput, SessionCreateInput, SessionForkInput,
+    SessionInboxUpdateInput, SessionPromptInput, SessionRevertStageInput, SessionSyntheticInput,
+    SessionUpdateInput,
 };
 use pigu_schema::voice::{VoiceSessionInput, VoiceTransportInfo};
 use serde::Deserialize;
@@ -655,6 +656,49 @@ pub async fn session_wait(
     let engine = require_engine(&state)?;
     engine.wait(&session_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/revert/stage`
+pub async fn session_revert_stage(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<SessionRevertStageInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let revert = engine.revert_stage(&session_id, input).await?;
+    Ok(Json(json!({ "data": revert })))
+}
+
+/// `DELETE /api/session/{session_id}/revert`
+pub async fn session_revert_clear(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.revert_clear(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/revert/commit`
+pub async fn session_revert_commit(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    engine.revert_commit(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/fork`
+pub async fn session_fork(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    body: Option<Json<SessionForkInput>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let before = body.and_then(|b| b.0.before);
+    let forked = engine.fork_session(&session_id, before.as_deref())?;
+    Ok(Json(json!({ "data": forked })))
 }
 
 /// Request body for `POST /api/session/{session_id}/shell`.

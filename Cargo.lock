@@ -1139,6 +1139,7 @@ version = "1.2.6"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "pigu-schema",
  "reqwest",

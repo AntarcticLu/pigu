@@ -600,6 +600,14 @@ impl PiguDb {
                     is_corrupted_v120 =
                         is_v120 || prev.title.as_deref().is_some_and(is_broken_fallback_title);
 
+                    // Once a user explicitly reverts/detaches an imported external session inside
+                    // Pigu, never resurrect reverted turns from the untouched upstream transcript.
+                    if !is_corrupted_v120
+                        && map.get("nativeSessionDetached").and_then(Value::as_bool) == Some(true)
+                    {
+                        return Ok(false);
+                    }
+
                     let same_size = map.get("syncedFileSize").and_then(Value::as_u64)
                         == Some(item.synced_file_size);
                     let same_mtime = map.get("syncedMtimeMs").and_then(Value::as_i64)

@@ -29,3 +29,12 @@ test("selects user history strictly before the revert boundary", () => {
   expect(selectVisibleSessionUserMessages(users.slice(2), "msg_b")).toEqual([])
   expect(selectVisibleSessionUserMessages(users)).toBe(users)
 })
+
+test("preserves imported external messages before a newer ascending revert boundary", () => {
+  const users = [user("msg_ext_abc_0"), user("msg_ext_abc_2"), user("msg_019b00000001abc"), user("msg_019b00000002def")]
+
+  expect(selectVisibleSessionUserMessages(users, "msg_019b00000001abc").map((message) => message.id)).toEqual([
+    "msg_ext_abc_0",
+    "msg_ext_abc_2",
+  ])
+})

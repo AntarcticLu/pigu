@@ -3393,6 +3393,7 @@ name = "pigu-providers"
 version = "1.2.6"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "pigu-schema",
  "reqwest 0.12.28",

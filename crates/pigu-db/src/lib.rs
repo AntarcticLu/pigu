@@ -10,5 +10,8 @@ pub mod store;
 pub use error::{DbError, DbResult};
 pub use migrate::{MigrationOutcome, OpenOptions};
 pub use paths::PiguPaths;
-pub use session_store::{EnqueueInboxOutcome, SessionListFilter, StoredCredential};
+pub use session_store::{
+    CommitRevertResult, EnqueueInboxOutcome, SessionListFilter, StoredCredential,
+    TurnSnapshotRange, generate_ascending_message_id,
+};
 pub use store::{DbStats, ExternalRepairReport, ExternalSessionUpsert, PiguDb, ProjectUpsert};

@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = { workspace = true }
 futures-util = { workspace = true }
 pigu-schema = { workspace = true }
 reqwest = { workspace = true }

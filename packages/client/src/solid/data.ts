@@ -1220,23 +1220,29 @@ export function createData(config: CreateDataInput) {
         if (store.session.info[event.data.sessionID])
           setStore("session", "info", event.data.sessionID, "revert", undefined)
         return
-      case "session.revert.committed":
+      case "session.revert.committed": {
         if (store.session.info[event.data.sessionID]) {
           setStore("session", "info", event.data.sessionID, "revert", undefined)
         }
+        let foundExact = false
+        message.update(event.data.sessionID, (draft, index) => {
+          const exact = draft.findIndex((item) => item.id === event.data.to)
+          foundExact = exact !== -1
+          const position = foundExact ? exact : draft.findIndex((item) => item.id >= event.data.to)
+          if (position === -1) return
+          for (const item of draft.splice(position)) index.delete(item.id)
+        })
         // The projector also deletes inbox items enqueued at or after the boundary without a cancel event.
         setStore(
           "session",
           "pending",
           event.data.sessionID,
-          (store.session.pending[event.data.sessionID] ?? []).filter((item) => item.id < event.data.to),
+          foundExact
+            ? []
+            : (store.session.pending[event.data.sessionID] ?? []).filter((item) => item.id < event.data.to),
         )
-        message.update(event.data.sessionID, (draft, index) => {
-          const position = draft.findIndex((item) => item.id >= event.data.to)
-          if (position === -1) return
-          for (const item of draft.splice(position)) index.delete(item.id)
-        })
         return
+      }
       case "session.compaction.delta":
         if (!store.session.message[event.data.sessionID]) return
         message.update(event.data.sessionID, (draft) => {

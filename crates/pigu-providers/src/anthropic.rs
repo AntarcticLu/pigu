@@ -472,6 +472,7 @@ mod tests {
             session_id: "ses_a".into(),
             native_session_id: None,
             mcp_bridge: None,
+            native_context: None,
         };
         provider
             .stream(req, tx, CancellationToken::new())

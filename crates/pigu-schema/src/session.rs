@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::api::LocationRef;
 use crate::permission::PermissionRule;
 use crate::provider::ModelRef;
+use crate::vcs::FileDiffInfo;
 
 /// Supported 9 native CLI agent engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -357,6 +358,84 @@ pub struct SessionTime {
     pub archived: Option<i64>,
 }
 
+/// Boundary marker recorded on a forked session (`Session.ForkBoundary`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SessionForkBoundary {
+    /// Copied all projected messages strictly before `message_id`.
+    Before {
+        /// Exclusive message ID boundary in the source session.
+        #[serde(rename = "messageID")]
+        message_id: String,
+    },
+    /// Copied projected messages up through and including `message_id`.
+    Through {
+        /// Inclusive message ID boundary in the source session.
+        #[serde(rename = "messageID")]
+        message_id: String,
+    },
+}
+
+/// Provenance recorded on a forked session (`Session.Info.fork`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkRef {
+    /// Source session ID this session was forked from.
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    /// Message boundary copied from the source session.
+    pub boundary: SessionForkBoundary,
+}
+
+/// Reversible rollback boundary staged on a session (`Session.Revert`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRevert {
+    /// Boundary message ID: this message and everything after it are staged for rollback.
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    /// Optional legacy part identifier.
+    #[serde(rename = "partID", default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    /// Optional shadow-Git tree ID captured right before the revert was first staged (used for redo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// Optional per-file diffs undone by this staged revert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileDiffInfo>>,
+}
+
+/// Filesystem snapshot metadata attached to an assistant step (`Session.Message.Assistant.snapshot`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepSnapshot {
+    /// Shadow-Git tree ID captured immediately before the step started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// Shadow-Git tree ID captured immediately after the step completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// Project-relative paths changed between `start` and `end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+}
+
+/// Request payload for `POST /api/session/{sessionID}/revert/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRevertStageInput {
+    /// Target boundary message ID to rewind to.
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    /// Whether to restore workspace files (defaults to `true` when omitted).
+    #[serde(default)]
+    pub files: Option<bool>,
+}
+
+/// Request payload for `POST /api/session/{sessionID}/fork`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkInput {
+    /// Optional exclusive boundary message ID; omit to copy full history.
+    #[serde(default)]
+    pub before: Option<String>,
+}
+
 /// Full wire-compatible session info returned by `GET /api/session`, `POST /api/session`, `GET /api/session/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -368,6 +447,9 @@ pub struct SessionInfo {
     /// Optional parent session ID.
     #[serde(rename = "parentID", skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Optional fork provenance when created via `POST /api/session/{id}/fork`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<SessionForkRef>,
     /// URL-safe slug.
     pub slug: String,
     /// Selected agent ID.
@@ -399,6 +481,9 @@ pub struct SessionInfo {
     /// Optional session-scoped permission rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<PermissionRule>>,
+    /// Active staged rollback state, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<SessionRevert>,
 }
 
 /// Cursor metadata returned alongside paginated lists.
@@ -539,11 +624,20 @@ pub struct PromptFileAttachment {
     pub height: Option<u32>,
 }
 
-/// Skill reference attached to a prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Skill reference attached to a prompt (`Prompt.SkillAttachment`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptSkillAttachment {
     /// Skill identifier.
     pub id: String,
+    /// Optional human-readable skill name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional pre-expanded skill text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Optional inline mention span (`{ start, end, text }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<Value>,
 }
 
 /// Request body for `POST /api/session/{sessionID}/prompt`.

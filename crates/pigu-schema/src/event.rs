@@ -50,6 +50,14 @@ pub mod event_types {
     pub const SESSION_VIEWED: &str = "session.viewed";
     /// Emitted when a session is deleted.
     pub const SESSION_DELETED: &str = "session.deleted";
+    /// Emitted when a session is forked from a parent session.
+    pub const SESSION_FORKED: &str = "session.forked";
+    /// Emitted when a reversible rollback boundary is staged on a session.
+    pub const SESSION_REVERT_STAGED: &str = "session.revert.staged";
+    /// Emitted when a staged session revert is cleared (redo).
+    pub const SESSION_REVERT_CLEARED: &str = "session.revert.cleared";
+    /// Emitted when a staged session revert is permanently committed.
+    pub const SESSION_REVERT_COMMITTED: &str = "session.revert.committed";
     /// Emitted when an inbox item is durably enqueued.
     pub const SESSION_INBOX_ENQUEUED: &str = "session.inbox.enqueued";
     /// Emitted when an inbox item is atomically delivered into session messages.
