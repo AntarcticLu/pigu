@@ -224,7 +224,10 @@ async fn handle_single_jsonrpc(
     msg: &Value,
 ) -> Option<Value> {
     let id = msg.get("id")?.clone();
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = msg
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     match method {
         "initialize" => {
@@ -383,7 +386,7 @@ mod tests {
     use async_trait::async_trait;
     use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
     use pigu_pty::skill::SkillDiscoveryConfig;
-    use pigu_tools::{McpManager, Tool, ToolOutput, ToolResult, TodoStore};
+    use pigu_tools::{McpManager, TodoStore, Tool, ToolOutput, ToolResult};
     use tokio_util::sync::CancellationToken;
 
     use super::*;

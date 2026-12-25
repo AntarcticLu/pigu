@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pigu_db::{DbError, EnqueueInboxOutcome, PiguDb, SessionListFilter};
 use pigu_providers::{
     AssistantMessageBlock, ChatMessage, ChatRequest, NativeMcpBridgeConfig, ProviderRegistry,
-    StreamChunk, UserContentPart, parse_image_data_uri,
+    StreamChunk, UserContentPart, parse_image_data_uri, run_native_compact,
+    supports_native_slash_command,
 };
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
 use pigu_pty::skill::SkillDiscoveryConfig;
@@ -369,8 +370,47 @@ impl SessionEngine {
         guard.keys().cloned().collect()
     }
 
-    /// Admits a durable user prompt into `session_inbox` BEFORE scheduling advisory execution wake.
-    pub async fn prompt(&self, session_id: &str, input: SessionPromptInput) -> CoreResult<String> {
+    /// Resolves the effective model for `session` (`session.model -> agent.model -> default`).
+    #[must_use]
+    pub fn resolve_effective_model(&self, session: &SessionInfo) -> Option<ModelRef> {
+        session
+            .model
+            .clone()
+            .or_else(|| {
+                session
+                    .agent
+                    .as_deref()
+                    .and_then(|id| self.inner.agents.get(id))
+                    .and_then(|agent| agent.model.clone())
+            })
+            .or_else(|| self.inner.providers.default_model())
+    }
+
+    /// Returns whether `session`'s active model is a native CLI engine that directly handles
+    /// slash command `command` (such as `compact`, `init`, `review`, `goal`, or `plan`).
+    #[must_use]
+    pub fn supports_native_slash_command(&self, session: &SessionInfo, command: &str) -> bool {
+        let Some(model) = self.resolve_effective_model(session) else {
+            return false;
+        };
+        let Some((engine, _)) = self.inner.providers.resolve_native_engine(&model) else {
+            return false;
+        };
+        supports_native_slash_command(
+            engine,
+            command,
+            &self.inner.config.home_dir,
+            Some(std::path::Path::new(&session.location.directory)),
+        )
+    }
+
+    /// Admits a durable user prompt into `session_inbox` BEFORE scheduling advisory execution wake,
+    /// returning the durable [`SessionInboxItem`].
+    pub async fn prompt_item(
+        &self,
+        session_id: &str,
+        input: SessionPromptInput,
+    ) -> CoreResult<SessionInboxItem> {
         let session = self.get_session(session_id)?;
         let payload = json!({
             "text": input.text,
@@ -384,7 +424,7 @@ impl SessionEngine {
             .enqueue_inbox(session_id, input.id, "user", &payload, input.delivery)
             .map_err(map_db_err)?;
 
-        let id = match outcome {
+        let item = match outcome {
             EnqueueInboxOutcome::Enqueued(item) => {
                 self.inner.bus.publish(
                     event_types::SESSION_INBOX_ENQUEUED,
@@ -392,31 +432,43 @@ impl SessionEngine {
                     json!({
                         "sessionID": session_id,
                         "inboxID": item.id,
-                        "item": {
-                            "type": item.item_type,
-                            "payload": item.payload,
-                            "delivery": item.delivery,
-                        }
+                        "item": item,
                     }),
                 );
-                item.id
+                item
             }
-            EnqueueInboxOutcome::AlreadyPending(item) => item.id,
-            EnqueueInboxOutcome::AlreadyDelivered { id } => return Ok(id),
+            EnqueueInboxOutcome::AlreadyPending(item) => item,
+            EnqueueInboxOutcome::AlreadyDelivered { id } => {
+                return Ok(SessionInboxItem {
+                    id,
+                    session_id: session_id.to_owned(),
+                    item_type: "user".to_owned(),
+                    payload,
+                    delivery: input.delivery,
+                    time: CreatedTime {
+                        created: now_millis(),
+                    },
+                });
+            }
         };
 
         if input.resume {
             self.wake(session_id).await;
         }
-        Ok(id)
+        Ok(item)
     }
 
-    /// Admits a durable synthetic input item into `session_inbox`.
-    pub async fn synthetic(
+    /// Admits a durable user prompt into `session_inbox` BEFORE scheduling advisory execution wake.
+    pub async fn prompt(&self, session_id: &str, input: SessionPromptInput) -> CoreResult<String> {
+        Ok(self.prompt_item(session_id, input).await?.id)
+    }
+
+    /// Admits a durable synthetic input item into `session_inbox`, returning the durable item.
+    pub async fn synthetic_item(
         &self,
         session_id: &str,
         input: SessionSyntheticInput,
-    ) -> CoreResult<String> {
+    ) -> CoreResult<SessionInboxItem> {
         let session = self.get_session(session_id)?;
         let payload = json!({
             "text": input.text,
@@ -429,7 +481,7 @@ impl SessionEngine {
             .enqueue_inbox(session_id, input.id, "synthetic", &payload, input.delivery)
             .map_err(map_db_err)?;
 
-        let id = match outcome {
+        let item = match outcome {
             EnqueueInboxOutcome::Enqueued(item) => {
                 self.inner.bus.publish(
                     event_types::SESSION_INBOX_ENQUEUED,
@@ -437,31 +489,48 @@ impl SessionEngine {
                     json!({
                         "sessionID": session_id,
                         "inboxID": item.id,
-                        "item": {
-                            "type": item.item_type,
-                            "payload": item.payload,
-                            "delivery": item.delivery,
-                        }
+                        "item": item,
                     }),
                 );
-                item.id
+                item
             }
-            EnqueueInboxOutcome::AlreadyPending(item) => item.id,
-            EnqueueInboxOutcome::AlreadyDelivered { id } => return Ok(id),
+            EnqueueInboxOutcome::AlreadyPending(item) => item,
+            EnqueueInboxOutcome::AlreadyDelivered { id } => {
+                return Ok(SessionInboxItem {
+                    id,
+                    session_id: session_id.to_owned(),
+                    item_type: "synthetic".to_owned(),
+                    payload,
+                    delivery: input.delivery,
+                    time: CreatedTime {
+                        created: now_millis(),
+                    },
+                });
+            }
         };
 
         if input.resume {
             self.wake(session_id).await;
         }
-        Ok(id)
+        Ok(item)
     }
 
-    /// Admits a manual context compaction control item into `session_inbox` and wakes execution.
-    pub async fn compact(
+    /// Admits a durable synthetic input item into `session_inbox`.
+    pub async fn synthetic(
+        &self,
+        session_id: &str,
+        input: SessionSyntheticInput,
+    ) -> CoreResult<String> {
+        Ok(self.synthetic_item(session_id, input).await?.id)
+    }
+
+    /// Admits a manual context compaction control item into `session_inbox` and wakes execution,
+    /// returning the durable [`SessionInboxItem`].
+    pub async fn compact_item(
         &self,
         session_id: &str,
         input: SessionCompactInput,
-    ) -> CoreResult<String> {
+    ) -> CoreResult<SessionInboxItem> {
         let session = self.get_session(session_id)?;
         let outcome = self
             .inner
@@ -474,7 +543,7 @@ impl SessionEngine {
                 input.delivery,
             )
             .map_err(map_db_err)?;
-        let id = match outcome {
+        let item = match outcome {
             EnqueueInboxOutcome::Enqueued(item) => {
                 self.inner.bus.publish(
                     event_types::SESSION_INBOX_ENQUEUED,
@@ -482,20 +551,34 @@ impl SessionEngine {
                     json!({
                         "sessionID": session_id,
                         "inboxID": item.id,
-                        "item": {
-                            "type": item.item_type,
-                            "payload": item.payload,
-                            "delivery": item.delivery,
-                        }
+                        "item": item,
                     }),
                 );
-                item.id
+                item
             }
-            EnqueueInboxOutcome::AlreadyPending(item) => item.id,
-            EnqueueInboxOutcome::AlreadyDelivered { id } => id,
+            EnqueueInboxOutcome::AlreadyPending(item) => item,
+            EnqueueInboxOutcome::AlreadyDelivered { id } => SessionInboxItem {
+                id,
+                session_id: session_id.to_owned(),
+                item_type: "compaction".to_owned(),
+                payload: json!({}),
+                delivery: input.delivery,
+                time: CreatedTime {
+                    created: now_millis(),
+                },
+            },
         };
         self.wake(session_id).await;
-        Ok(id)
+        Ok(item)
+    }
+
+    /// Admits a manual context compaction control item into `session_inbox` and wakes execution.
+    pub async fn compact(
+        &self,
+        session_id: &str,
+        input: SessionCompactInput,
+    ) -> CoreResult<String> {
+        Ok(self.compact_item(session_id, input).await?.id)
     }
 
     /// Lists unconsumed durable inbox items for `session_id`.
@@ -802,7 +885,7 @@ impl SessionEngine {
                         json!({ "sessionID": session_id, "inboxID": item.id }),
                     );
                     if let Err(err) = self
-                        .run_compaction(&session, "manual", cancel.clone())
+                        .run_compaction(&session, Some(&item.id), "manual", cancel.clone())
                         .await
                     {
                         final_outcome = SessionOutcome::Failed;
@@ -858,7 +941,12 @@ impl SessionEngine {
                                 json!({ "sessionID": session_id, "inboxID": queued.id }),
                             );
                             if let Err(err) = self
-                                .run_compaction(&session, "manual", cancel.clone())
+                                .run_compaction(
+                                    &session,
+                                    Some(&queued.id),
+                                    "manual",
+                                    cancel.clone(),
+                                )
                                 .await
                             {
                                 final_outcome = SessionOutcome::Failed;
@@ -1828,24 +1916,129 @@ impl SessionEngine {
     async fn run_compaction(
         &self,
         session: &SessionInfo,
+        input_id: Option<&str>,
         reason: &str,
         cancel: CancellationToken,
     ) -> CoreResult<()> {
         let dir = Some(session.location.directory.as_str());
+        let msg_id = input_id.filter(|s| !s.is_empty()).map_or_else(
+            || format!("msg_{}", Uuid::new_v4().simple()),
+            ToOwned::to_owned,
+        );
         self.inner.bus.publish(
             event_types::SESSION_COMPACTION_STARTED,
             dir,
-            json!({ "sessionID": session.id, "reason": reason }),
+            json!({
+                "sessionID": session.id,
+                "inputID": msg_id,
+                "reason": reason,
+            }),
         );
 
         let context = self.inner.db.load_session_context(&session.id)?;
-        let model = session
-            .model
-            .clone()
-            .or_else(|| self.inner.providers.default_model())
-            .ok_or_else(|| {
-                CoreError::NoModelConfigured("no model available for context compaction".to_owned())
-            })?;
+        let model = self.resolve_effective_model(session).ok_or_else(|| {
+            CoreError::NoModelConfigured("no model available for context compaction".to_owned())
+        })?;
+
+        // Delegate to vendor-native compaction first for supported native CLI engines
+        // (Antigravity `/compact`, Claude Code `/compact`, Codex `thread/compact/start`).
+        let native_session_id = session
+            .metadata
+            .as_ref()
+            .and_then(|m| {
+                m.get("nativeSessionID")
+                    .or_else(|| m.get("externalID"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(native_sid) = native_session_id
+            && let Some((native_engine, binary_path)) =
+                self.inner.providers.resolve_native_engine(&model)
+            && supports_native_slash_command(
+                native_engine,
+                "compact",
+                &self.inner.config.home_dir,
+                Some(std::path::Path::new(&session.location.directory)),
+            )
+        {
+            match run_native_compact(
+                native_engine,
+                &binary_path,
+                std::path::Path::new(&session.location.directory),
+                &self.inner.config.home_dir,
+                native_sid,
+                &model.id,
+                cancel.clone(),
+            )
+            .await
+            {
+                Ok(Some(native_res)) => {
+                    let native_meta = json!({
+                        "engine": native_engine.as_str(),
+                        "sessionID": native_sid,
+                    });
+                    let usage = native_res.tokens.unwrap_or_default();
+                    let compaction_msg = SessionMessage::Compaction {
+                        id: msg_id.clone(),
+                        session_id: session.id.clone(),
+                        status: "completed".to_owned(),
+                        reason: reason.to_owned(),
+                        summary: native_res.summary.clone(),
+                        model: Some(model.clone()),
+                        native: Some(native_meta.clone()),
+                        error: None,
+                        cost: None,
+                        tokens: native_res.tokens,
+                        metadata: None,
+                        time: CreatedTime {
+                            created: now_millis(),
+                        },
+                    };
+                    self.inner.db.append_message(&session.id, &compaction_msg)?;
+                    if usage.total() > 0 {
+                        let _ = self.inner.db.record_session_usage(&session.id, 0.0, usage);
+                    }
+                    self.inner.bus.publish(
+                        event_types::SESSION_COMPACTION_ENDED,
+                        dir,
+                        json!({
+                            "sessionID": session.id,
+                            "inputID": msg_id,
+                            "reason": reason,
+                            "model": model,
+                            "native": native_meta,
+                            "text": native_res.summary,
+                            "tokens": native_res.tokens,
+                        }),
+                    );
+                    return Ok(());
+                }
+                Ok(None) => {
+                    debug!(
+                        session_id = %session.id,
+                        engine = native_engine.as_str(),
+                        "native CLI compaction unavailable or returned no checkpoint; falling back to LLM summary"
+                    );
+                }
+                Err(err) => {
+                    let structured = err.to_session_error();
+                    self.inner.bus.publish(
+                        event_types::SESSION_COMPACTION_FAILED,
+                        dir,
+                        json!({
+                            "sessionID": session.id,
+                            "inputID": msg_id,
+                            "reason": reason,
+                            "error": structured,
+                        }),
+                    );
+                    return Err(CoreError::Provider(err));
+                }
+            }
+        }
+
         let provider = self.inner.providers.resolve_provider(&model)?;
 
         let mut messages = build_chat_history(&context);
@@ -1892,7 +2085,12 @@ impl SessionEngine {
                     self.inner.bus.publish(
                         event_types::SESSION_COMPACTION_FAILED,
                         dir,
-                        json!({ "sessionID": session.id, "reason": reason, "error": structured }),
+                        json!({
+                            "sessionID": session.id,
+                            "inputID": msg_id,
+                            "reason": reason,
+                            "error": structured,
+                        }),
                     );
                     return Err(CoreError::Provider(err));
                 }
@@ -1906,13 +2104,18 @@ impl SessionEngine {
             self.inner.bus.publish(
                 event_types::SESSION_COMPACTION_FAILED,
                 dir,
-                json!({ "sessionID": session.id, "reason": reason, "error": structured }),
+                json!({
+                    "sessionID": session.id,
+                    "inputID": msg_id,
+                    "reason": reason,
+                    "error": structured,
+                }),
             );
             return Err(CoreError::Provider(err));
         }
 
         let compaction_msg = SessionMessage::Compaction {
-            id: format!("msg_{}", Uuid::new_v4().simple()),
+            id: msg_id.clone(),
             session_id: session.id.clone(),
             status: "completed".to_owned(),
             reason: reason.to_owned(),
@@ -1935,6 +2138,7 @@ impl SessionEngine {
             dir,
             json!({
                 "sessionID": session.id,
+                "inputID": msg_id,
                 "reason": reason,
                 "model": model,
                 "text": summary,

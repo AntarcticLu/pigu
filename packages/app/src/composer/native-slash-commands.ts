@@ -15,22 +15,29 @@ export type NativeEngineSlashItem = {
   readonly description: string
 }
 
+function matchLocalCliSlug(slug: string): LocalCliEngineKind | undefined {
+  if (slug === "claude" || slug === "claude-native" || slug === "claude-code") return "claude"
+  if (slug === "codex" || slug === "codex-native") return "codex"
+  if (slug === "agy" || slug === "agy-native" || slug === "antigravity") return "agy"
+  if (slug === "pi" || slug === "pi-native") return "pi"
+  if (slug === "opencode" || slug === "opencode-native") return "opencode"
+  if (slug === "cursor" || slug === "cursor-agent" || slug === "cursor-native") return "cursor"
+  if (slug === "grok" || slug === "grok-cli" || slug === "grok-native") return "grok"
+  if (slug === "deepseek-harness" || slug === "dsh") return "deepseek-harness"
+  if (slug === "workbuddy" || slug === "codebuddy") return "workbuddy"
+  return undefined
+}
+
 export function resolveLocalCliEngine(
   selection: { readonly providerID: string; readonly modelID: string } | undefined,
 ): LocalCliEngineKind | undefined {
-  if (!selection || selection.providerID !== "local") return undefined
-  const slashIndex = selection.modelID.indexOf("/")
-  const base = slashIndex >= 0 ? selection.modelID.slice(0, slashIndex) : selection.modelID
-
-  if (base === "codex" || base === "codex-native") return "codex"
-  if (base === "agy" || base === "agy-native") return "agy"
-  if (base === "pi" || base === "pi-native") return "pi"
-  if (base === "opencode" || base === "opencode-native") return "opencode"
-  if (base === "cursor" || base === "cursor-agent" || base === "cursor-native") return "cursor"
-  if (base === "grok" || base === "grok-cli" || base === "grok-native") return "grok"
-  if (base === "deepseek-harness" || base === "dsh") return "deepseek-harness"
-  if (base === "workbuddy" || base === "codebuddy") return "workbuddy"
-  return "claude"
+  if (!selection) return undefined
+  if (selection.providerID === "local" || selection.providerID === "native-cli") {
+    const slashIndex = selection.modelID.indexOf("/")
+    const base = slashIndex >= 0 ? selection.modelID.slice(0, slashIndex) : selection.modelID
+    return matchLocalCliSlug(base) ?? "claude"
+  }
+  return matchLocalCliSlug(selection.providerID)
 }
 
 export function nativeCommandBadge(
@@ -41,13 +48,17 @@ export function nativeCommandBadge(
   if (!engine) return undefined
   const isZh = locale.toLowerCase().startsWith("zh")
 
-  if (engine === "agy" && (trigger === "compact" || trigger === "goal")) {
+  if (engine === "agy" && (trigger === "compact" || trigger === "goal" || trigger === "plan")) {
     return isZh ? "Antigravity 原生" : "Antigravity native"
   }
 
   if (
     engine === "claude" &&
-    (trigger === "compact" || trigger === "review" || trigger === "init" || trigger === "goal")
+    (trigger === "compact" ||
+      trigger === "review" ||
+      trigger === "init" ||
+      trigger === "goal" ||
+      trigger === "plan")
   ) {
     return isZh ? "Claude 原生" : "Claude native"
   }

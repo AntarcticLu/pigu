@@ -301,25 +301,27 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
       return description ? `${description} (${badge})` : badge
     }
 
-    const baseItems = [
-      ...(data.location.command.list({ directory: sdk().directory }) ?? []).map((item) => ({
+    const builtinItems = command.options
+      .filter((item) => !item.disabled && !item.id.startsWith("suggested.") && item.slash)
+      .map((item) => ({
+        id: item.id,
+        trigger: item.slash!,
+        title: item.title,
+        description: withBadge(item.slash!, item.description),
+        arguments: item.slashArguments,
+        type: "builtin" as const,
+      }))
+    const builtinTriggers = new Set(builtinItems.map((item) => item.trigger))
+    const customItems = (data.location.command.list({ directory: sdk().directory }) ?? [])
+      .filter((item) => !builtinTriggers.has(item.name))
+      .map((item) => ({
         id: `custom.${item.name}`,
         trigger: item.name,
         title: item.name,
         description: withBadge(item.name, item.description),
         type: "custom" as const,
-      })),
-      ...command.options
-        .filter((item) => !item.disabled && !item.id.startsWith("suggested.") && item.slash)
-        .map((item) => ({
-          id: item.id,
-          trigger: item.slash!,
-          title: item.title,
-          description: withBadge(item.slash!, item.description),
-          arguments: item.slashArguments,
-          type: "builtin" as const,
-        })),
-    ]
+      }))
+    const baseItems = [...customItems, ...builtinItems]
 
     if (!localEngine) return baseItems
 
@@ -337,21 +339,18 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         }
       })
 
-    const skillSlashItems =
-      localEngine === "agy" || localEngine === "claude" || localEngine === "codex" || localEngine === "opencode"
-        ? skills()
-            .filter((skill) => /^[a-zA-Z0-9:_-]+$/.test(skill.id) && !seen.has(skill.id))
-            .map((skill) => {
-              seen.add(skill.id)
-              return {
-                id: `native-skill.${skill.id}`,
-                trigger: skill.id,
-                title: skill.name || skill.id,
-                description: localizeSkillDescription(skill, locale),
-                type: "custom" as const,
-              }
-            })
-        : []
+    const skillSlashItems = skills()
+      .filter((skill) => /^[a-zA-Z0-9:_-]+$/.test(skill.id) && !seen.has(skill.id))
+      .map((skill) => {
+        seen.add(skill.id)
+        return {
+          id: `native-skill.${skill.id}`,
+          trigger: skill.id,
+          title: skill.name || skill.id,
+          description: localizeSkillDescription(skill, locale),
+          type: "custom" as const,
+        }
+      })
 
     return [...baseItems, ...nativeItems, ...skillSlashItems]
   })

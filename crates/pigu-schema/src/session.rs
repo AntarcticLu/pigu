@@ -858,7 +858,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Prompt text.
         text: String,
@@ -882,7 +886,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Synthetic text.
         text: String,
@@ -900,7 +908,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// System content.
         text: String,
@@ -918,7 +930,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Skill ID.
         skill: String,
@@ -937,7 +953,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Agent ID executing this step.
         agent: String,
@@ -953,11 +973,7 @@ pub enum SessionMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<String>,
         /// Optional provider raw finish reason.
-        #[serde(
-            default,
-            rename = "rawFinish",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, rename = "rawFinish", skip_serializing_if = "Option::is_none")]
         raw_finish: Option<String>,
         /// Optional provider-owned step native data.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,7 +1001,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Compaction status (`"running"`, `"completed"`, `"failed"`).
         status: String,
@@ -1021,7 +1041,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Terminal outcome (`succeeded`, `failed`, `interrupted`).
         outcome: SessionOutcome,
@@ -1039,7 +1063,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Newly selected agent ID.
         agent: String,
@@ -1057,7 +1085,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Newly selected model reference.
         model: ModelRef,
@@ -1075,16 +1107,16 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Target location (`{ directory, workspaceID? }`).
         location: LocationRef,
         /// Target project ID.
-        #[serde(
-            default,
-            rename = "projectID",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, rename = "projectID", skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
         /// Target relative subpath.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1103,7 +1135,11 @@ pub enum SessionMessage {
         /// Unique message ID.
         id: String,
         /// Owning session ID.
-        #[serde(default, rename = "sessionID", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "sessionID",
+            skip_serializing_if = "String::is_empty"
+        )]
         session_id: String,
         /// Optional TS wire shell ID (`shl_...`).
         #[serde(default, rename = "shellID", skip_serializing_if = "Option::is_none")]

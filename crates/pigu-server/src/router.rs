@@ -925,6 +925,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prompt_resp.status(), StatusCode::OK);
+        let prompt_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(prompt_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prompt_json["data"]["type"], "user");
+        assert_eq!(prompt_json["data"]["sessionID"], sid);
 
         let wait_resp = app
             .clone()
@@ -938,6 +946,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wait_resp.status(), StatusCode::NO_CONTENT);
+
+        // Verify `POST /api/session/{sid}/compact` returns `SessionInbox.Compaction` and completes.
+        let compact_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{sid}/compact"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(compact_resp.status(), StatusCode::OK);
+        let compact_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(compact_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compact_json["data"]["type"], "compaction");
+        assert_eq!(compact_json["data"]["sessionID"], sid);
+
+        let wait_compact = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{sid}/wait"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_compact.status(), StatusCode::NO_CONTENT);
+
+        // Verify `POST /api/session/{sid}/command` accepts Protocol `{ name, text }` and returns 204.
+        let cmd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{sid}/command"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "review", "text": "HEAD~1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::NO_CONTENT);
+
+        let wait_cmd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{sid}/wait"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_cmd.status(), StatusCode::NO_CONTENT);
 
         let msgs_resp = app
             .clone()
@@ -957,12 +1031,10 @@ mod tests {
         )
         .unwrap();
         let arr = msgs_json["data"].as_array().unwrap();
-        assert_eq!(arr.len(), 3);
-        // Default order matches `@opencode/server`: `"desc"` (newest first).
+        assert!(arr.iter().any(|m| m["type"] == "compaction"));
         assert_eq!(arr[0]["type"], "idle");
         assert_eq!(arr[1]["type"], "assistant");
         assert_eq!(arr[1]["content"][0]["text"], "Hello from pure Rust!");
-        assert_eq!(arr[2]["type"], "user");
 
         // Verify base64url cursor pagination preserves `"desc"` when `order` is omitted on `loadMore()`.
         let page1_resp = app
@@ -990,7 +1062,9 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/session/{sid}/message?limit=2&cursor={next_cursor}"))
+                    .uri(format!(
+                        "/api/session/{sid}/message?limit=2&cursor={next_cursor}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1002,9 +1076,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["data"].as_array().unwrap().len(), 2);
         assert_eq!(page2["data"][0]["type"], "user");
-        assert!(page2["cursor"]["next"].is_null());
 
         state.shutdown_async().await;
     }

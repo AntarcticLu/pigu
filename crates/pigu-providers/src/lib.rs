@@ -15,6 +15,7 @@ pub mod sse;
 pub mod types;
 
 pub use error::{ProviderError, ProviderResult};
+pub use native_cli::{NativeCompactionResult, run_native_compact, supports_native_slash_command};
 pub use registry::{CloudEndpointConfig, ProviderRegistry};
 pub use types::{
     AssistantMessageBlock, ChatMessage, ChatRequest, LlmProvider, NativeMcpBridgeConfig,

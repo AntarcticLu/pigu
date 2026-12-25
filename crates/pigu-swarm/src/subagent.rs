@@ -1393,7 +1393,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(created["id"], "security-reviewer");
-        assert!(workspace.join(".pigu/agents/security-reviewer.md").is_file());
+        assert!(
+            workspace
+                .join(".pigu/agents/security-reviewer.md")
+                .is_file()
+        );
 
         let snap = mgr.snapshot(&SubagentSnapshotInput {
             directory: Some(workspace.display().to_string()),

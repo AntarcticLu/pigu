@@ -311,6 +311,31 @@ impl ProviderRegistry {
         &self.client
     }
 
+    /// Resolves the native CLI engine and binary path if `model_ref` targets a local native CLI.
+    #[must_use]
+    pub fn resolve_native_engine(
+        &self,
+        model_ref: &ModelRef,
+    ) -> Option<(pigu_schema::session::ExternalSourceApp, PathBuf)> {
+        let guard = self.inner.read().ok()?;
+        if let Some((engine, binary_path)) = guard.native_binaries.get(&model_ref.provider_id) {
+            return Some((*engine, binary_path.clone()));
+        }
+        let alias_engine = if model_ref.provider_id == "local"
+            || model_ref.provider_id == "native-cli"
+            || model_ref.provider_id.starts_with("local:")
+            || model_ref.provider_id.starts_with("local/")
+        {
+            let slug = model_ref.id.split('/').next().map_or("", str::trim);
+            pigu_schema::session::ExternalSourceApp::from_slug(slug)
+        } else {
+            pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
+        };
+        let engine = alias_engine?;
+        let (_, binary_path) = guard.native_binaries.get(engine.as_str())?;
+        Some((engine, binary_path.clone()))
+    }
+
     /// Resolves a concrete [`LlmProvider`] runner for `model_ref`.
     pub fn resolve_provider(&self, model_ref: &ModelRef) -> ProviderResult<Arc<dyn LlmProvider>> {
         let guard = self
@@ -862,8 +887,7 @@ fn discover_local_cli_submodels(
             }
         }
         ExternalSourceApp::Claude => {
-            if let Ok(raw) =
-                std::fs::read_to_string(home_dir.join(".claude").join("settings.json"))
+            if let Ok(raw) = std::fs::read_to_string(home_dir.join(".claude").join("settings.json"))
                 && let Ok(doc) = serde_json::from_str::<Value>(&raw)
             {
                 if let Some(m) = doc.get("model").and_then(Value::as_str) {

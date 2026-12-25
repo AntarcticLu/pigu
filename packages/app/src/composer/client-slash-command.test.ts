@@ -24,12 +24,16 @@ test("resolves local CLI engine slash commands and badges only for local provide
   expect(resolveLocalCliEngine(undefined)).toBeUndefined()
   expect(resolveLocalCliEngine({ providerID: "openai", modelID: "gpt-5.4" })).toBeUndefined()
   expect(resolveLocalCliEngine({ providerID: "local", modelID: "agy/gemini-3-pro" })).toBe("agy")
+  expect(resolveLocalCliEngine({ providerID: "agy", modelID: "gemini-4-neon" })).toBe("agy")
   expect(resolveLocalCliEngine({ providerID: "local", modelID: "claude/claude-sonnet-4-6" })).toBe("claude")
   expect(resolveLocalCliEngine({ providerID: "local", modelID: "codex/gpt-5.4" })).toBe("codex")
+  expect(resolveLocalCliEngine({ providerID: "deepseek-harness", modelID: "deepseek-chat" })).toBe("deepseek-harness")
 
   expect(nativeCommandBadge("agy", "compact", "zh")).toBe("Antigravity 原生")
   expect(nativeCommandBadge("agy", "goal", "zh")).toBe("Antigravity 原生")
+  expect(nativeCommandBadge("agy", "plan", "zh")).toBe("Antigravity 原生")
   expect(nativeCommandBadge("claude", "init", "zh")).toBe("Claude 原生")
+  expect(nativeCommandBadge("claude", "plan", "zh")).toBe("Claude 原生")
   expect(nativeCommandBadge("codex", "review", "zh")).toBe("Codex 原生")
   expect(nativeCommandBadge(undefined, "compact", "zh")).toBeUndefined()
 

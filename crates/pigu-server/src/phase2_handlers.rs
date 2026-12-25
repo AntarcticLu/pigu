@@ -610,8 +610,8 @@ pub async fn session_prompt(
     Json(input): Json<SessionPromptInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let id = engine.prompt(&session_id, input).await?;
-    Ok(Json(json!({ "data": id })))
+    let item = engine.prompt_item(&session_id, input).await?;
+    Ok(Json(json!({ "data": item })))
 }
 
 /// `POST /api/session/{session_id}/synthetic`
@@ -621,8 +621,8 @@ pub async fn session_synthetic(
     Json(input): Json<SessionSyntheticInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let id = engine.synthetic(&session_id, input).await?;
-    Ok(Json(json!({ "data": id })))
+    let item = engine.synthetic_item(&session_id, input).await?;
+    Ok(Json(json!({ "data": item })))
 }
 
 /// `POST /api/session/{session_id}/compact`
@@ -633,8 +633,8 @@ pub async fn session_compact(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let input = body.map(|b| b.0).unwrap_or_default();
-    let id = engine.compact(&session_id, input).await?;
-    Ok(Json(json!({ "data": id })))
+    let item = engine.compact_item(&session_id, input).await?;
+    Ok(Json(json!({ "data": item })))
 }
 
 /// `POST /api/session/{session_id}/interrupt`
@@ -802,8 +802,12 @@ pub async fn session_message_list(
         decoded_cursor.as_ref().map(|c| c.direction.as_str()),
     )?;
 
-    let first_id = messages.first().map(pigu_schema::session::SessionMessage::id);
-    let last_id = messages.last().map(pigu_schema::session::SessionMessage::id);
+    let first_id = messages
+        .first()
+        .map(pigu_schema::session::SessionMessage::id);
+    let last_id = messages
+        .last()
+        .map(pigu_schema::session::SessionMessage::id);
     let is_previous_nav = decoded_cursor
         .as_ref()
         .is_some_and(|c| c.direction.eq_ignore_ascii_case("previous"));

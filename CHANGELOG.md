@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.6 (2026-12-25)
+
+### 🤖 修复 Antigravity / Claude 流式回复丢失，补齐厂商原生 `/compact` 与 9 大引擎统一斜杠命令路由
+
+- **🔧 修复 Antigravity (`agy`) 与 Claude Code 流式回复解析**：
+  - `pigu-providers` 完整解析 Antigravity `--output-format stream-json` 的 `init`、`step_update`（`text_delta`、`thinking_delta`、原生工具进度、`usage`）及 `result` 兜底与错误上报，彻底解决本机与远端 Antigravity 执行完成但对话界面无回复、数据库写入空消息的问题。
+  - 补齐 Claude Code `--include-partial-messages` 的 `stream_event`（`content_block_start` / `content_block_delta` / `thinking_delta`）增量解析与 `assistant / result` 防重复输出，并支持超 16 KB 长提示词通过 stdin（`agy` stream-json / `claude` text）安全传递。
+- **🗜️ 恢复并升级厂商原生 `/compact` 与协议对齐**：
+  - `pigu-core` 与 `pigu-providers` 针对原生 CLI 会话优先委托各家原生压缩：**Antigravity**（`agy --conversation <id> -p /compact` 提取 checkpoint 摘要）、**Claude Code**（`claude --resume <id> /compact` 提取 `compact_boundary` 摘要）、**Codex**（`codex app-server` `thread/resume` → `thread/compact/start`）；云端模型或无原生会话时自动回退 Pigu 通用交接摘要压缩。
+  - 修复 `POST /api/session/{id}/command` 协议字段（兼容 `name/text` 与 `command/arguments`、返回 `204 No Content`）与 `POST /api/session/{id}/compact`（以及 `/prompt`、`/synthetic`）返回标准 `SessionInbox` 对象，并补齐 `session.compaction.started` / `failed` 的 `inputID`。
+- **⚡ 9 大引擎统一斜杠命令路由与技能补全**：
+  - 统一提供 `/compact`、`/review`、`/init`、`/plan`、`/goal`、`/help` 入口，按当前引擎自动「原生优先委托 + 通用模板兜底」，并将各家特色命令原样透传。
+  - 前端 `resolveLocalCliEngine` 兼容纯 Rust 引擎 `providerID`，去除重复 `/compact` 补全项，并将 `/<skill>` 补全放开至全部 9 大本地引擎。
+
+---
+
 ## v1.2.5 (2026-12-25)
 
 ### 🖥️ 通用桌面悬浮层交互热区、系统防录制、HTTP 回环屏幕帧流与完整本地录制包 API

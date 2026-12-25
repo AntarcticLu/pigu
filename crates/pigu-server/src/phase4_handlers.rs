@@ -153,6 +153,10 @@ pub async fn config_update(
 // ============================================================================
 
 /// `GET /api/command`: built-in Pigu slash command catalog.
+///
+/// Note: `/compact` is registered as a first-class built-in session command on the desktop
+/// client (`POST /api/session/{id}/compact`), so omitting it here avoids duplicate `/compact`
+/// entries while `session_command` still handles `compact` for direct API callers.
 pub async fn command_list(
     State(state): State<PiguServerState>,
     headers: HeaderMap,
@@ -160,9 +164,11 @@ pub async fn command_list(
 ) -> HandlerResult<impl IntoResponse> {
     let dir = resolve_dir(&state, &uri, &headers);
     let cmds = vec![
-        json!({ "name": "compact", "description": "Compact conversation history to save context window" }),
-        json!({ "name": "review", "description": "Review uncommitted Git changes in the current workspace" }),
-        json!({ "name": "help", "description": "Show Pigu usage tips and keyboard shortcuts" }),
+        json!({ "name": "review", "description": "Review changes [commit|branch|pr], defaults to uncommitted" }),
+        json!({ "name": "init", "description": "Create or update AGENTS.md for this workspace" }),
+        json!({ "name": "plan", "description": "Create a structured step-by-step plan before modifying code" }),
+        json!({ "name": "goal", "description": "Run a long-horizon goal iteratively until verified complete" }),
+        json!({ "name": "help", "description": "Show Pigu usage tips, slash commands, and keyboard shortcuts" }),
     ];
     Ok(Json(LocationResponse::new(dir, cmds)))
 }
@@ -808,13 +814,89 @@ pub async fn session_diff(
 }
 
 /// Request body for `POST /api/session/{session_id}/command`.
+///
+/// Accepts the canonical Protocol shape (`{ name, text, delivery, files, agents, skills }`)
+/// as well as legacy aliases (`command`, `arguments`).
 #[derive(Debug, Deserialize)]
 pub struct SessionCommandPayload {
     /// Slash command name (without leading `/`).
-    pub command: String,
-    /// Optional command arguments string.
+    #[serde(alias = "command")]
+    pub name: String,
+    /// Optional command arguments / trailing user input.
+    #[serde(default, alias = "arguments")]
+    pub text: Option<String>,
+    /// Optional inbox delivery mode (`steer` default).
     #[serde(default)]
-    pub arguments: Option<String>,
+    pub delivery: InboxDelivery,
+    /// Optional file attachments forwarded from composer.
+    #[serde(default)]
+    pub files: Vec<pigu_schema::session::PromptFileAttachment>,
+    /// Optional skill attachments forwarded from composer.
+    #[serde(default)]
+    pub skills: Vec<pigu_schema::session::PromptSkillAttachment>,
+}
+
+fn format_native_slash(cmd: &str, args: &str) -> String {
+    if args.is_empty() {
+        format!("/{cmd}")
+    } else {
+        format!("/{cmd} {args}")
+    }
+}
+
+fn expand_universal_command_prompt(cmd: &str, args: &str, workspace_dir: &str) -> String {
+    match cmd {
+        "init" => {
+            let focus = if args.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nUser-provided focus or constraints:\n{args}")
+            };
+            format!(
+                "Create or update `AGENTS.md` in `{workspace_dir}`.\n\
+                 Inspect the repository's manifests, build/lint/test scripts, CI workflows, and existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`).\n\
+                 Produce a concise, high-signal guide covering exact developer commands, package boundaries, architecture conventions, and non-obvious constraints.{focus}"
+            )
+        }
+        "review" => {
+            let target = if args.is_empty() {
+                "Review all uncommitted changes (`git status --short`, `git diff`, and `git diff --cached`).".to_owned()
+            } else {
+                format!("Review the target specified by the user: `{args}` (commit hash, branch diff, or PR).")
+            };
+            format!(
+                "Act as a rigorous code reviewer for workspace `{workspace_dir}`.\n\
+                 {target}\n\
+                 Read surrounding file context beyond the raw diff and report only verified, high-signal bugs, regressions, edge cases, security issues, and missing tests with exact file/line references."
+            )
+        }
+        "plan" => {
+            let task = if args.is_empty() {
+                "the current task in this conversation"
+            } else {
+                args
+            };
+            format!(
+                "Enter planning mode for: {task}\n\
+                 Inspect the relevant codebase first without modifying files, then present a concise, concrete step-by-step implementation and verification plan for user approval before editing code."
+            )
+        }
+        "goal" => {
+            let objective = if args.is_empty() {
+                "Complete the current objective thoroughly."
+            } else {
+                args
+            };
+            format!(
+                "Goal mode: {objective}\n\
+                 Break the goal into clear verifiable milestones, execute each step thoroughly, verify every change with real commands/tests, and do not stop until the goal is fully achieved or a hard external blocker is reached."
+            )
+        }
+        "help" => {
+            "Summarize Pigu's available slash commands (`/compact`, `/review`, `/init`, `/plan`, `/goal`, `/new`, `/undo`, `/redo`, `/fork`, `/model`, `/agent`, `/reload`, plus active engine native commands and `/<skill>`), `@` context mentions, and workflow tips concisely in the user's language.".to_owned()
+        }
+        _ => format_native_slash(cmd, args),
+    }
 }
 
 /// `POST /api/session/{session_id}/command`: executes a slash command on the session.
@@ -822,38 +904,58 @@ pub async fn session_command(
     State(state): State<PiguServerState>,
     AxumPath(session_id): AxumPath<String>,
     Json(payload): Json<SessionCommandPayload>,
-) -> HandlerResult<impl IntoResponse> {
+) -> HandlerResult<StatusCode> {
     let engine = state
         .engine()
         .ok_or_else(|| ApiError::unavailable("pigu-core", "SessionEngine unavailable"))?;
-    let cmd = payload.command.trim().trim_start_matches('/');
-    let args = payload.arguments.as_deref().unwrap_or_default().trim();
-    if cmd.eq_ignore_ascii_case("compact") {
-        let id = engine
+    let cmd = payload
+        .name
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let args = payload.text.as_deref().unwrap_or_default().trim();
+    if cmd == "compact" {
+        let _ = engine
             .compact(
                 &session_id,
-                pigu_schema::session::SessionCompactInput::default(),
+                pigu_schema::session::SessionCompactInput {
+                    id: None,
+                    delivery: payload.delivery,
+                },
             )
             .await?;
-        return Ok(Json(json!({ "data": { "id": id } })));
+        return Ok(StatusCode::NO_CONTENT);
     }
-    let text = if args.is_empty() {
-        format!("/{cmd}")
+
+    let session = engine.get_session(&session_id)?;
+    let prompt_text = if matches!(cmd.as_str(), "init" | "review" | "plan" | "goal") {
+        if engine.supports_native_slash_command(&session, &cmd) {
+            format_native_slash(&cmd, args)
+        } else {
+            expand_universal_command_prompt(&cmd, args, &session.location.directory)
+        }
+    } else if cmd == "help" {
+        expand_universal_command_prompt("help", args, &session.location.directory)
     } else {
-        format!("/{cmd} {args}")
+        // Vendor-specific native commands (`/boost`, `/grill-me`, `/security-review`, `/<skill>`, etc.)
+        // are forwarded verbatim so the underlying CLI engine executes them natively.
+        format_native_slash(payload.name.trim().trim_start_matches('/'), args)
     };
-    let id = engine
+
+    let _ = engine
         .prompt(
             &session_id,
             SessionPromptInput {
-                text,
-                delivery: InboxDelivery::Steer,
+                text: prompt_text,
+                files: payload.files,
+                skills: payload.skills,
+                delivery: payload.delivery,
                 resume: true,
                 ..SessionPromptInput::default()
             },
         )
         .await?;
-    Ok(Json(json!({ "data": { "id": id } })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Request body for `POST /api/experimental/session/{session_id}/skill`.
