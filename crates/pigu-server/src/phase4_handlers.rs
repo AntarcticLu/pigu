@@ -10,9 +10,10 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use pigu_pty::git::{DiffOptions, vcs_diff};
+use pigu_pty::skill::discover_skills;
 use pigu_schema::api::{ApiErrorBody, LocationResponse, RpcCallInput, RpcCallOutput};
 use pigu_schema::event::event_types;
-use pigu_schema::session::{InboxDelivery, SessionPromptInput};
+use pigu_schema::session::{ExternalSourceApp, InboxDelivery, SessionPromptInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -928,6 +929,7 @@ pub async fn session_command(
     }
 
     let session = engine.get_session(&session_id)?;
+    let raw_name = payload.name.trim().trim_start_matches('/');
     let prompt_text = if matches!(cmd.as_str(), "init" | "review" | "plan" | "goal") {
         if engine.supports_native_slash_command(&session, &cmd) {
             format_native_slash(&cmd, args)
@@ -936,10 +938,45 @@ pub async fn session_command(
         }
     } else if cmd == "help" {
         expand_universal_command_prompt("help", args, &session.location.directory)
+    } else if matches!(
+        engine.native_engine_for_session(&session),
+        Some(ExternalSourceApp::Agy | ExternalSourceApp::Claude)
+    ) {
+        // Antigravity and Claude Code expand vendor slash commands (`/boost`, `/grill-me`,
+        // `/security-review`) and installed `/<skill>` prompts natively.
+        format_native_slash(raw_name, args)
     } else {
-        // Vendor-specific native commands (`/boost`, `/grill-me`, `/security-review`, `/<skill>`, etc.)
-        // are forwarded verbatim so the underlying CLI engine executes them natively.
-        format_native_slash(payload.name.trim().trim_start_matches('/'), args)
+        // For cloud API providers and other CLI engines (e.g. Codex, PiguToken `gpt-6.2-sol`),
+        // resolve matching installed skills from `SkillRegistry` and inline their instructions.
+        let dir = std::path::PathBuf::from(&session.location.directory);
+        let cfg = state.skill_config().clone();
+        let needle = raw_name.to_owned();
+        let matched_skill = tokio::task::spawn_blocking(move || {
+            discover_skills(&dir, &cfg).ok().and_then(|skills| {
+                skills.into_iter().find(|s| {
+                    s.id.eq_ignore_ascii_case(&needle) || s.name.eq_ignore_ascii_case(&needle)
+                })
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(skill) = matched_skill {
+            let body = skill.content.trim();
+            if args.is_empty() {
+                format!(
+                    "<skill name=\"{}\" path=\"{}\">\n{body}\n</skill>\n\nFollow the `{}` skill instructions for this workspace.",
+                    skill.id, skill.path, skill.id
+                )
+            } else {
+                format!(
+                    "<skill name=\"{}\" path=\"{}\">\n{body}\n</skill>\n\n{args}",
+                    skill.id, skill.path
+                )
+            }
+        } else {
+            format_native_slash(raw_name, args)
+        }
     };
 
     let _ = engine

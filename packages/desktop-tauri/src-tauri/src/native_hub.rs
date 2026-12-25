@@ -939,7 +939,9 @@ mod tests {
         let resp = build_jpeg_frame_response(&frame);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
             Some("image/jpeg")
         );
         assert_eq!(

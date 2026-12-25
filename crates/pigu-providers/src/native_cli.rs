@@ -1,7 +1,7 @@
 //! Native CLI agent engine discovery and streaming subprocess execution for all 9 engines:
 //! `claude`, `codex`, `agy`, `deepseek-harness`, `cursor`, `pi`, `grok`, `workbuddy`, `opencode`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -244,9 +244,9 @@ fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn app_bundle_candidates(engine: ExternalSourceApp, home_dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     #[cfg(target_os = "macos")]
     {
+        let mut out = Vec::new();
         let roots = [
             PathBuf::from("/Applications"),
             home_dir.join("Applications"),
@@ -292,12 +292,13 @@ fn app_bundle_candidates(engine: ExternalSourceApp, home_dir: &Path) -> Vec<Path
                 }
             }
         }
+        out
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (engine, home_dir);
+        Vec::new()
     }
-    out
 }
 
 /// Command invocation specification constructed for one native CLI step.
@@ -309,6 +310,25 @@ pub struct NativeCliInvocation {
     pub stdin_payload: Option<String>,
     /// Whether stdout emits line-delimited JSON events (`true`) or plain text (`false`).
     pub json_lines: bool,
+    /// When `true`, stdout thread/session IDs must NOT overwrite the session's active `nativeSessionID`
+    /// (used for ephemeral native subcommands such as `codex exec review --ephemeral`).
+    pub preserve_session_id: bool,
+}
+
+fn parse_codex_review_slash(prompt: &str) -> Option<&str> {
+    let trimmed = prompt.trim();
+    let rest = trimmed.strip_prefix("/review")?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    if rest.starts_with(char::is_whitespace) {
+        return Some(rest.trim());
+    }
+    None
+}
+
+fn looks_like_git_commit_sha(token: &str) -> bool {
+    (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Builds the exact command-line invocation for each of the 9 native CLI engines.
@@ -361,6 +381,7 @@ pub fn build_cli_invocation(
                     args,
                     stdin_payload: Some(prompt.to_owned()),
                     json_lines: true,
+                    preserve_session_id: false,
                 }
             } else {
                 args.push("--".to_owned());
@@ -369,10 +390,57 @@ pub fn build_cli_invocation(
                     args,
                     stdin_payload: None,
                     json_lines: true,
+                    preserve_session_id: false,
                 }
             }
         }
         ExternalSourceApp::Codex => {
+            if let Some(review_args) = parse_codex_review_slash(prompt) {
+                let mut args = vec![
+                    "exec".to_owned(),
+                    "review".to_owned(),
+                    "--json".to_owned(),
+                    "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+                    "--skip-git-repo-check".to_owned(),
+                ];
+                let preserve_session_id = native_session_id.is_some();
+                if preserve_session_id {
+                    args.push("--ephemeral".to_owned());
+                }
+                if let Some(m) = sub_model {
+                    args.push("-c".to_owned());
+                    args.push(format!("model=\"{m}\""));
+                }
+                if let Some(e) = effort {
+                    args.push("-c".to_owned());
+                    args.push(format!("model_reasoning_effort=\"{e}\""));
+                }
+                let stdin_payload = if review_args.is_empty() {
+                    args.push("--uncommitted".to_owned());
+                    None
+                } else if review_args.starts_with("--uncommitted")
+                    || review_args.starts_with("--base")
+                    || review_args.starts_with("--commit")
+                {
+                    for token in review_args.split_whitespace() {
+                        args.push(token.to_owned());
+                    }
+                    None
+                } else if looks_like_git_commit_sha(review_args) {
+                    args.push("--commit".to_owned());
+                    args.push(review_args.to_owned());
+                    None
+                } else {
+                    args.push("-".to_owned());
+                    Some(review_args.to_owned())
+                };
+                return NativeCliInvocation {
+                    args,
+                    stdin_payload,
+                    json_lines: true,
+                    preserve_session_id,
+                };
+            }
             let mut args = vec!["exec".to_owned()];
             if let Some(sid) = native_session_id {
                 args.push("resume".to_owned());
@@ -404,6 +472,7 @@ pub fn build_cli_invocation(
                 args,
                 stdin_payload: Some(prompt.to_owned()),
                 json_lines: true,
+                preserve_session_id: false,
             }
         }
         ExternalSourceApp::Agy => {
@@ -440,6 +509,7 @@ pub fn build_cli_invocation(
                     args,
                     stdin_payload: Some(line),
                     json_lines: true,
+                    preserve_session_id: false,
                 }
             } else {
                 args.push("-p".to_owned());
@@ -448,6 +518,7 @@ pub fn build_cli_invocation(
                     args,
                     stdin_payload: None,
                     json_lines: true,
+                    preserve_session_id: false,
                 }
             }
         }
@@ -466,6 +537,7 @@ pub fn build_cli_invocation(
                 args,
                 stdin_payload: None,
                 json_lines: true,
+                preserve_session_id: false,
             }
         }
         ExternalSourceApp::Cursor => {
@@ -487,6 +559,7 @@ pub fn build_cli_invocation(
                 args,
                 stdin_payload: None,
                 json_lines: true,
+                preserve_session_id: false,
             }
         }
         ExternalSourceApp::OpenCode => {
@@ -504,6 +577,7 @@ pub fn build_cli_invocation(
                 args,
                 stdin_payload: None,
                 json_lines: true,
+                preserve_session_id: false,
             }
         }
         ExternalSourceApp::Pi | ExternalSourceApp::Grok | ExternalSourceApp::WorkBuddy => {
@@ -517,6 +591,7 @@ pub fn build_cli_invocation(
                 args,
                 stdin_payload: None,
                 json_lines: false,
+                preserve_session_id: false,
             }
         }
     }
@@ -566,6 +641,83 @@ fn latest_user_prompt(request: &ChatRequest) -> String {
         }
     }
     String::new()
+}
+
+/// Builds the prompt fed to a native CLI subprocess.
+///
+/// When resuming an upstream native session (`native_session_id.is_some()`), only the latest user
+/// message is forwarded because the upstream engine owns its thread history. When no upstream
+/// session exists yet (`native_session_id.is_none()`, e.g. fallback compaction or cross-engine
+/// handoff) and prior turns exist in `request.messages`, serializes those prior turns into a
+/// `<conversation_history>` block so the CLI never runs blind.
+fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
+    let latest = latest_user_prompt(request);
+    if request.native_session_id.is_some()
+        || request.messages.len() <= 1
+        || latest.trim_start().starts_with('/')
+    {
+        return latest;
+    }
+
+    let last_user_idx = request
+        .messages
+        .iter()
+        .rposition(|msg| matches!(msg, ChatMessage::User(_)));
+    let prior_end = last_user_idx.unwrap_or(request.messages.len());
+    let prior = &request.messages[..prior_end];
+    if prior.is_empty() {
+        return latest;
+    }
+
+    let start = prior.len().saturating_sub(24);
+    let mut transcript = String::new();
+    for msg in &prior[start..] {
+        let (role, body) = match msg {
+            ChatMessage::User(parts) => {
+                let text = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        UserContentPart::Text(t) => Some(t.as_str()),
+                        UserContentPart::ImageBase64 { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("User", text)
+            }
+            ChatMessage::Assistant(blocks) => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        crate::types::AssistantMessageBlock::Text(t) => Some(t.as_str()),
+                        crate::types::AssistantMessageBlock::Reasoning(_)
+                        | crate::types::AssistantMessageBlock::ToolCall { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("Assistant", text)
+            }
+            ChatMessage::ToolResult { .. } => continue,
+        };
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if transcript.len() > 24_000 {
+            break;
+        }
+        transcript.push_str(role);
+        transcript.push_str(": ");
+        transcript.push_str(trimmed);
+        transcript.push_str("\n\n");
+    }
+
+    if transcript.is_empty() {
+        return latest;
+    }
+    format!(
+        "<conversation_history>\n{}</conversation_history>\n\n{latest}",
+        transcript.trim_end()
+    )
 }
 
 /// Streaming [`LlmProvider`] implementation backed by one of the 9 native CLI agent binaries.
@@ -681,6 +833,11 @@ fn format_cli_prompt(
     native_session_id: Option<&str>,
     bridge: Option<&NativeMcpBridgeConfig>,
 ) -> String {
+    // Native slash commands (`/plan`, `/goal`, `/review`, `/boost`, `/<skill>`, etc.) must remain
+    // at index 0 so upstream CLIs recognize and expand them natively.
+    if base_prompt.trim_start().starts_with('/') {
+        return base_prompt.to_owned();
+    }
     let Some(bridge) = bridge else {
         return base_prompt.to_owned();
     };
@@ -711,7 +868,7 @@ impl LlmProvider for NativeCliProvider {
         tx: mpsc::Sender<ProviderResult<StreamChunk>>,
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
-        let raw_prompt = latest_user_prompt(&request);
+        let raw_prompt = build_cli_prompt_from_request(&request);
         let prompt = format_cli_prompt(
             &raw_prompt,
             request.native_session_id.as_deref(),
@@ -817,7 +974,11 @@ impl LlmProvider for NativeCliProvider {
 
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let mut parse_state = CliStreamParseState::default();
+        let mut parse_state = CliStreamParseState {
+            preserve_session_id: invocation.preserve_session_id,
+            cwd: request.cwd.clone(),
+            ..CliStreamParseState::default()
+        };
 
         loop {
             line.clear();
@@ -881,6 +1042,528 @@ struct CliStreamParseState {
     had_error: bool,
     error_message: Option<String>,
     streamed_message_ids: HashSet<String>,
+    preserve_session_id: bool,
+    cwd: PathBuf,
+    active_tools: BTreeMap<String, (String, Value)>,
+    todo_seq: u32,
+}
+
+const MAX_NATIVE_TOOL_OUTPUT_BYTES: usize = 32_768;
+const MAX_SYNTHETIC_DIFF_FILE_BYTES: u64 = 65_536;
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…(truncated)", &raw[..end])
+}
+
+fn unwrap_shell_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -lc ",
+        "/bin/sh -c ",
+        "zsh -lc ",
+        "bash -lc ",
+        "sh -c ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let body = rest.trim();
+            if body.len() >= 2 && body.starts_with('\'') && body.ends_with('\'') {
+                let inner = &body[1..body.len() - 1];
+                if !inner.contains('\'') || inner.contains("'\\''") {
+                    return inner.replace("'\\''", "'");
+                }
+            }
+            if body.len() >= 2 && body.starts_with('"') && body.ends_with('"') {
+                let inner = &body[1..body.len() - 1];
+                if !inner.contains('"') {
+                    return inner.to_owned();
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn first_str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_todo_status(raw: &str, active_hint: bool) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" => "completed",
+        "in_progress" | "in-progress" | "active" | "running" => "in_progress",
+        "cancelled" | "canceled" | "skipped" => "cancelled",
+        _ if active_hint => "in_progress",
+        _ => "pending",
+    }
+}
+
+fn normalize_todos_value(raw: &Value, mark_first_in_progress: bool) -> Vec<Value> {
+    let items = raw
+        .get("todos")
+        .or_else(|| raw.get("steps"))
+        .or_else(|| raw.get("items"))
+        .or_else(|| raw.get("plan"))
+        .and_then(Value::as_array)
+        .or_else(|| raw.as_array());
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let mut marked_active = false;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(content) = first_str_field(entry, &["content", "text", "title", "step"]) else {
+            continue;
+        };
+        let status = if let Some(done) = entry.get("completed").and_then(Value::as_bool) {
+            if done {
+                "completed"
+            } else if mark_first_in_progress && !marked_active {
+                marked_active = true;
+                "in_progress"
+            } else {
+                "pending"
+            }
+        } else if let Some(st) = entry.get("status").and_then(Value::as_str) {
+            let norm = normalize_todo_status(st, false);
+            if norm == "in_progress" {
+                marked_active = true;
+            }
+            norm
+        } else {
+            "pending"
+        };
+        out.push(json!({ "content": content, "status": status }));
+    }
+    out
+}
+
+fn normalize_native_tool(raw_name: &str, raw_input: &Value) -> (String, Value) {
+    // Unwrap Antigravity `call_mcp_tool` wrapper `{ ServerName, ToolName, Arguments }`.
+    if raw_name.eq_ignore_ascii_case("call_mcp_tool")
+        && let Some(tool_name) = first_str_field(raw_input, &["ToolName", "tool_name", "name"])
+    {
+        let server_name = first_str_field(raw_input, &["ServerName", "server_name"]);
+        let args = raw_input
+            .get("Arguments")
+            .or_else(|| raw_input.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let unwrapped_name = if tool_name.eq_ignore_ascii_case("subagent") {
+            "subagent".to_owned()
+        } else if server_name.is_none_or(|s| s.eq_ignore_ascii_case("pigu")) {
+            tool_name.to_owned()
+        } else if let Some(srv) = server_name {
+            format!("{srv}:{tool_name}")
+        } else {
+            tool_name.to_owned()
+        };
+        return normalize_native_tool(&unwrapped_name, &args);
+    }
+
+    // Unwrap Claude MCP tool naming `mcp__<server>__<tool>`.
+    if let Some(rest) = raw_name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !tool.is_empty()
+    {
+        let unwrapped = if tool.eq_ignore_ascii_case("subagent") {
+            "subagent".to_owned()
+        } else if server.eq_ignore_ascii_case("pigu") {
+            tool.to_owned()
+        } else {
+            format!("{server}:{tool}")
+        };
+        return normalize_native_tool(&unwrapped, raw_input);
+    }
+
+    let lower = raw_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "bash" | "shell" | "run_command" | "command_execution" | "execute_command" => {
+            let cmd = first_str_field(
+                raw_input,
+                &["command", "CommandLine", "cmd", "script", "input"],
+            )
+            .map(unwrap_shell_command)
+            .unwrap_or_default();
+            let mut obj = serde_json::Map::new();
+            obj.insert("command".to_owned(), Value::String(cmd));
+            if let Some(desc) = first_str_field(raw_input, &["description", "toolSummary"]) {
+                obj.insert("description".to_owned(), Value::String(desc.to_owned()));
+            }
+            ("shell".to_owned(), Value::Object(obj))
+        }
+        "read" | "read_file" | "view_file" | "view_file_outline" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = first_str_field(
+                raw_input,
+                &["path", "file_path", "Path", "AbsolutePath", "filePath"],
+            ) {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(offset) = raw_input
+                .get("offset")
+                .or_else(|| raw_input.get("StartLine"))
+                .and_then(Value::as_u64)
+            {
+                obj.insert("offset".to_owned(), Value::from(offset));
+            }
+            if let Some(limit) = raw_input.get("limit").and_then(Value::as_u64) {
+                obj.insert("limit".to_owned(), Value::from(limit));
+            }
+            ("read".to_owned(), Value::Object(obj))
+        }
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "sed_file" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = first_str_field(
+                raw_input,
+                &["path", "file_path", "Path", "TargetFile", "filePath"],
+            ) {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(old_str) = raw_input
+                .get("oldString")
+                .or_else(|| raw_input.get("old_string"))
+                .or_else(|| raw_input.get("Target"))
+                .or_else(|| raw_input.get("TargetContent"))
+                .and_then(Value::as_str)
+            {
+                obj.insert("oldString".to_owned(), Value::String(old_str.to_owned()));
+            }
+            if let Some(new_str) = raw_input
+                .get("newString")
+                .or_else(|| raw_input.get("new_string"))
+                .or_else(|| raw_input.get("Replacement"))
+                .or_else(|| raw_input.get("ReplacementContent"))
+                .and_then(Value::as_str)
+            {
+                obj.insert("newString".to_owned(), Value::String(new_str.to_owned()));
+            }
+            ("edit".to_owned(), Value::Object(obj))
+        }
+        "write" | "write_file" | "write_to_file" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = first_str_field(
+                raw_input,
+                &["path", "file_path", "Path", "TargetFile", "filePath"],
+            ) {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(content) = raw_input
+                .get("content")
+                .or_else(|| raw_input.get("Content"))
+                .or_else(|| raw_input.get("CodeContent"))
+                .and_then(Value::as_str)
+            {
+                obj.insert("content".to_owned(), Value::String(content.to_owned()));
+            }
+            ("write".to_owned(), Value::Object(obj))
+        }
+        "grep" | "grep_search" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = first_str_field(raw_input, &["path", "SearchPath", "directory"]) {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(pattern) = first_str_field(raw_input, &["pattern", "Query", "query"]) {
+                obj.insert("pattern".to_owned(), Value::String(pattern.to_owned()));
+            }
+            if let Some(inc) = first_str_field(raw_input, &["include", "glob"]) {
+                obj.insert("include".to_owned(), Value::String(inc.to_owned()));
+            }
+            ("grep".to_owned(), Value::Object(obj))
+        }
+        "glob" | "find_by_name" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) =
+                first_str_field(raw_input, &["path", "SearchDirectory", "directory"])
+            {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(pattern) = first_str_field(raw_input, &["pattern", "Pattern"]) {
+                obj.insert("pattern".to_owned(), Value::String(pattern.to_owned()));
+            }
+            ("glob".to_owned(), Value::Object(obj))
+        }
+        "list" | "ls" | "list_dir" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(path) = first_str_field(raw_input, &["path", "DirectoryPath", "directory"])
+            {
+                obj.insert("path".to_owned(), Value::String(path.to_owned()));
+            }
+            ("list".to_owned(), Value::Object(obj))
+        }
+        "websearch" | "web_search" | "search_web" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(query) = first_str_field(raw_input, &["query", "Query", "q"]) {
+                obj.insert("query".to_owned(), Value::String(query.to_owned()));
+            }
+            ("websearch".to_owned(), Value::Object(obj))
+        }
+        "webfetch" | "web_fetch" | "read_url_content" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(url) = first_str_field(raw_input, &["url", "Url"]) {
+                obj.insert("url".to_owned(), Value::String(url.to_owned()));
+            }
+            ("webfetch".to_owned(), Value::Object(obj))
+        }
+        "skill" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(name) = first_str_field(raw_input, &["name", "skill"]) {
+                obj.insert("name".to_owned(), Value::String(name.to_owned()));
+            }
+            ("skill".to_owned(), Value::Object(obj))
+        }
+        "subagent" | "task" | "agent" | "invoke_subagent" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(agent) = first_str_field(
+                raw_input,
+                &["agent", "subagent_type", "TypeName", "Role", "role"],
+            ) {
+                obj.insert("agent".to_owned(), Value::String(agent.to_owned()));
+            }
+            if let Some(desc) =
+                first_str_field(raw_input, &["description", "Role", "title", "agent"])
+            {
+                obj.insert("description".to_owned(), Value::String(desc.to_owned()));
+            }
+            if let Some(prompt) = first_str_field(raw_input, &["prompt", "Prompt"]) {
+                obj.insert("prompt".to_owned(), Value::String(prompt.to_owned()));
+            }
+            if let Some(sid) = first_str_field(raw_input, &["sessionID", "session_id"]) {
+                obj.insert("sessionID".to_owned(), Value::String(sid.to_owned()));
+            }
+            ("subagent".to_owned(), Value::Object(obj))
+        }
+        "todowrite" | "todo_write" | "todo_list" | "update_steps" | "update_plan" => {
+            let todos = normalize_todos_value(raw_input, false);
+            ("todowrite".to_owned(), json!({ "todos": todos }))
+        }
+        _ => (
+            raw_name.trim().to_owned(),
+            if raw_input.is_object() {
+                raw_input.clone()
+            } else {
+                json!({})
+            },
+        ),
+    }
+}
+
+fn extract_tool_text_output(val: &Value) -> String {
+    let raw = match val {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            if let Some(content) = map.get("content") {
+                extract_tool_text_output(content)
+            } else if let Some(out) = map
+                .get("output")
+                .or_else(|| map.get("text"))
+                .or_else(|| map.get("stdout"))
+                .and_then(Value::as_str)
+            {
+                out.to_owned()
+            } else {
+                serde_json::to_string_pretty(val).unwrap_or_default()
+            }
+        }
+        other => other.to_string(),
+    };
+    truncate_utf8(&raw, MAX_NATIVE_TOOL_OUTPUT_BYTES)
+}
+
+fn extract_subagent_session_id(output: &str, raw_result: Option<&Value>) -> Option<String> {
+    if let Some(res) = raw_result
+        && let Some(sid) = res
+            .get("sessionID")
+            .or_else(|| res.get("metadata").and_then(|m| m.get("sessionID")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_owned());
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(output.trim())
+        && let Some(sid) = parsed
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_owned());
+    }
+    None
+}
+
+fn build_settled_tool_metadata(
+    tool_name: &str,
+    input: &Value,
+    output: &str,
+    raw_result: Option<&Value>,
+    extra: Option<(&str, Value)>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    if tool_name == "shell" {
+        map.insert("status".to_owned(), Value::String("exited".to_owned()));
+        if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+            map.insert("command".to_owned(), Value::String(cmd.to_owned()));
+        }
+    } else if tool_name == "subagent" {
+        if let Some(sid) = extract_subagent_session_id(output, raw_result) {
+            map.insert("sessionID".to_owned(), Value::String(sid));
+        }
+    } else if tool_name == "todowrite"
+        && let Some(todos) = input.get("todos")
+    {
+        map.insert("todos".to_owned(), todos.clone());
+    }
+    if let Some((k, v)) = extra {
+        map.insert(k.to_owned(), v);
+    }
+    Value::Object(map)
+}
+
+fn count_unified_diff_lines(patch: &str) -> (usize, usize) {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in patch.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
+}
+
+async fn build_codex_file_change_payload(
+    cwd: &Path,
+    item: &Value,
+) -> (String, Value, String, Value) {
+    let changes = item
+        .get("changes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut diffs = Vec::new();
+    let mut summary_lines = Vec::new();
+    let mut paths = Vec::new();
+
+    for ch in &changes {
+        let Some(raw_path) = ch.get("path").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if raw_path.is_empty() {
+            continue;
+        }
+        let kind = ch
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("update")
+            .to_ascii_lowercase();
+        let (status, symbol) = match kind.as_str() {
+            "add" | "added" | "create" | "created" => ("added", "+"),
+            "delete" | "deleted" | "remove" | "removed" => ("deleted", "-"),
+            _ => ("modified", "~"),
+        };
+        let display_path = Path::new(raw_path)
+            .strip_prefix(cwd)
+            .map_or_else(|_| raw_path.to_owned(), |p| p.display().to_string());
+        paths.push(display_path.clone());
+        summary_lines.push(format!("{symbol} {display_path}"));
+
+        // Attempt real unified diff from git, or synthesize an added-file diff when small.
+        let mut patch_str = String::new();
+        if !cwd.as_os_str().is_empty()
+            && let Ok(out) = Command::new("git")
+                .args(["diff", "--no-color", "--", raw_path])
+                .current_dir(cwd)
+                .output()
+                .await
+            && out.status.success()
+        {
+            patch_str = String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+        if patch_str.trim().is_empty() && status == "added" {
+            let full = if Path::new(raw_path).is_absolute() {
+                PathBuf::from(raw_path)
+            } else {
+                cwd.join(raw_path)
+            };
+            if let Ok(meta) = tokio::fs::metadata(&full).await
+                && meta.len() <= MAX_SYNTHETIC_DIFF_FILE_BYTES
+                && let Ok(text) = tokio::fs::read_to_string(&full).await
+            {
+                let lines: Vec<&str> = text.lines().collect();
+                if !lines.is_empty() {
+                    let mut synth = format!(
+                        "--- /dev/null\n+++ b/{display_path}\n@@ -0,0 +1,{} @@\n",
+                        lines.len()
+                    );
+                    for l in lines {
+                        synth.push('+');
+                        synth.push_str(l);
+                        synth.push('\n');
+                    }
+                    patch_str = synth;
+                }
+            }
+        }
+        let (additions, deletions) = count_unified_diff_lines(&patch_str);
+        if additions > 0 || deletions > 0 {
+            diffs.push(json!({
+                "file": display_path,
+                "patch": truncate_utf8(&patch_str, MAX_NATIVE_TOOL_OUTPUT_BYTES),
+                "additions": additions,
+                "deletions": deletions,
+                "status": status,
+            }));
+        }
+    }
+
+    let summary_text = summary_lines.join("\n");
+    if !diffs.is_empty() {
+        return (
+            "patch".to_owned(),
+            json!({ "files": paths }),
+            summary_text,
+            json!({ "files": diffs }),
+        );
+    }
+    let first_path = paths.first().cloned().unwrap_or_default();
+    let desc = if paths.len() == 1 {
+        first_path.clone()
+    } else {
+        format!("{} file(s) changed", paths.len())
+    };
+    (
+        "file_change".to_owned(),
+        json!({ "description": desc, "path": first_path }),
+        summary_text,
+        json!({ "changes": changes }),
+    )
 }
 
 /// Parses one NDJSON output line emitted by Claude, Codex, Antigravity, DSH, Cursor, or `OpenCode`.
@@ -902,15 +1585,18 @@ async fn parse_cli_json_line(
         return;
     };
 
-    // Capture upstream native session / thread / conversation IDs for future resume.
-    for key in ["session_id", "sessionId", "thread_id", "conversation_id"] {
-        if let Some(sid) = row.get(key).and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            let _ = tx
-                .send(Ok(StreamChunk::NativeSessionId(sid.to_owned())))
-                .await;
-            break;
+    // Capture upstream native session / thread / conversation IDs for future resume unless this
+    // step is an ephemeral subcommand (e.g. `codex exec review --ephemeral`).
+    if !state.preserve_session_id {
+        for key in ["session_id", "sessionId", "thread_id", "conversation_id"] {
+            if let Some(sid) = row.get(key).and_then(Value::as_str)
+                && !sid.is_empty()
+            {
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeSessionId(sid.to_owned())))
+                    .await;
+                break;
+            }
         }
     }
 
@@ -931,6 +1617,78 @@ async fn parse_cli_json_line(
                         let _ = tx.send(Ok(StreamChunk::TextDelta(t.to_owned()))).await;
                     }
                 }
+                "tool_call" => {
+                    let id = first_str_field(&row, &["callId", "id"])
+                        .unwrap_or("dsh_tool")
+                        .to_owned();
+                    let raw_name = first_str_field(&row, &["tool", "name"]).unwrap_or("tool");
+                    let raw_input = row.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let (norm_name, norm_input) = normalize_native_tool(raw_name, &raw_input);
+                    state
+                        .active_tools
+                        .insert(id.clone(), (norm_name.clone(), norm_input.clone()));
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id,
+                            name: norm_name,
+                            input: norm_input,
+                            metadata: json!({ "provider": "deepseek-harness" }),
+                        }))
+                        .await;
+                }
+                "tool_result" => {
+                    let id = first_str_field(&row, &["callId", "id"])
+                        .unwrap_or("dsh_tool")
+                        .to_owned();
+                    let (norm_name, norm_input) = state
+                        .active_tools
+                        .remove(&id)
+                        .unwrap_or_else(|| ("tool".to_owned(), json!({})));
+                    let output = row
+                        .get("result")
+                        .or_else(|| row.get("output"))
+                        .map(extract_tool_text_output)
+                        .unwrap_or_default();
+                    let is_err = matches!(
+                        row.get("status").and_then(Value::as_str),
+                        Some("error" | "failed")
+                    ) || row.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let error = if is_err {
+                        Some(if output.trim().is_empty() {
+                            "Tool execution failed".to_owned()
+                        } else {
+                            output.clone()
+                        })
+                    } else {
+                        None
+                    };
+                    let metadata = build_settled_tool_metadata(
+                        &norm_name,
+                        &norm_input,
+                        &output,
+                        row.get("result"),
+                        Some(("provider", Value::String("deepseek-harness".to_owned()))),
+                    );
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id,
+                            name: norm_name,
+                            input: norm_input,
+                            output,
+                            metadata,
+                            error,
+                        }))
+                        .await;
+                }
+                "final" => {
+                    if !state.emitted_text
+                        && let Some(t) = row.get("text").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        state.emitted_text = true;
+                        let _ = tx.send(Ok(StreamChunk::TextDelta(t.to_owned()))).await;
+                    }
+                }
                 "status" => {
                     if let Some(usage) = row.get("usage").and_then(Value::as_object) {
                         emit_usage_from_camel_or_snake(usage, tx).await;
@@ -940,39 +1698,7 @@ async fn parse_cli_json_line(
             }
         }
         ExternalSourceApp::Codex => {
-            let kind = row.get("type").and_then(Value::as_str).unwrap_or_default();
-            if kind == "item.completed"
-                && let Some(item) = row.get("item")
-            {
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-                if item_type == "agent_message"
-                    && let Some(text) = item.get("text").and_then(Value::as_str)
-                {
-                    if !text.trim().is_empty() {
-                        state.emitted_text = true;
-                    }
-                    let _ = tx.send(Ok(StreamChunk::TextDelta(text.to_owned()))).await;
-                } else if item_type == "reasoning"
-                    && let Some(text) = item.get("text").and_then(Value::as_str)
-                {
-                    let _ = tx
-                        .send(Ok(StreamChunk::ReasoningDelta(text.to_owned())))
-                        .await;
-                }
-            } else if kind == "turn.completed"
-                && let Some(usage) = row.get("usage").and_then(Value::as_object)
-            {
-                emit_usage_from_camel_or_snake(usage, tx).await;
-            } else if kind == "event_msg"
-                && let Some(payload) = row.get("payload")
-                && payload.get("type").and_then(Value::as_str) == Some("token_count")
-                && let Some(usage) = payload
-                    .get("info")
-                    .and_then(|i| i.get("last_token_usage"))
-                    .and_then(Value::as_object)
-            {
-                emit_usage_from_camel_or_snake(usage, tx).await;
-            }
+            parse_codex_json_line(&row, state, tx).await;
         }
         ExternalSourceApp::Agy => {
             parse_agy_json_line(&row, state, tx).await;
@@ -980,6 +1706,275 @@ async fn parse_cli_json_line(
         _ => {
             parse_claude_or_generic_json_line(engine, &row, state, tx).await;
         }
+    }
+}
+
+async fn parse_codex_json_line(
+    row: &Value,
+    state: &mut CliStreamParseState,
+    tx: &mpsc::Sender<ProviderResult<StreamChunk>>,
+) {
+    let kind = row.get("type").and_then(Value::as_str).unwrap_or_default();
+    if matches!(kind, "item.started" | "item.updated" | "item.completed")
+        && let Some(item) = row.get("item")
+    {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex_item")
+            .to_owned();
+
+        match item_type {
+            "agent_message" if kind == "item.completed" => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        state.emitted_text = true;
+                    }
+                    let _ = tx.send(Ok(StreamChunk::TextDelta(text.to_owned()))).await;
+                }
+            }
+            "reasoning" if kind == "item.completed" => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    let _ = tx
+                        .send(Ok(StreamChunk::ReasoningDelta(text.to_owned())))
+                        .await;
+                }
+            }
+            "command_execution" => {
+                let raw_cmd = item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let cmd = unwrap_shell_command(raw_cmd);
+                let input = json!({ "command": cmd });
+                if kind == "item.completed" {
+                    let output = item
+                        .get("aggregated_output")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_utf8(s, MAX_NATIVE_TOOL_OUTPUT_BYTES))
+                        .unwrap_or_default();
+                    let exit_code = item.get("exit_code").and_then(Value::as_i64);
+                    let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+                    let mut meta = json!({
+                        "status": "exited",
+                        "command": cmd,
+                        "provider": "codex",
+                    });
+                    if let Some(code) = exit_code
+                        && let Some(obj) = meta.as_object_mut()
+                    {
+                        obj.insert("exit".to_owned(), Value::from(code));
+                    }
+                    // Keep output expandable inside the Shell card when output is present; only
+                    // surface an error card if execution failed with no stdout/stderr.
+                    let error = if failed && output.trim().is_empty() {
+                        Some(exit_code.map_or_else(
+                            || "Command execution failed".to_owned(),
+                            |c| format!("Command exited with code {c}"),
+                        ))
+                    } else {
+                        None
+                    };
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: item_id,
+                            name: "shell".to_owned(),
+                            input,
+                            output,
+                            metadata: meta,
+                            error,
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: item_id,
+                            name: "shell".to_owned(),
+                            input,
+                            metadata: json!({ "command": cmd, "provider": "codex" }),
+                        }))
+                        .await;
+                }
+            }
+            "file_change" => {
+                if kind == "item.completed" {
+                    let (name, input, output, metadata) =
+                        build_codex_file_change_payload(&state.cwd, item).await;
+                    let error = if item.get("status").and_then(Value::as_str) == Some("failed") {
+                        Some("File change failed".to_owned())
+                    } else {
+                        None
+                    };
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: item_id,
+                            name,
+                            input,
+                            output,
+                            metadata,
+                            error,
+                        }))
+                        .await;
+                } else {
+                    let first_path = item
+                        .get("changes")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: item_id,
+                            name: "patch".to_owned(),
+                            input: json!({ "path": first_path }),
+                            metadata: json!({ "provider": "codex" }),
+                        }))
+                        .await;
+                }
+            }
+            "mcp_tool_call" => {
+                let server = item
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let tool = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
+                let raw_name = if tool.eq_ignore_ascii_case("subagent")
+                    || server.is_empty()
+                    || server.eq_ignore_ascii_case("pigu")
+                {
+                    tool.to_owned()
+                } else {
+                    format!("{server}:{tool}")
+                };
+                let raw_args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let (norm_name, norm_input) = normalize_native_tool(&raw_name, &raw_args);
+                if kind == "item.completed" {
+                    let output = item
+                        .get("result")
+                        .map(extract_tool_text_output)
+                        .unwrap_or_default();
+                    let err_msg = item
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .map(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .map_or_else(|| extract_tool_text_output(e), ToOwned::to_owned)
+                        })
+                        .or_else(|| {
+                            (item.get("status").and_then(Value::as_str) == Some("failed"))
+                                .then(|| "MCP tool call failed".to_owned())
+                        });
+                    let metadata = build_settled_tool_metadata(
+                        &norm_name,
+                        &norm_input,
+                        &output,
+                        item.get("result"),
+                        Some(("server", Value::String(server.to_owned()))),
+                    );
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: item_id,
+                            name: norm_name,
+                            input: norm_input,
+                            output,
+                            metadata,
+                            error: err_msg,
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: item_id,
+                            name: norm_name,
+                            input: norm_input,
+                            metadata: json!({ "server": server, "provider": "codex" }),
+                        }))
+                        .await;
+                }
+            }
+            "web_search" => {
+                let query = item
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input = json!({ "query": query });
+                if kind == "item.completed" {
+                    let output = item
+                        .get("results")
+                        .or_else(|| item.get("result"))
+                        .map(extract_tool_text_output)
+                        .unwrap_or_default();
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: item_id,
+                            name: "websearch".to_owned(),
+                            input,
+                            output,
+                            metadata: json!({ "provider": "codex" }),
+                            error: None,
+                        }))
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: item_id,
+                            name: "websearch".to_owned(),
+                            input,
+                            metadata: json!({ "provider": "codex" }),
+                        }))
+                        .await;
+                }
+            }
+            "todo_list" => {
+                let todos = normalize_todos_value(item, kind != "item.completed");
+                if !todos.is_empty() {
+                    state.todo_seq = state.todo_seq.saturating_add(1);
+                    let todo_id = format!("{item_id}_t{}", state.todo_seq);
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: todo_id,
+                            name: "todowrite".to_owned(),
+                            input: json!({ "todos": todos }),
+                            output: String::new(),
+                            metadata: json!({ "todos": todos, "provider": "codex" }),
+                            error: None,
+                        }))
+                        .await;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if kind == "turn.failed" {
+        state.had_error = true;
+        if let Some(msg) = row
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.error_message = Some(msg.to_owned());
+        }
+    } else if kind == "turn.completed"
+        && let Some(usage) = row.get("usage").and_then(Value::as_object)
+    {
+        emit_usage_from_camel_or_snake(usage, tx).await;
+    } else if kind == "event_msg"
+        && let Some(payload) = row.get("payload")
+        && payload.get("type").and_then(Value::as_str) == Some("token_count")
+        && let Some(usage) = payload
+            .get("info")
+            .and_then(|i| i.get("last_token_usage"))
+            .and_then(Value::as_object)
+    {
+        emit_usage_from_camel_or_snake(usage, tx).await;
     }
 }
 
@@ -1019,17 +2014,81 @@ async fn parse_agy_json_line(
                 emit_usage_from_camel_or_snake(usage, tx).await;
             }
             if step.get("step_type").and_then(Value::as_str) == Some("tool")
-                && step.get("state").and_then(Value::as_str) == Some("ACTIVE")
-                && let Some(tool_name) = step
+                && let Some(raw_name) = step
                     .get("tool_name")
+                    .or_else(|| step.get("tool_info").and_then(|ti| ti.get("name")))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             {
-                let _ = tx
-                    .send(Ok(StreamChunk::ReasoningDelta(format!(
-                        "\n[Antigravity 原生工具: {tool_name}]\n"
-                    ))))
-                    .await;
+                let step_idx = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                let tool_id = format!("agy_step_{step_idx}");
+                let step_state = step
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let raw_params = step
+                    .get("tool_info")
+                    .and_then(|ti| ti.get("parameters"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (norm_name, norm_input) = normalize_native_tool(raw_name, &raw_params);
+                if step_state == "ACTIVE" {
+                    state
+                        .active_tools
+                        .insert(tool_id.clone(), (norm_name.clone(), norm_input.clone()));
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: tool_id,
+                            name: norm_name,
+                            input: norm_input,
+                            metadata: json!({ "provider": "antigravity" }),
+                        }))
+                        .await;
+                } else if matches!(step_state, "DONE" | "ERROR" | "FAILED" | "CANCELED") {
+                    let (final_name, final_input) = state
+                        .active_tools
+                        .remove(&tool_id)
+                        .unwrap_or((norm_name, norm_input));
+                    let output = step
+                        .get("tool_info")
+                        .and_then(|ti| ti.get("output"))
+                        .map(extract_tool_text_output)
+                        .unwrap_or_default();
+                    let error = if matches!(step_state, "ERROR" | "FAILED" | "CANCELED") {
+                        Some(
+                            step.get("error")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if output.trim().is_empty() {
+                                        format!("Tool ended with state {step_state}")
+                                    } else {
+                                        output.clone()
+                                    }
+                                }),
+                        )
+                    } else {
+                        None
+                    };
+                    let metadata = build_settled_tool_metadata(
+                        &final_name,
+                        &final_input,
+                        &output,
+                        step.get("tool_info").and_then(|ti| ti.get("output")),
+                        Some(("provider", Value::String("antigravity".to_owned()))),
+                    );
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeToolFinish {
+                            id: tool_id,
+                            name: final_name,
+                            input: final_input,
+                            output,
+                            metadata,
+                            error,
+                        }))
+                        .await;
+                }
                 return;
             }
             if let Some(thinking) = step
@@ -1195,19 +2254,135 @@ async fn parse_claude_or_generic_json_line(
         return;
     }
 
-    // OpenCode `run --format json` text part event
-    if engine == ExternalSourceApp::OpenCode
-        && row_type == "text"
-        && let Some(text) = row
-            .get("part")
-            .and_then(|p| p.get("text"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        if !text.trim().is_empty() {
-            state.emitted_text = true;
+    // OpenCode `run --format json` text and tool_use part events
+    if engine == ExternalSourceApp::OpenCode {
+        if row_type == "text"
+            && let Some(text) = row
+                .get("part")
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            if !text.trim().is_empty() {
+                state.emitted_text = true;
+            }
+            let _ = tx.send(Ok(StreamChunk::TextDelta(text.to_owned()))).await;
+            return;
         }
-        let _ = tx.send(Ok(StreamChunk::TextDelta(text.to_owned()))).await;
+        if row_type == "tool_use"
+            && let Some(part) = row.get("part")
+        {
+            let id = first_str_field(part, &["callID", "id"])
+                .unwrap_or("opencode_tool")
+                .to_owned();
+            let raw_name = first_str_field(part, &["tool", "name"]).unwrap_or("tool");
+            let tool_state = part.get("state").unwrap_or(part);
+            let raw_input = tool_state
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (norm_name, norm_input) = normalize_native_tool(raw_name, &raw_input);
+            let status = tool_state
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if status == "running" {
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeToolStart {
+                        id,
+                        name: norm_name,
+                        input: norm_input,
+                        metadata: json!({ "provider": "opencode" }),
+                    }))
+                    .await;
+                return;
+            }
+            if matches!(status, "completed" | "error") {
+                let output = tool_state
+                    .get("output")
+                    .map(extract_tool_text_output)
+                    .unwrap_or_default();
+                let error = (status == "error").then(|| {
+                    tool_state
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "Tool failed".to_owned(), ToOwned::to_owned)
+                });
+                let metadata = build_settled_tool_metadata(
+                    &norm_name,
+                    &norm_input,
+                    &output,
+                    tool_state.get("metadata"),
+                    Some(("provider", Value::String("opencode".to_owned()))),
+                );
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeToolFinish {
+                        id,
+                        name: norm_name,
+                        input: norm_input,
+                        output,
+                        metadata,
+                        error,
+                    }))
+                    .await;
+                return;
+            }
+        }
+    }
+
+    // Claude `user` message carrying settled `tool_result` blocks
+    if row_type == "user"
+        && row.get("parent_tool_use_id").is_none_or(Value::is_null)
+        && let Some(arr) = row
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+    {
+        for part in arr {
+            if part.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(tool_id) = part
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let (norm_name, norm_input) = state
+                .active_tools
+                .remove(tool_id)
+                .unwrap_or_else(|| ("tool".to_owned(), json!({})));
+            let output = part
+                .get("content")
+                .map(extract_tool_text_output)
+                .unwrap_or_default();
+            let is_err = part.get("is_error").and_then(Value::as_bool) == Some(true);
+            let error = is_err.then(|| {
+                if output.trim().is_empty() {
+                    "Tool execution failed".to_owned()
+                } else {
+                    output.clone()
+                }
+            });
+            let metadata = build_settled_tool_metadata(
+                &norm_name,
+                &norm_input,
+                &output,
+                row.get("tool_use_result"),
+                Some(("provider", Value::String(engine.as_str().to_owned()))),
+            );
+            let _ = tx
+                .send(Ok(StreamChunk::NativeToolFinish {
+                    id: tool_id.to_owned(),
+                    name: norm_name,
+                    input: norm_input,
+                    output,
+                    metadata,
+                    error,
+                }))
+                .await;
+        }
         return;
     }
 
@@ -1238,16 +2413,29 @@ async fn parse_claude_or_generic_json_line(
             for part in arr {
                 let ptype = part.get("type").and_then(Value::as_str).unwrap_or_default();
                 if ptype == "tool_use"
-                    && let Some(name) = part
+                    && let Some(raw_name) = part
                         .get("name")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                 {
+                    let tool_id = part
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("claude_tool")
+                        .to_owned();
+                    let raw_input = part.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let (norm_name, norm_input) = normalize_native_tool(raw_name, &raw_input);
+                    state
+                        .active_tools
+                        .insert(tool_id.clone(), (norm_name.clone(), norm_input.clone()));
                     let _ = tx
-                        .send(Ok(StreamChunk::ReasoningDelta(format!(
-                            "\n[{} 原生工具: {name}]\n",
-                            engine.display_label()
-                        ))))
+                        .send(Ok(StreamChunk::NativeToolStart {
+                            id: tool_id,
+                            name: norm_name,
+                            input: norm_input,
+                            metadata: json!({ "provider": engine.as_str() }),
+                        }))
                         .await;
                     continue;
                 }
@@ -1349,13 +2537,13 @@ fn find_agy_transcript_path(home_dir: &Path, session_id: &str) -> Option<PathBuf
         home_dir.join(".gemini").join("antigravity").join("brain"),
     ];
     for root in roots {
-        let candidate = root
-            .join(session_id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if candidate.is_file() {
-            return Some(candidate);
+        let logs_dir = root.join(session_id).join(".system_generated").join("logs");
+        // Prefer untruncated `transcript_full.jsonl` so long CHECKPOINT summaries are never clipped.
+        for file_name in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let candidate = logs_dir.join(file_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1453,9 +2641,12 @@ async fn run_agy_native_compact(
 
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
+    let mut expanded_compact = false;
     let mut checkpoint_done = false;
     let mut result_succeeded = false;
     let mut result_failed = false;
+    let mut streamed_text = String::new();
+    let mut result_text = String::new();
     let mut usage = TokenUsage::default();
 
     let deadline = tokio::time::Instant::now() + NATIVE_COMPACT_TIMEOUT;
@@ -1482,14 +2673,35 @@ async fn run_agy_native_compact(
             continue;
         };
         match row.get("event").and_then(Value::as_str).unwrap_or_default() {
-            "step_update" => {
-                if let Some(step) = row.get("step_update")
-                    && step.get("step_type").and_then(Value::as_str) == Some("checkpoint")
-                    && step.get("state").and_then(Value::as_str) == Some("DONE")
+            "init" => {
+                if let Some(cmds) = row
+                    .get("init")
+                    .and_then(|i| i.get("expanded_commands"))
+                    .and_then(Value::as_array)
                 {
-                    checkpoint_done = true;
-                    if let Some(u) = step.get("usage").and_then(Value::as_object) {
-                        usage = parse_usage_map(u);
+                    expanded_compact = cmds.iter().any(|c| {
+                        c.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("compact"))
+                    });
+                }
+            }
+            "step_update" => {
+                if let Some(step) = row.get("step_update") {
+                    if step.get("step_type").and_then(Value::as_str) == Some("checkpoint")
+                        && step.get("state").and_then(Value::as_str) == Some("DONE")
+                    {
+                        checkpoint_done = true;
+                        if let Some(u) = step.get("usage").and_then(Value::as_object) {
+                            usage = parse_usage_map(u);
+                        }
+                    }
+                    if let Some(delta) = step
+                        .get("text_delta")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        streamed_text.push_str(delta);
                     }
                 }
             }
@@ -1502,6 +2714,14 @@ async fn run_agy_native_compact(
                     }
                     if res.get("status").and_then(Value::as_str) == Some("SUCCESS") {
                         result_succeeded = true;
+                    }
+                    if let Some(resp) = res
+                        .get("response")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        resp.clone_into(&mut result_text);
                     }
                     if usage.total() == 0
                         && let Some(u) = res.get("usage").and_then(Value::as_object)
@@ -1532,12 +2752,30 @@ async fn run_agy_native_compact(
 
     let extracted = read_agy_latest_checkpoint(home_dir, session_id).await;
     let wrote_new_checkpoint = extracted.as_deref().is_some() && extracted != prev_summary;
-    if !(checkpoint_done || (result_succeeded && wrote_new_checkpoint)) {
+    let final_response = if !result_text.is_empty() {
+        Some(result_text)
+    } else if !streamed_text.trim().is_empty() {
+        Some(streamed_text.trim().to_owned())
+    } else {
+        None
+    };
+
+    if !(checkpoint_done
+        || (result_succeeded
+            && (wrote_new_checkpoint || expanded_compact || final_response.is_some())))
+    {
         return Ok(None);
     }
 
-    let summary = extracted
-        .unwrap_or_else(|| format!("[Antigravity 原生上下文压缩已完成 · 会话 {session_id}]"));
+    let summary = if checkpoint_done || wrote_new_checkpoint {
+        extracted
+            .or(final_response)
+            .unwrap_or_else(|| format!("[Antigravity 原生上下文压缩已完成 · 会话 {session_id}]"))
+    } else {
+        final_response
+            .or(extracted)
+            .unwrap_or_else(|| format!("[Antigravity 原生上下文压缩已完成 · 会话 {session_id}]"))
+    };
     Ok(Some(NativeCompactionResult {
         summary,
         tokens: (usage.total() > 0).then_some(usage),
@@ -2040,23 +3278,146 @@ mod tests {
         let mut reasoning = String::new();
         let mut sid = String::new();
         let mut tokens = TokenUsage::default();
+        let mut native_tool_names = Vec::new();
         while let Some(Ok(chunk)) = rx.recv().await {
             match chunk {
                 StreamChunk::TextDelta(t) => text.push_str(&t),
                 StreamChunk::ReasoningDelta(r) => reasoning.push_str(&r),
                 StreamChunk::NativeSessionId(s) => sid = s,
                 StreamChunk::Usage(u) => tokens = u,
+                StreamChunk::NativeToolStart { name, .. } => native_tool_names.push(name),
                 _ => {}
             }
         }
         assert_eq!(sid, "conv-agy-1");
         assert_eq!(text, "Hello world");
-        assert!(reasoning.contains("Antigravity 原生工具: run_command"));
+        assert_eq!(native_tool_names, vec!["shell"]);
         assert!(reasoning.contains("checking"));
         assert_eq!(tokens.input, 100);
         assert_eq!(tokens.output, 20);
         assert_eq!(tokens.reasoning, 15);
         assert_eq!(tokens.cache.read, 50);
+    }
+
+    #[tokio::test]
+    async fn parses_native_tool_cards_across_codex_claude_agy_and_dsh() {
+        // 1. Codex: command_execution (unwrapped shell), mcp_tool_call (subagent), web_search, todo_list
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut st = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::Codex,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'echo HI_CODEX'","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        parse_cli_json_line(
+            ExternalSourceApp::Codex,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'echo HI_CODEX'","aggregated_output":"HI_CODEX\n","exit_code":0,"status":"completed"}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        parse_cli_json_line(
+            ExternalSourceApp::Codex,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"mcp_tool_call","server":"pigu","tool":"subagent","arguments":{"agent":"explore","description":"Read README"},"result":{"content":[{"type":"text","text":"{\"sessionID\":\"ses_child_1\",\"output\":\"ORION\"}"}]},"status":"completed"}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        parse_cli_json_line(
+            ExternalSourceApp::Codex,
+            r#"{"type":"item.updated","item":{"id":"item_3","type":"todo_list","items":[{"text":"Inspect code","completed":true},{"text":"Run tests","completed":false}]}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let mut codex_chunks = Vec::new();
+        while let Some(Ok(c)) = rx.recv().await {
+            codex_chunks.push(c);
+        }
+        assert!(codex_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolStart { name, input, .. }
+            if name == "shell" && input["command"] == "echo HI_CODEX"
+        )));
+        assert!(codex_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolFinish { name, output, metadata, .. }
+            if name == "shell" && output == "HI_CODEX\n" && metadata["exit"] == 0
+        )));
+        assert!(codex_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolFinish { name, metadata, .. }
+            if name == "subagent" && metadata["sessionID"] == "ses_child_1"
+        )));
+        assert!(codex_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolFinish { name, input, .. }
+            if name == "todowrite" && input["todos"][0]["status"] == "completed" && input["todos"][1]["status"] == "in_progress"
+        )));
+
+        // 2. Claude: Read + Bash tool_use paired with user tool_result
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut st = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::Claude,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/tmp/a.rs"}}]}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        parse_cli_json_line(
+            ExternalSourceApp::Claude,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"fn main() {}","is_error":false}]}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let mut claude_chunks = Vec::new();
+        while let Some(Ok(c)) = rx.recv().await {
+            claude_chunks.push(c);
+        }
+        assert!(claude_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolStart { id, name, input, .. }
+            if id == "toolu_1" && name == "read" && input["path"] == "/tmp/a.rs"
+        )));
+        assert!(claude_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolFinish { id, name, output, error, .. }
+            if id == "toolu_1" && name == "read" && output == "fn main() {}" && error.is_none()
+        )));
+
+        // 3. DSH: tool_call + tool_result
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut st = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::DeepSeekHarness,
+            r#"{"type":"tool_call","callId":"call_01","tool":"bash","input":{"command":"echo HI_DSH"}}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        parse_cli_json_line(
+            ExternalSourceApp::DeepSeekHarness,
+            r#"{"type":"tool_result","callId":"call_01","status":"completed","result":"HI_DSH\n"}"#,
+            &mut st,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let mut dsh_chunks = Vec::new();
+        while let Some(Ok(c)) = rx.recv().await {
+            dsh_chunks.push(c);
+        }
+        assert!(dsh_chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::NativeToolFinish { id, name, input, output, .. }
+            if id == "call_01" && name == "shell" && input["command"] == "echo HI_DSH" && output == "HI_DSH\n"
+        )));
     }
 
     #[tokio::test]
@@ -2180,5 +3541,115 @@ mod tests {
             Path::new("/tmp"),
             None
         ));
+    }
+
+    #[test]
+    fn preserves_slash_command_prefix_and_dispatches_codex_native_review() {
+        let bridge = NativeMcpBridgeConfig {
+            mcp_url: "http://127.0.0.1:9999/mcp/tok".to_owned(),
+            instructions: Some("Use subagent tools".to_owned()),
+            collaboration_mode: Some("subagent".to_owned()),
+        };
+        assert_eq!(
+            format_cli_prompt("/plan add multiply", None, Some(&bridge)),
+            "/plan add multiply"
+        );
+        assert!(
+            format_cli_prompt("hello world", None, Some(&bridge))
+                .starts_with("<collaboration_mode>")
+        );
+
+        let rev_default = build_cli_invocation(
+            ExternalSourceApp::Codex,
+            "/review",
+            Some("gpt-6.2-sol"),
+            Some("low"),
+            Some("thread-existing"),
+            None,
+            None,
+        );
+        assert_eq!(rev_default.args[0], "exec");
+        assert_eq!(rev_default.args[1], "review");
+        assert!(rev_default.args.contains(&"--uncommitted".to_owned()));
+        assert!(rev_default.args.contains(&"--ephemeral".to_owned()));
+        assert!(rev_default.preserve_session_id);
+        assert!(rev_default.stdin_payload.is_none());
+
+        let rev_sha = build_cli_invocation(
+            ExternalSourceApp::Codex,
+            "/review a19e259",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(rev_sha.args.contains(&"--commit".to_owned()));
+        assert!(rev_sha.args.contains(&"a19e259".to_owned()));
+        assert!(!rev_sha.preserve_session_id);
+
+        let rev_custom = build_cli_invocation(
+            ExternalSourceApp::Codex,
+            "/review focus on auth checks",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(rev_custom.args.contains(&"-".to_owned()));
+        assert_eq!(
+            rev_custom.stdin_payload.as_deref(),
+            Some("focus on auth checks")
+        );
+    }
+
+    #[test]
+    fn includes_prior_history_when_native_session_id_is_missing() {
+        let req = ChatRequest {
+            model: pigu_schema::provider::ModelRef {
+                id: "agy/gemini-4-neon".to_owned(),
+                provider_id: "local".to_owned(),
+                variant: None,
+            },
+            system: Vec::new(),
+            messages: vec![
+                ChatMessage::User(vec![UserContentPart::Text("Remember token ABC".to_owned())]),
+                ChatMessage::Assistant(vec![crate::types::AssistantMessageBlock::Text(
+                    "OK ABC".to_owned(),
+                )]),
+                ChatMessage::User(vec![UserContentPart::Text("Summarize so far".to_owned())]),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            cwd: PathBuf::from("/tmp"),
+            session_id: "ses_1".to_owned(),
+            native_session_id: None,
+            mcp_bridge: None,
+        };
+        let prompt = build_cli_prompt_from_request(&req);
+        assert!(prompt.contains("<conversation_history>"));
+        assert!(prompt.contains("Remember token ABC"));
+        assert!(prompt.contains("OK ABC"));
+        assert!(prompt.ends_with("Summarize so far"));
+    }
+
+    #[test]
+    fn prefers_untruncated_agy_transcript_full_jsonl() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let logs = dir
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs");
+        std::fs::create_dir_all(&logs)?;
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n")?;
+        std::fs::write(logs.join("transcript_full.jsonl"), "{}\n")?;
+        let found = find_agy_transcript_path(dir.path(), "conv-1");
+        assert!(
+            found
+                .as_deref()
+                .is_some_and(|p| p.ends_with("transcript_full.jsonl"))
+        );
+        Ok(())
     }
 }

@@ -40,6 +40,40 @@ pub(crate) fn state_dir() -> PathBuf {
     home.join(".local").join("state").join("pigu")
 }
 
+/// Resolves the legacy pre-1.2 `${XDG_STATE_HOME:-$HOME/.local/state}/opencode` state dir.
+fn legacy_opencode_state_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("opencode");
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    home.join(".local").join("state").join("opencode")
+}
+
+/// Retires any leftover legacy `opencode/service.json` daemon (such as pre-1.2 `v1.1.0`
+/// `serve --service` processes) so stale daemons cannot hijack SSH remote discovery.
+async fn retire_legacy_opencode_daemon(dir: &Path) {
+    if dir != state_dir() {
+        return;
+    }
+    let legacy_dir = legacy_opencode_state_dir();
+    if let Some(reg) = read_registration(&legacy_dir)
+        && reg.pid > 0
+        && reg.pid != std::process::id()
+        && process_alive(reg.pid)
+    {
+        terminate_process(reg.pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && process_alive(reg.pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    remove_registration(&legacy_dir);
+}
+
 /// Path to the daemon registration JSON file.
 pub(crate) fn registration_path(dir: &Path) -> PathBuf {
     dir.join("service.json")
@@ -177,6 +211,7 @@ pub(crate) async fn start_daemon(
     port: Option<u16>,
     data_dir: Option<&Path>,
 ) -> Result<ServiceRegistration> {
+    retire_legacy_opencode_daemon(dir).await;
     if let Some(existing) = active_registration(dir).await {
         return Ok(existing);
     }
@@ -262,6 +297,7 @@ pub(crate) async fn start_daemon(
 
 /// Stops the managed background daemon if running and cleans up `service.json`.
 pub(crate) async fn stop_daemon(dir: &Path) -> bool {
+    retire_legacy_opencode_daemon(dir).await;
     let Some(reg) = read_registration(dir) else {
         return false;
     };

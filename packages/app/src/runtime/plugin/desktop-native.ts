@@ -995,54 +995,50 @@ function createCanvasCaptureStream(
 
   let stopped = false
   let decoding = false
-  let bitmapBroken = false
+  let objectUrlBroken = false
   let latestBlob: Blob | undefined
   let lastDrawAt = 0
   let ws: WebSocket | undefined
   const abortController = new AbortController()
 
-  const drawWithImage = (blob: Blob) =>
-    new Promise<void>((resolve) => {
-      const url = URL.createObjectURL(blob)
+  const blobToDataUrl = (blob: Blob) =>
+    new Promise<string | undefined>((resolve) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : undefined)
+      reader.onerror = () => resolve(undefined)
+      reader.readAsDataURL(blob)
+    })
+
+  const paintImageSource = (src: string) =>
+    new Promise<boolean>((resolve) => {
       const img = new Image()
       img.onload = () => {
-        URL.revokeObjectURL(url)
         if (!stopped && ctx && img.naturalWidth > 0 && img.naturalHeight > 0) {
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
           lastDrawAt = Date.now()
           requestFrame()
-        }
-        resolve()
-      }
-      img.onerror = () => {
-        URL.revokeObjectURL(url)
-        resolve()
-      }
-      img.src = url
-    })
-
-  const decodeAndDraw = (blob: Blob): Promise<void> => {
-    if (bitmapBroken || typeof createImageBitmap !== "function") {
-      return drawWithImage(blob)
-    }
-    return createImageBitmap(blob).then(
-      (bitmap) => {
-        if (stopped) {
-          bitmap.close()
+          resolve(true)
           return
         }
-        if (ctx && bitmap.width > 0 && bitmap.height > 0) {
-          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-          lastDrawAt = Date.now()
-          requestFrame()
-        }
-        bitmap.close()
-      },
-      () => {
-        bitmapBroken = true
-        return drawWithImage(blob)
-      },
-    )
+        resolve(false)
+      }
+      img.onerror = () => resolve(false)
+      img.src = src
+    })
+
+  // Materialize JPEG bytes in WebContent heap and decode with HTMLImageElement instead of
+  // `createImageBitmap(blob)`, which silently produces blank black frames in macOS WKWebView.
+  const decodeAndDraw = async (blob: Blob): Promise<void> => {
+    if (!objectUrlBroken) {
+      const url = URL.createObjectURL(blob)
+      const ok = await paintImageSource(url)
+      URL.revokeObjectURL(url)
+      if (ok || stopped) return
+      objectUrlBroken = true
+    }
+    const dataUrl = await blobToDataUrl(blob)
+    if (!dataUrl || stopped) return
+    await paintImageSource(dataUrl)
   }
 
   const renderNext = () => {
@@ -1081,10 +1077,9 @@ function createCanvasCaptureStream(
       if (Number.isFinite(seqHeader) && seqHeader > lastSeq) {
         lastSeq = seqHeader
       }
-      const rawBlob = await res.blob().catch(() => undefined)
-      if (!rawBlob || stopped) continue
-      const jpegBlob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: "image/jpeg" })
-      await decodeAndDraw(jpegBlob)
+      const bytes = await res.arrayBuffer().catch(() => undefined)
+      if (!bytes || bytes.byteLength === 0 || stopped) continue
+      await decodeAndDraw(new Blob([bytes], { type: "image/jpeg" }))
     }
   }
 

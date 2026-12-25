@@ -264,11 +264,26 @@ pub fn extract_remote_assistant_result(messages_json: &Value) -> Result<String, 
         return Ok("(no response)".to_owned());
     };
 
-    // Walk newest-first to find latest assistant message.
-    for msg in list.iter().rev() {
-        if msg.get("type").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
+    // Order-agnostic newest-first selection: `/api/session/{id}/message` returns newest-first
+    // (`desc`) by default, while older/custom endpoints may return oldest-first (`asc`).
+    let mut indexed: Vec<(i64, usize, &Value)> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg.get("type").and_then(Value::as_str) == Some("assistant"))
+        .map(|(idx, msg)| {
+            let ts = msg
+                .get("time")
+                .and_then(|t| t.get("created"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            (ts, idx, msg)
+        })
+        .collect();
+    // Sort by newest timestamp first; when timestamps are equal or absent (0), keep original order
+    // (descending endpoints place the newest message at index 0).
+    indexed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, _, msg) in indexed {
         if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
             let text = err
                 .get("message")
@@ -314,5 +329,28 @@ mod tests {
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].decision, PermissionDecision::Allow);
         assert_eq!(rules[1].decision, PermissionDecision::Deny);
+
+        // Verify newest-first extraction works for both `desc` (newest at index 0) and `asc` arrays.
+        let desc_payload = serde_json::json!({
+            "data": [
+                { "type": "assistant", "time": { "created": 200 }, "content": [{ "type": "text", "text": "turn-2" }] },
+                { "type": "assistant", "time": { "created": 100 }, "content": [{ "type": "text", "text": "turn-1" }] }
+            ]
+        });
+        assert_eq!(
+            extract_remote_assistant_result(&desc_payload).as_deref(),
+            Ok("turn-2")
+        );
+
+        let asc_payload = serde_json::json!({
+            "data": [
+                { "type": "assistant", "time": { "created": 100 }, "content": [{ "type": "text", "text": "turn-1" }] },
+                { "type": "assistant", "time": { "created": 200 }, "content": [{ "type": "text", "text": "turn-2" }] }
+            ]
+        });
+        assert_eq!(
+            extract_remote_assistant_result(&asc_payload).as_deref(),
+            Ok("turn-2")
+        );
     }
 }

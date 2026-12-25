@@ -16,13 +16,18 @@ pub enum PermissionDecision {
 }
 
 /// One pattern rule inside an agent or session permission ruleset.
+///
+/// Serializes using canonical Protocol wire field names (`resource`, `effect`) while
+/// also accepting legacy Rust aliases (`pattern`, `decision`) on deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRule {
     /// Action category (`"shell"`, `"edit"`, `"write"`, `"read"`, `"webfetch"`, `"mcp"`, `"*"`).
     pub action: String,
     /// Glob/pattern resource matcher (e.g. `"*"`, `"git status*"`, `"/etc/*"`).
+    #[serde(rename = "resource", alias = "pattern")]
     pub pattern: String,
     /// Rule decision (`allow`, `deny`, `ask`).
+    #[serde(rename = "effect", alias = "decision")]
     pub decision: PermissionDecision,
 }
 

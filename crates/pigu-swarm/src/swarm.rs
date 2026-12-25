@@ -12,6 +12,7 @@ use pigu_schema::event::event_types;
 use pigu_schema::permission::{PermissionDecision, PermissionRule};
 use pigu_schema::session::{
     AssistantContent, InboxDelivery, SessionCreateInput, SessionMessage, SessionSyntheticInput,
+    ToolCallState,
 };
 use pigu_schema::swarm::{
     LEADER_NAME, RemoteExecutionTarget, SWARM_MEMBER_METADATA_KEY, SWARM_ROLE_METADATA_KEY,
@@ -19,9 +20,9 @@ use pigu_schema::swarm::{
     SwarmMemberStatus, SwarmMergeWorktreeResult, SwarmMessageKind, SwarmPostInput,
     SwarmRemoveMemberInput, SwarmSetMemberModelInput, SwarmSetMemberTargetInput,
     SwarmSetMemberWorkspaceInput, SwarmSnapshot, SwarmSnapshotInput, SwarmStopAllInput,
-    SwarmTaskItem, SwarmTaskStatus, SwarmWorkspaceMode, SwarmWorktreeActionInput,
-    SwarmWorktreeDiffResult, SwarmWorktreeStats, extract_mentions, is_valid_worker_name,
-    normalize_worker_name,
+    SwarmTaskItem, SwarmTaskStatus, SwarmToolActivity, SwarmToolStatus, SwarmWorkspaceMode,
+    SwarmWorktreeActionInput, SwarmWorktreeDiffResult, SwarmWorktreeStats, extract_mentions,
+    is_valid_worker_name, normalize_worker_name,
 };
 use pigu_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolResult};
 use serde_json::{Value, json};
@@ -33,9 +34,9 @@ use crate::remote::{
     RemoteServerRegistry, build_remote_permissions, extract_remote_assistant_result,
 };
 use crate::store::{
-    DraftWorker, MAX_AUTO_WAKE_CHAIN, MAX_BOARD_MESSAGES, StoredMember, StoredSwarm,
-    format_model_ref, normalize_directory, now_millis, parse_model_ref_str, read_draft_store,
-    read_swarm, write_draft_store, write_swarm,
+    DraftWorker, MAX_AUTO_WAKE_CHAIN, MAX_BOARD_MESSAGES, MAX_TOOL_HISTORY, StoredMember,
+    StoredSwarm, format_model_ref, normalize_directory, now_millis, parse_model_ref_str,
+    read_draft_store, read_swarm, write_draft_store, write_swarm,
 };
 use crate::worktree::{
     create_worktree, diff_worktree, inspect_worktree, is_git_repo_with_head, merge_worktree,
@@ -236,96 +237,30 @@ impl SwarmManager {
             .iter()
             .find(|m| m.role == SwarmMemberRole::Leader)
             .and_then(|m| m.model.clone());
-        let effective_model_str = input
+        let explicit_model = input
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(leader_model);
+            .map(ToOwned::to_owned);
+        // Local workers inherit leader's model when unset; remote SSH workers leave model
+        // unset so the remote host uses its own default unless the user picks a remote model.
+        let effective_model_str = if target.is_some() {
+            explicit_model
+        } else {
+            explicit_model.or(leader_model)
+        };
 
         let now = now_millis();
-        let (member_session_id, resolved_target) =
-            if let Some(tgt) = target {
-                let remote = self.inner.remotes.resolve(&tgt.server_key).ok_or_else(|| {
-                    SwarmError::Remote {
-                        server: tgt.server_key.clone(),
-                        message: format!("Remote SSH server `{}` is not connected", tgt.server_key),
-                    }
-                })?;
-                let remote_dir = self
-                    .inner
-                    .remotes
-                    .resolve_remote_directory(&remote, tgt.directory.as_deref())
-                    .await;
-                let mut body = serde_json::Map::new();
-                body.insert("title".to_owned(), Value::String(format!("team:{name}")));
-                if let Some(rd) = &remote_dir {
-                    body.insert("location".to_owned(), json!({ "directory": rd }));
-                }
-                if let Some(m) = parse_model_ref_str(effective_model_str.as_deref()) {
-                    body.insert("model".to_owned(), serde_json::to_value(m)?);
-                }
-                body.insert(
-                    "permissions".to_owned(),
-                    serde_json::to_value(build_remote_permissions(&worker_default_permissions()))?,
-                );
-                body.insert(
-                    "metadata".to_owned(),
-                    json!({
-                        "piguRemoteTeamWorker": true,
-                        SWARM_ROOT_SESSION_METADATA_KEY: swarm.swarm_id,
-                        SWARM_MEMBER_METADATA_KEY: name,
-                        SWARM_ROLE_METADATA_KEY: "worker",
-                    }),
-                );
-                let created = self
-                    .inner
-                    .remotes
-                    .fetch_json(
-                        &remote,
-                        reqwest::Method::POST,
-                        "/api/session",
-                        Some(&Value::Object(body)),
-                        30_000,
-                    )
-                    .await?;
-                let rsid = created
-                    .get("data")
-                    .and_then(|d| d.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| SwarmError::Remote {
-                        server: remote.name.clone(),
-                        message: "remote session creation returned no data.id".to_owned(),
-                    })?
-                    .to_owned();
-                (
-                    rsid,
-                    Some(RemoteExecutionTarget {
-                        server_key: remote.key,
-                        server_name: Some(remote.name),
-                        directory: remote_dir.or(tgt.directory),
-                    }),
-                )
-            } else {
-                let child = self.inner.engine.create_session(&SessionCreateInput {
-                    parent_id: Some(swarm.swarm_id.clone()),
-                    location: Some(LocationRef {
-                        directory: worker_dir,
-                    }),
-                    title: Some(format!("team:{name}")),
-                    agent: Some("pigu".to_owned()),
-                    model: parse_model_ref_str(effective_model_str.as_deref()),
-                    permissions: Some(worker_default_permissions()),
-                    metadata: Some(json!({
-                        SWARM_ROOT_SESSION_METADATA_KEY: swarm.swarm_id,
-                        SWARM_MEMBER_METADATA_KEY: name,
-                        SWARM_ROLE_METADATA_KEY: "worker",
-                    })),
-                    ..SessionCreateInput::default()
-                })?;
-                (child.id, None)
-            };
+        let (member_session_id, resolved_target) = self
+            .provision_worker_session(
+                &swarm.swarm_id,
+                &name,
+                &worker_dir,
+                effective_model_str.as_deref(),
+                target,
+            )
+            .await?;
 
         let brief_text = input
             .brief
@@ -589,13 +524,166 @@ impl SwarmManager {
             .await
             .unwrap_or_else(|| sid.to_owned());
         let mut swarm = self.ensure_swarm(&swarm_id, &dir).await?;
-        if let Some(member) = swarm.members.iter_mut().find(|m| m.name == name) {
-            member.target = target;
-            member.updated_at = now_millis();
+        let base_dir = PathBuf::from(&swarm.directory);
+        let existing_idx = swarm.members.iter().position(|m| m.name == name);
+        if let Some(idx) = existing_idx {
+            let old_target = swarm.members[idx].target.clone();
+            let target_changed = old_target.as_ref().map(|t| (&t.server_key, &t.directory))
+                != target.as_ref().map(|t| (&t.server_key, &t.directory));
+            if target_changed {
+                let old_sid = swarm.members[idx].session_id.clone();
+                if let Some(old_tgt) = &old_target
+                    && let Some(remote) = self.inner.remotes.resolve(&old_tgt.server_key)
+                {
+                    let _ = self
+                        .inner
+                        .remotes
+                        .fetch_json(
+                            &remote,
+                            reqwest::Method::POST,
+                            &format!("/api/session/{old_sid}/interrupt"),
+                            None,
+                            5_000,
+                        )
+                        .await;
+                } else if !old_sid.is_empty() {
+                    let _ = self.inner.engine.interrupt(&old_sid).await;
+                }
+                if target.is_some()
+                    && let Some(wt) = swarm.members[idx].worktree.take()
+                {
+                    remove_worktree(&base_dir, Path::new(&wt.directory), wt.branch.as_deref())
+                        .await;
+                    swarm.members[idx].worktree_base_commit = None;
+                    swarm.members[idx].workspace = SwarmWorkspaceMode::Inherit;
+                }
+                let old_host = old_target.as_ref().map(|t| t.server_key.as_str());
+                let new_host = target.as_ref().map(|t| t.server_key.as_str());
+                if old_host != new_host {
+                    // Switching hosts invalidates host-specific model IDs; revert to target default.
+                    swarm.members[idx].model = None;
+                }
+                let worker_dir = swarm.members[idx]
+                    .worktree
+                    .as_ref()
+                    .map_or_else(|| swarm.directory.clone(), |wt| wt.directory.clone());
+                let model_for_new = swarm.members[idx].model.clone();
+                let (new_sid, resolved_target) = self
+                    .provision_worker_session(
+                        &swarm.swarm_id,
+                        &name,
+                        &worker_dir,
+                        model_for_new.as_deref(),
+                        target,
+                    )
+                    .await?;
+                let member = &mut swarm.members[idx];
+                member.session_id = new_sid;
+                member.target = resolved_target;
+                member.remote_initialized = Some(false);
+                member.last_error = None;
+                member.status = SwarmMemberStatus::Waiting;
+                member.updated_at = now_millis();
+            } else {
+                let member = &mut swarm.members[idx];
+                member.target = target;
+                member.updated_at = now_millis();
+            }
         }
         swarm.updated_at = now_millis();
         self.save_and_notify(&swarm).await?;
         Ok(swarm.to_snapshot())
+    }
+
+    async fn provision_worker_session(
+        &self,
+        swarm_id: &str,
+        name: &str,
+        local_dir: &str,
+        model_str: Option<&str>,
+        target: Option<RemoteExecutionTarget>,
+    ) -> SwarmResult<(String, Option<RemoteExecutionTarget>)> {
+        if let Some(tgt) = target {
+            let remote =
+                self.inner
+                    .remotes
+                    .resolve(&tgt.server_key)
+                    .ok_or_else(|| SwarmError::Remote {
+                        server: tgt.server_key.clone(),
+                        message: format!("Remote SSH server `{}` is not connected", tgt.server_key),
+                    })?;
+            let remote_dir = self
+                .inner
+                .remotes
+                .resolve_remote_directory(&remote, tgt.directory.as_deref())
+                .await;
+            let mut body = serde_json::Map::new();
+            body.insert("title".to_owned(), Value::String(format!("team:{name}")));
+            if let Some(rd) = &remote_dir {
+                body.insert("location".to_owned(), json!({ "directory": rd }));
+            }
+            if let Some(m) = parse_model_ref_str(model_str) {
+                body.insert("model".to_owned(), serde_json::to_value(m)?);
+            }
+            body.insert(
+                "permissions".to_owned(),
+                serde_json::to_value(build_remote_permissions(&worker_default_permissions()))?,
+            );
+            body.insert(
+                "metadata".to_owned(),
+                json!({
+                    "piguRemoteTeamWorker": true,
+                    SWARM_ROOT_SESSION_METADATA_KEY: swarm_id,
+                    SWARM_MEMBER_METADATA_KEY: name,
+                    SWARM_ROLE_METADATA_KEY: "worker",
+                }),
+            );
+            let created = self
+                .inner
+                .remotes
+                .fetch_json(
+                    &remote,
+                    reqwest::Method::POST,
+                    "/api/session",
+                    Some(&Value::Object(body)),
+                    30_000,
+                )
+                .await?;
+            let rsid = created
+                .get("data")
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| SwarmError::Remote {
+                    server: remote.name.clone(),
+                    message: "remote session creation returned no data.id".to_owned(),
+                })?
+                .to_owned();
+            return Ok((
+                rsid,
+                Some(RemoteExecutionTarget {
+                    server_key: remote.key,
+                    server_name: Some(remote.name),
+                    directory: remote_dir.or(tgt.directory),
+                }),
+            ));
+        }
+        let child = self.inner.engine.create_session(&SessionCreateInput {
+            parent_id: Some(swarm_id.to_owned()),
+            location: Some(LocationRef {
+                directory: local_dir.to_owned(),
+            }),
+            title: Some(format!("team:{name}")),
+            agent: Some("pigu".to_owned()),
+            model: parse_model_ref_str(model_str),
+            permissions: Some(worker_default_permissions()),
+            metadata: Some(json!({
+                SWARM_ROOT_SESSION_METADATA_KEY: swarm_id,
+                SWARM_MEMBER_METADATA_KEY: name,
+                SWARM_ROLE_METADATA_KEY: "worker",
+            })),
+            ..SessionCreateInput::default()
+        })?;
+        Ok((child.id, None))
     }
 
     /// Posts a message on the shared Swarm group-chat board and wakes `@mentioned` teammates.
@@ -890,132 +978,194 @@ impl SwarmManager {
         self.save_and_notify(&swarm).await?;
 
         let delivered_names: Vec<String> = recipients.iter().map(|m| m.name.clone()).collect();
+        let active_roster = known_names
+            .iter()
+            .map(|n| format!("@{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let wake_started_at = now;
         for member in recipients {
             let mgr = self.clone();
             let sid_swarm = swarm.swarm_id.clone();
-            let prompt_body = format!(
-                "[Team Board message from @{from}]\n{text}\n\nRespond on the shared board using `swarm_post` (mention `@leader` or teammates as needed)."
-            );
+            let brief_note = member
+                .brief
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|b| format!("\nYour role brief: {b}"))
+                .unwrap_or_default();
+            let prompt_body = if let Some(tgt) = &member.target {
+                let host = tgt.server_name.as_deref().unwrap_or(&tgt.server_key);
+                format!(
+                    "<pigu_team_remote_role>\nYou are remote Team worker `@{}` executing on SSH host `{host}`.{brief_note}\nReply directly in plain text — your response will automatically be posted back to the Team group chat for `@{from}` and `@leader`.\n</pigu_team_remote_role>\n\n[Team Board message from @{from}]\n{text}",
+                    member.name
+                )
+            } else if member.role == SwarmMemberRole::Leader {
+                format!(
+                    "<pigu_team_identity>\nYou are `@{LEADER_NAME}` (Team Leader) in this Pigu Team group chat.\nActive members: {active_roster}\nCoordinate via `swarm_post` (mention `@<worker>` to wake a teammate; use `swarm_manage` to add/manage workers).\nIMPORTANT: After delegating to a teammate with `swarm_post`, STOP your turn immediately — do NOT poll `swarm_manage(status)` in a loop; you will be woken automatically when teammates reply to `@{LEADER_NAME}`.\n</pigu_team_identity>\n\n[Team Board message from @{from}]\n{text}"
+                )
+            } else {
+                format!(
+                    "<pigu_team_identity>\nYou are `@{}` (Team Worker) in this Pigu Team group chat.{brief_note}\nActive members: {active_roster}\nIMPORTANT: You are `@{}` (NOT `@{LEADER_NAME}`). Execute the task yourself using your tools, then call `swarm_post` ONCE with your answer (include `@{LEADER_NAME}` when reporting back to the leader, or reply directly for `@user`). Do NOT `@mention` yourself (`@{}`) and do NOT poll `swarm_manage(status)`.\n</pigu_team_identity>\n\n[Team Board message from @{from}]\n{text}",
+                    member.name, member.name, member.name
+                )
+            };
+            let from_sender = from.to_owned();
             tokio::spawn(async move {
-                mgr.wake_member(&sid_swarm, member, prompt_body).await;
+                mgr.wake_member(
+                    &sid_swarm,
+                    from_sender,
+                    member,
+                    prompt_body,
+                    wake_started_at,
+                )
+                .await;
             });
         }
 
         Ok((swarm.to_snapshot(), delivered_names))
     }
 
-    async fn wake_member(&self, swarm_id: &str, member: StoredMember, prompt_body: String) {
-        let result = if let Some(tgt) = &member.target {
-            if let Some(remote) = self.inner.remotes.resolve(&tgt.server_key) {
-                let prompt_res = self
-                    .inner
-                    .remotes
-                    .fetch_json(
-                        &remote,
-                        reqwest::Method::POST,
-                        &format!("/api/session/{}/prompt", member.session_id),
-                        Some(&json!({ "text": prompt_body })),
-                        30_000,
-                    )
-                    .await;
-                if let Err(err) = prompt_res {
-                    Err(err.to_string())
-                } else {
-                    let _ = self
+    fn wake_member<'a>(
+        &'a self,
+        swarm_id: &'a str,
+        from: String,
+        member: StoredMember,
+        prompt_body: String,
+        wake_started_at: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let result = if let Some(tgt) = &member.target {
+                if let Some(remote) = self.inner.remotes.resolve(&tgt.server_key) {
+                    let prompt_res = self
                         .inner
                         .remotes
                         .fetch_json(
                             &remote,
                             reqwest::Method::POST,
-                            &format!("/api/session/{}/wait", member.session_id),
-                            None,
-                            300_000,
+                            &format!("/api/session/{}/prompt", member.session_id),
+                            Some(&json!({ "text": prompt_body })),
+                            30_000,
                         )
                         .await;
-                    match self
-                        .inner
-                        .remotes
-                        .fetch_json(
-                            &remote,
-                            reqwest::Method::GET,
-                            &format!("/api/session/{}/message?limit=20", member.session_id),
-                            None,
-                            15_000,
-                        )
-                        .await
-                    {
-                        Ok(msgs) => extract_remote_assistant_result(&msgs),
-                        Err(err) => Err(err.to_string()),
+                    if let Err(err) = prompt_res {
+                        Err(err.to_string())
+                    } else {
+                        let _ = self
+                            .inner
+                            .remotes
+                            .fetch_json(
+                                &remote,
+                                reqwest::Method::POST,
+                                &format!("/api/session/{}/wait", member.session_id),
+                                None,
+                                300_000,
+                            )
+                            .await;
+                        match self
+                            .inner
+                            .remotes
+                            .fetch_json(
+                                &remote,
+                                reqwest::Method::GET,
+                                &format!("/api/session/{}/message?limit=20", member.session_id),
+                                None,
+                                15_000,
+                            )
+                            .await
+                        {
+                            Ok(msgs) => extract_remote_assistant_result(&msgs),
+                            Err(err) => Err(err.to_string()),
+                        }
                     }
+                } else {
+                    Err(format!(
+                        "Remote SSH server `{}` disconnected",
+                        tgt.server_key
+                    ))
                 }
             } else {
-                Err(format!(
-                    "Remote SSH server `{}` disconnected",
-                    tgt.server_key
-                ))
-            }
-        } else {
-            let admit = self
-                .inner
-                .engine
-                .synthetic(
-                    &member.session_id,
-                    SessionSyntheticInput {
-                        id: None,
-                        text: prompt_body,
-                        description: Some(format!("Team board wake for @{}", member.name)),
-                        metadata: None,
-                        delivery: InboxDelivery::Steer,
-                        resume: true,
-                    },
-                )
-                .await;
-            match admit {
-                Ok(_) => {
-                    let _ = self.inner.engine.wait(&member.session_id).await;
-                    Ok(self.collect_local_text(&member.session_id))
-                }
-                Err(err) => Err(err.to_string()),
-            }
-        };
-
-        if let Ok(mut swarm) = self.ensure_swarm(swarm_id, "").await {
-            let now = now_millis();
-            if let Some(m) = swarm.members.iter_mut().find(|m| m.name == member.name)
-                && m.status != SwarmMemberStatus::Killed
-            {
-                match &result {
+                let admit = self
+                    .inner
+                    .engine
+                    .synthetic(
+                        &member.session_id,
+                        SessionSyntheticInput {
+                            id: None,
+                            text: prompt_body,
+                            description: Some(format!("Team board wake for @{}", member.name)),
+                            metadata: None,
+                            delivery: InboxDelivery::Steer,
+                            resume: true,
+                        },
+                    )
+                    .await;
+                match admit {
                     Ok(_) => {
-                        m.status = SwarmMemberStatus::Waiting;
-                        m.last_error = None;
+                        let _ = self.inner.engine.wait(&member.session_id).await;
+                        Ok(self.collect_local_text(&member.session_id))
                     }
-                    Err(err_msg) => {
-                        m.status = SwarmMemberStatus::Error;
-                        m.last_error = Some(err_msg.clone());
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+
+            let mut mirror_post: Option<String> = None;
+            if let Ok(mut swarm) = self.ensure_swarm(swarm_id, "").await {
+                let now = now_millis();
+                if let Some(m) = swarm.members.iter_mut().find(|m| m.name == member.name)
+                    && m.status != SwarmMemberStatus::Killed
+                {
+                    match &result {
+                        Ok(_) => {
+                            m.status = SwarmMemberStatus::Waiting;
+                            m.last_error = None;
+                        }
+                        Err(err_msg) => {
+                            m.status = SwarmMemberStatus::Error;
+                            m.last_error = Some(err_msg.clone());
+                        }
+                    }
+                    m.updated_at = now;
+                }
+
+                let already_posted = swarm
+                    .messages
+                    .iter()
+                    .any(|msg| msg.from == member.name && msg.created_at >= wake_started_at);
+                if !already_posted
+                    && let Ok(reply_text) = result
+                    && !reply_text.trim().is_empty()
+                {
+                    let trimmed = reply_text.trim();
+                    let known_names: Vec<String> = swarm
+                        .members
+                        .iter()
+                        .filter(|m| m.status != SwarmMemberStatus::Killed)
+                        .map(|m| m.name.clone())
+                        .collect();
+                    let mentions = extract_mentions(trimmed, &known_names);
+                    if member.role == SwarmMemberRole::Worker
+                        && from == LEADER_NAME
+                        && mentions.is_empty()
+                    {
+                        // Worker was assigned work by `@leader` and replied in plain text; route
+                        // back to `@leader` so the coordinator synthesizes the result cleanly.
+                        mirror_post = Some(format!("@{LEADER_NAME} {trimmed}"));
+                    } else {
+                        // Mirror direct-text reply onto the Team board so it is never lost in UI.
+                        mirror_post = Some(trimmed.to_owned());
                     }
                 }
-                m.updated_at = now;
+                self.refresh_worktree_stats(&mut swarm).await;
+                swarm.updated_at = now;
+                let _ = self.save_and_notify(&swarm).await;
             }
-            if let Ok(reply_text) = result
-                && !reply_text.trim().is_empty()
-                && member.role == SwarmMemberRole::Worker
-                && member.target.is_some()
-            {
-                // Remote workers don't have local `swarm_post`, so mirror their final response onto the board.
-                swarm.messages.push(SwarmBoardMessage {
-                    id: format!("bmsg_{}", &Uuid::new_v4().simple().to_string()[..12]),
-                    swarm_id: swarm.swarm_id.clone(),
-                    from: member.name.clone(),
-                    mentions: vec![LEADER_NAME.to_owned()],
-                    text: reply_text,
-                    kind: SwarmMessageKind::Chat,
-                    created_at: now,
-                });
+
+            if let Some(outbound) = mirror_post {
+                let _ = self
+                    .post_internal(swarm_id, &member.name, &outbound, SwarmMessageKind::Chat)
+                    .await;
             }
-            self.refresh_worktree_stats(&mut swarm).await;
-            swarm.updated_at = now;
-            let _ = self.save_and_notify(&swarm).await;
-        }
+        })
     }
 
     fn collect_local_text(&self, session_id: &str) -> String {
@@ -1095,22 +1245,27 @@ impl SwarmManager {
         let git_available = is_git_repo_with_head(Path::new(&dir)).await;
         let now = now_millis();
 
+        let draft_proj = read_draft_store(&self.inner.data_dir)
+            .projects
+            .get(&dir)
+            .cloned();
         let leader_model = session_opt
             .as_ref()
             .and_then(|s| s.model.as_ref())
-            .map(format_model_ref);
+            .map(format_model_ref)
+            .or_else(|| draft_proj.as_ref().and_then(|p| p.leader_model.clone()));
 
-        let swarm = StoredSwarm {
+        let mut swarm = StoredSwarm {
             version: 1,
             swarm_id: swarm_id.to_owned(),
-            directory: dir,
+            directory: dir.clone(),
             title: session_opt.and_then(|s| s.title),
             git_available,
             members: vec![StoredMember {
                 name: LEADER_NAME.to_owned(),
                 role: SwarmMemberRole::Leader,
                 session_id: swarm_id.to_owned(),
-                model: leader_model,
+                model: leader_model.clone(),
                 brief: None,
                 workspace: SwarmWorkspaceMode::Inherit,
                 worktree: None,
@@ -1130,6 +1285,81 @@ impl SwarmManager {
             created_at: now,
             updated_at: now,
         };
+
+        // Promote any pre-session draft workers configured in the Team panel before the first message.
+        if let Some(proj) = draft_proj {
+            for worker in proj.workers {
+                let name = normalize_worker_name(&worker.name);
+                if !is_valid_worker_name(&name) || swarm.members.iter().any(|m| m.name == name) {
+                    continue;
+                }
+                let workspace_mode = if worker.target.is_some() {
+                    SwarmWorkspaceMode::Inherit
+                } else if worker.workspace == SwarmWorkspaceMode::Worktree && git_available {
+                    SwarmWorkspaceMode::Worktree
+                } else {
+                    SwarmWorkspaceMode::Inherit
+                };
+                let mut worktree_stats = None;
+                let mut worktree_base_commit = None;
+                let worker_dir = if workspace_mode == SwarmWorkspaceMode::Worktree {
+                    if let Ok(created) =
+                        create_worktree(Path::new(&dir), &self.inner.data_dir, swarm_id, &name)
+                            .await
+                    {
+                        worktree_base_commit = Some(created.base_commit);
+                        worktree_stats = Some(SwarmWorktreeStats {
+                            directory: created.directory.clone(),
+                            branch: Some(created.branch),
+                            changed_files: 0,
+                            files: Vec::new(),
+                            merged: None,
+                        });
+                        created.directory
+                    } else {
+                        dir.clone()
+                    }
+                } else {
+                    dir.clone()
+                };
+                let effective_model = if worker.target.is_some() {
+                    worker.model
+                } else {
+                    worker.model.or_else(|| leader_model.clone())
+                };
+                let Ok((member_session_id, resolved_target)) = self
+                    .provision_worker_session(
+                        swarm_id,
+                        &name,
+                        &worker_dir,
+                        effective_model.as_deref(),
+                        worker.target,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                swarm.members.push(StoredMember {
+                    name,
+                    role: SwarmMemberRole::Worker,
+                    session_id: member_session_id,
+                    model: effective_model,
+                    brief: worker.brief,
+                    workspace: workspace_mode,
+                    worktree: worktree_stats,
+                    worktree_base_commit,
+                    target: resolved_target,
+                    remote_initialized: Some(false),
+                    status: SwarmMemberStatus::Waiting,
+                    tools: Vec::new(),
+                    last_error: None,
+                    last_seen_message_index: 0,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+
         self.save_and_notify(&swarm).await?;
         Ok(swarm)
     }
@@ -1197,7 +1427,71 @@ impl SwarmManager {
                 .await;
                 member.worktree = Some(refreshed);
             }
+            if member.target.is_none() && !member.session_id.is_empty() {
+                let tools = self.collect_local_tools(&member.session_id);
+                if !tools.is_empty() {
+                    member.tools = tools;
+                }
+            }
         }
+    }
+
+    fn collect_local_tools(&self, session_id: &str) -> Vec<SwarmToolActivity> {
+        let Ok((messages, _)) = self.inner.engine.list_messages(session_id, 20, 0, true) else {
+            return Vec::new();
+        };
+        let mut activities = Vec::new();
+        for msg in messages {
+            let SessionMessage::Assistant { content, time, .. } = msg else {
+                continue;
+            };
+            for part in content.iter().rev() {
+                let AssistantContent::Tool {
+                    id,
+                    name,
+                    state,
+                    time: tool_time,
+                    ..
+                } = part
+                else {
+                    continue;
+                };
+                let (status, summary) = match state {
+                    ToolCallState::Streaming { .. } | ToolCallState::Running { .. } => {
+                        (SwarmToolStatus::Running, None)
+                    }
+                    ToolCallState::Completed { input, .. } => {
+                        let brief = input
+                            .get("path")
+                            .or_else(|| input.get("command"))
+                            .or_else(|| input.get("action"))
+                            .or_else(|| input.get("text"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.chars().take(80).collect::<String>());
+                        (SwarmToolStatus::Completed, brief)
+                    }
+                    ToolCallState::Error { error, .. } => (
+                        SwarmToolStatus::Error,
+                        Some(error.message.chars().take(80).collect()),
+                    ),
+                };
+                let updated_at = tool_time
+                    .as_ref()
+                    .and_then(|t| t.completed.or(t.ran).or(Some(t.created)))
+                    .unwrap_or(time.created);
+                activities.push(SwarmToolActivity {
+                    id: id.clone(),
+                    name: name.clone(),
+                    status,
+                    summary,
+                    updated_at,
+                });
+                if activities.len() >= MAX_TOOL_HISTORY {
+                    return activities;
+                }
+            }
+        }
+        activities
     }
 
     async fn index_and_cache(&self, swarm: &StoredSwarm) {
@@ -1341,41 +1635,36 @@ impl Tool for SwarmManageTool {
                 Ok(ToolOutput::text(format!("Swarm title set to `{title}`.")))
             }
             "add" => {
+                let opt_str = |key: &str| {
+                    input
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                };
                 let name = input
                     .get("name")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| ToolError::InvalidInput("missing `name`".to_owned()))?;
-                let workspace = input
-                    .get("workspace")
-                    .and_then(Value::as_str)
-                    .map(|w| match w {
-                        "worktree" => SwarmWorkspaceMode::Worktree,
-                        _ => SwarmWorkspaceMode::Inherit,
-                    });
+                let workspace = opt_str("workspace").map(|w| match w.as_str() {
+                    "worktree" => SwarmWorkspaceMode::Worktree,
+                    _ => SwarmWorkspaceMode::Inherit,
+                });
                 let snap = self
                     .manager
                     .add_member(&SwarmAddMemberInput {
                         directory: Some(dir),
                         session_id: Some(swarm_id),
                         name: name.to_owned(),
-                        brief: input
-                            .get("brief")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        model: input
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
+                        brief: opt_str("brief"),
+                        model: opt_str("model"),
                         workspace,
-                        server_key: input
-                            .get("server")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
+                        server_key: opt_str("server"),
                         server_name: None,
-                        target_directory: input
-                            .get("targetDirectory")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
+                        target_directory: opt_str("targetDirectory"),
                     })
                     .await
                     .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -1557,19 +1846,24 @@ impl Tool for SwarmTaskTool {
                 )
             });
 
-        let status = input
-            .get("status")
-            .and_then(Value::as_str)
-            .and_then(|s| match s {
-                "pending" => Some(SwarmTaskStatus::Pending),
-                "in_progress" => Some(SwarmTaskStatus::InProgress),
-                "completed" => Some(SwarmTaskStatus::Completed),
-                "blocked" => Some(SwarmTaskStatus::Blocked),
-                _ => None,
-            });
+        let opt_str = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let status = opt_str("status").and_then(|s| match s {
+            "pending" => Some(SwarmTaskStatus::Pending),
+            "in_progress" => Some(SwarmTaskStatus::InProgress),
+            "completed" => Some(SwarmTaskStatus::Completed),
+            "blocked" => Some(SwarmTaskStatus::Blocked),
+            _ => None,
+        });
         let depends_on = input.get("dependsOn").and_then(Value::as_array).map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
                 .collect()
         });
 
@@ -1579,10 +1873,10 @@ impl Tool for SwarmTaskTool {
                 &swarm_id,
                 &caller,
                 action,
-                input.get("id").and_then(Value::as_str),
-                input.get("title").and_then(Value::as_str),
-                input.get("description").and_then(Value::as_str),
-                input.get("owner").and_then(Value::as_str),
+                opt_str("id"),
+                opt_str("title"),
+                opt_str("description"),
+                opt_str("owner"),
                 status,
                 depends_on,
             )

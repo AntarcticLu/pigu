@@ -321,19 +321,15 @@ fn discover_antigravity(
         };
         let tail_parsed = parse_agy_lines(&window.tail_lines, fallback_time);
 
+        let default_created = if tail_parsed.created_at > 0 {
+            tail_parsed.created_at
+        } else {
+            fallback_time
+        };
         let created_at = header_parsed
             .as_ref()
             .filter(|p| p.created_at > 0)
-            .map_or_else(
-                || {
-                    if tail_parsed.created_at > 0 {
-                        tail_parsed.created_at
-                    } else {
-                        fallback_time
-                    }
-                },
-                |p| p.created_at,
-            );
+            .map_or(default_created, |p| p.created_at);
         let updated_at = created_at
             .max(summary.map_or(0, |s| s.updated_at))
             .max(tail_parsed.updated_at)
@@ -1327,19 +1323,15 @@ fn discover_claude(
                 continue;
             }
 
+            let default_created = if tail_parsed.created_at > 0 {
+                tail_parsed.created_at
+            } else {
+                fallback_time
+            };
             let created_at = header_parsed
                 .as_ref()
                 .filter(|p| p.created_at > 0)
-                .map_or_else(
-                    || {
-                        if tail_parsed.created_at > 0 {
-                            tail_parsed.created_at
-                        } else {
-                            fallback_time
-                        }
-                    },
-                    |p| p.created_at,
-                );
+                .map_or(default_created, |p| p.created_at);
             let updated_at = created_at.max(tail_parsed.updated_at).max(window.mtime_ms);
             if ctx.is_session_blocked(&session_id, updated_at) {
                 continue;
@@ -2251,19 +2243,15 @@ fn discover_generic_jsonl_source(
         };
         let tail_parsed = parse_generic_lines(&window.tail_lines, fallback_time);
 
+        let default_created = if tail_parsed.created_at > 0 {
+            tail_parsed.created_at
+        } else {
+            fallback_time
+        };
         let created_at = header_parsed
             .as_ref()
             .filter(|p| p.created_at > 0)
-            .map_or_else(
-                || {
-                    if tail_parsed.created_at > 0 {
-                        tail_parsed.created_at
-                    } else {
-                        fallback_time
-                    }
-                },
-                |p| p.created_at,
-            );
+            .map_or(default_created, |p| p.created_at);
         let updated_at = created_at.max(tail_parsed.updated_at).max(window.mtime_ms);
         if ctx.is_session_blocked(&session_id, updated_at) {
             continue;

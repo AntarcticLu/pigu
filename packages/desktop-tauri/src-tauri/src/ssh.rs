@@ -2115,7 +2115,11 @@ async fn run_remote_shell_script(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(sanitize_failure_detail(output.status.code(), &stdout, &stderr));
+        return Err(sanitize_failure_detail(
+            output.status.code(),
+            &stdout,
+            &stderr,
+        ));
     }
     Ok(stdout)
 }
@@ -2169,7 +2173,10 @@ async fn load_or_download_release_archive(
     if let (Some(dir), Some(dest)) = (cache_dir, cache_file)
         && std::fs::create_dir_all(&dir).is_ok()
     {
-        let tmp = dir.join(format!(".pigu-v{version}-{platform}.{}.tmp", std::process::id()));
+        let tmp = dir.join(format!(
+            ".pigu-v{version}-{platform}.{}.tmp",
+            std::process::id()
+        ));
         if std::fs::write(&tmp, &bytes).is_ok() {
             let _ = std::fs::rename(&tmp, &dest);
             let _ = std::fs::remove_file(&tmp);
@@ -2342,14 +2349,21 @@ fn build_discover_script(replace: bool, target_version: Option<&str>) -> String 
     let replace_flag = if replace { "1" } else { "0" };
     let clean_target = target_version.and_then(clean_release_semver);
     // Fast path (replace == false and no target_version upgrade requested): inspect existing
-    // service registration files and verify the daemon PID directly in POSIX sh (< 5 ms).
+    // service registration files and verify BOTH the daemon PID AND version parity against the
+    // installed CLI binary so a stale legacy `opencode/service.json` (e.g. v1.1.0) can never
+    // hijack a newer installed `pigu` binary.
     let fast_path = if replace || clean_target.is_some() {
         ""
     } else {
-        r#"for file in "${XDG_STATE_HOME:-$HOME/.local/state}"/pigu/service*.json "${XDG_STATE_HOME:-$HOME/.local/state}"/opencode/service*.json; do
+        r#"cli_ver_fast=$("$cli" --version 2>/dev/null | head -n 1 | awk '{for(i=1;i<=NF;i++){v=$i; sub(/^[vV]/,"",v); if(v ~ /^[0-9]+\.[0-9]+\.[0-9]+/){sub(/[^0-9.].*$/,"",v); print v; exit}}}' || true)
+for file in "${XDG_STATE_HOME:-$HOME/.local/state}"/pigu/service*.json "${XDG_STATE_HOME:-$HOME/.local/state}"/opencode/service*.json; do
   if [ ! -f "$file" ]; then continue; fi
   reg_pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
   reg_url=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+  reg_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+  if [ -n "$cli_ver_fast" ] && [ -n "$reg_ver" ] && [ "$reg_ver" != "$cli_ver_fast" ]; then
+    continue
+  fi
   if [ -n "$reg_pid" ] && [ -n "$reg_url" ] && kill -0 "$reg_pid" 2>/dev/null; then
     if [ -r "/proc/$reg_pid/cmdline" ] && tr '\0' ' ' < "/proc/$reg_pid/cmdline" 2>/dev/null | grep -qiE 'pigu|opencode|bun'; then
       printf 'OPENCODE_SSH_STATUS=%s\n' "$reg_url"
@@ -2391,7 +2405,7 @@ fi
     };
     format!(
         r#"set -eu
-{fast_path}cli=$(command -v pigu || command -v opencode || true)
+cli=$(command -v pigu || command -v opencode || true)
 if [ -z "$cli" ] && [ -x "$HOME/.pigu/bin/pigu" ]; then cli="$HOME/.pigu/bin/pigu"; fi
 if [ -z "$cli" ] && [ -x "$HOME/.local/bin/pigu" ]; then cli="$HOME/.local/bin/pigu"; fi
 if [ -z "$cli" ] && [ -x "$HOME/.opencode/bin/pigu" ]; then cli="$HOME/.opencode/bin/pigu"; fi
@@ -2407,7 +2421,7 @@ if [ -z "$cli" ]; then
   printf 'OPENCODE_SSH_CLI_MISSING=1\n'
   exit 0
 fi
-{version_check}status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
+{fast_path}{version_check}status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
 if [ "$status" = stopped ]; then
   "$cli" service start
   status=$("$cli" service status 2>/dev/null || printf 'stopped\n')
@@ -3032,12 +3046,19 @@ OPENCODE_SSH_REGISTRATION_END
         assert!(script.contains("tmin=\"2\""));
         assert!(script.contains("tpat=\"1\""));
         assert_eq!(
-            parse_remote_platform("OPENCODE_SSH_REMOTE_OS=linux\nOPENCODE_SSH_REMOTE_ARCH=x86_64\n"),
+            parse_remote_platform(
+                "OPENCODE_SSH_REMOTE_OS=linux\nOPENCODE_SSH_REMOTE_ARCH=x86_64\n"
+            ),
             "linux-x64"
         );
         assert_eq!(
-            parse_remote_platform("OPENCODE_SSH_REMOTE_OS=darwin\nOPENCODE_SSH_REMOTE_ARCH=arm64\n"),
+            parse_remote_platform(
+                "OPENCODE_SSH_REMOTE_OS=darwin\nOPENCODE_SSH_REMOTE_ARCH=arm64\n"
+            ),
             "darwin-arm64"
         );
+        let fast = build_discover_script(false, None);
+        assert!(fast.contains("cli_ver_fast="));
+        assert!(fast.contains("[ \"$reg_ver\" != \"$cli_ver_fast\" ]"));
     }
 }

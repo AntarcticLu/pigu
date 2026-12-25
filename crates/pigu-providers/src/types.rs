@@ -127,6 +127,32 @@ pub enum StreamChunk {
         /// Parsed JSON input arguments.
         arguments: Value,
     },
+    /// Provider-executed (native CLI) tool invocation started (rendered live as a card; engine does not re-execute).
+    NativeToolStart {
+        /// Stable tool call ID used to correlate start and finish updates.
+        id: String,
+        /// Normalized Pigu tool name (`shell`, `read`, `edit`, `write`, `patch`, `grep`, `glob`, `list`, `websearch`, `webfetch`, `subagent`, `todowrite`, `skill`, or MCP/custom tool name).
+        name: String,
+        /// Normalized JSON input arguments matching `session-ui` card renderers.
+        input: Value,
+        /// Optional provider metadata shown while running.
+        metadata: Value,
+    },
+    /// Provider-executed (native CLI) tool invocation settled (completed or failed).
+    NativeToolFinish {
+        /// Matching tool call ID from `NativeToolStart` (or standalone ID if completed directly).
+        id: String,
+        /// Normalized Pigu tool name.
+        name: String,
+        /// Normalized JSON input arguments.
+        input: Value,
+        /// Captured text output (stdout, diff summary, search results, MCP output).
+        output: String,
+        /// Settled UI metadata (`status`, `exit`, `files`, `sessionID`, `todos`, etc.).
+        metadata: Value,
+        /// Optional error message when the native tool failed.
+        error: Option<String>,
+    },
     /// Token usage metrics reported by the provider.
     Usage(TokenUsage),
     /// Upstream conversation/thread ID discovered from a native CLI engine.

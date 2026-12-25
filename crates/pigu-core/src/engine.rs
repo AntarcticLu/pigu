@@ -386,14 +386,24 @@ impl SessionEngine {
             .or_else(|| self.inner.providers.default_model())
     }
 
+    /// Returns the native CLI engine backing `session`'s active model, if any.
+    #[must_use]
+    pub fn native_engine_for_session(
+        &self,
+        session: &SessionInfo,
+    ) -> Option<pigu_schema::session::ExternalSourceApp> {
+        let model = self.resolve_effective_model(session)?;
+        self.inner
+            .providers
+            .resolve_native_engine(&model)
+            .map(|(engine, _)| engine)
+    }
+
     /// Returns whether `session`'s active model is a native CLI engine that directly handles
     /// slash command `command` (such as `compact`, `init`, `review`, `goal`, or `plan`).
     #[must_use]
     pub fn supports_native_slash_command(&self, session: &SessionInfo, command: &str) -> bool {
-        let Some(model) = self.resolve_effective_model(session) else {
-            return false;
-        };
-        let Some((engine, _)) = self.inner.providers.resolve_native_engine(&model) else {
+        let Some(engine) = self.native_engine_for_session(session) else {
             return false;
         };
         supports_native_slash_command(
@@ -1261,8 +1271,14 @@ impl SessionEngine {
 
         let mut text_acc = String::new();
         let mut text_started = false;
+        let mut text_started_at = step_started;
+        let mut text_ordinal: usize = 0;
         let mut reasoning_acc = String::new();
         let mut reasoning_started = false;
+        let mut reasoning_started_at = step_started;
+        let mut reasoning_ordinal: usize = 0;
+        let mut streamed_blocks: Vec<AssistantContent> = Vec::new();
+        let mut native_tool_indices: BTreeMap<String, usize> = BTreeMap::new();
         let mut pending_tools: Vec<(String, String, Value)> = Vec::new();
         let mut usage = TokenUsage::default();
         let mut finish_reason = "stop".to_owned();
@@ -1306,13 +1322,14 @@ impl SessionEngine {
                     Ok(StreamChunk::TextDelta(delta)) => {
                         if !text_started {
                             text_started = true;
+                            text_started_at = now_millis();
                             self.inner.bus.publish(
                                 event_types::SESSION_TEXT_STARTED,
                                 dir,
                                 json!({
                                     "sessionID": session.id,
                                     "assistantMessageID": assistant_msg_id,
-                                    "ordinal": 0,
+                                    "ordinal": text_ordinal,
                                 }),
                             );
                         }
@@ -1323,7 +1340,7 @@ impl SessionEngine {
                             json!({
                                 "sessionID": session.id,
                                 "assistantMessageID": assistant_msg_id,
-                                "ordinal": 0,
+                                "ordinal": text_ordinal,
                                 "delta": delta,
                             }),
                         );
@@ -1331,13 +1348,14 @@ impl SessionEngine {
                     Ok(StreamChunk::ReasoningDelta(delta)) => {
                         if !reasoning_started {
                             reasoning_started = true;
+                            reasoning_started_at = now_millis();
                             self.inner.bus.publish(
                                 event_types::SESSION_REASONING_STARTED,
                                 dir,
                                 json!({
                                     "sessionID": session.id,
                                     "assistantMessageID": assistant_msg_id,
-                                    "ordinal": 0,
+                                    "ordinal": reasoning_ordinal,
                                 }),
                             );
                         }
@@ -1348,7 +1366,7 @@ impl SessionEngine {
                             json!({
                                 "sessionID": session.id,
                                 "assistantMessageID": assistant_msg_id,
-                                "ordinal": 0,
+                                "ordinal": reasoning_ordinal,
                                 "delta": delta,
                             }),
                         );
@@ -1369,6 +1387,348 @@ impl SessionEngine {
                             }),
                         );
                         pending_tools.push((id, name, arguments));
+                    }
+                    Ok(StreamChunk::NativeToolStart {
+                        id,
+                        name,
+                        input,
+                        metadata,
+                    }) => {
+                        let now = now_millis();
+                        if reasoning_started {
+                            self.inner.bus.publish(
+                                event_types::SESSION_REASONING_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": reasoning_ordinal,
+                                    "text": reasoning_acc,
+                                }),
+                            );
+                            if !reasoning_acc.is_empty() {
+                                streamed_blocks.push(AssistantContent::Reasoning {
+                                    text: std::mem::take(&mut reasoning_acc),
+                                    native: None,
+                                    time: Some(ReasoningTime {
+                                        created: reasoning_started_at,
+                                        completed: Some(now),
+                                    }),
+                                    created: Some(reasoning_started_at),
+                                    completed: Some(now),
+                                });
+                            }
+                            reasoning_started = false;
+                            reasoning_ordinal += 1;
+                        }
+                        if text_started {
+                            self.inner.bus.publish(
+                                event_types::SESSION_TEXT_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": text_ordinal,
+                                    "text": text_acc,
+                                }),
+                            );
+                            if !text_acc.is_empty() {
+                                streamed_blocks.push(AssistantContent::Text {
+                                    text: std::mem::take(&mut text_acc),
+                                    native: None,
+                                    created: Some(text_started_at),
+                                    completed: Some(now),
+                                });
+                            }
+                            text_started = false;
+                            text_ordinal += 1;
+                        }
+
+                        if let Some(&idx) = native_tool_indices.get(&id) {
+                            if metadata.is_object() {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_TOOL_PROGRESS,
+                                    dir,
+                                    json!({
+                                        "sessionID": session.id,
+                                        "assistantMessageID": assistant_msg_id,
+                                        "id": id,
+                                        "metadata": metadata,
+                                    }),
+                                );
+                            }
+                            if let Some(AssistantContent::Tool {
+                                state:
+                                    ToolCallState::Running {
+                                        input: cur_input,
+                                        metadata: cur_meta,
+                                        ..
+                                    },
+                                ..
+                            }) = streamed_blocks.get_mut(idx)
+                            {
+                                *cur_input = input;
+                                if metadata.is_object() {
+                                    *cur_meta = metadata;
+                                }
+                            }
+                        } else {
+                            let native_meta = json!({ "providerExecuted": true });
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_INPUT_STARTED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "name": name,
+                                }),
+                            );
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_CALLED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "name": name,
+                                    "input": input,
+                                    "executed": true,
+                                    "native": native_meta,
+                                }),
+                            );
+                            if metadata.is_object()
+                                && !metadata.as_object().is_none_or(serde_json::Map::is_empty)
+                            {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_TOOL_PROGRESS,
+                                    dir,
+                                    json!({
+                                        "sessionID": session.id,
+                                        "assistantMessageID": assistant_msg_id,
+                                        "id": id,
+                                        "metadata": metadata,
+                                    }),
+                                );
+                            }
+                            let idx = streamed_blocks.len();
+                            native_tool_indices.insert(id.clone(), idx);
+                            streamed_blocks.push(AssistantContent::Tool {
+                                id,
+                                name,
+                                executed: Some(true),
+                                native: Some(native_meta),
+                                state: ToolCallState::Running {
+                                    input,
+                                    metadata: if metadata.is_object() {
+                                        metadata
+                                    } else {
+                                        json!({})
+                                    },
+                                    started: Some(now),
+                                },
+                                time: Some(ToolTime {
+                                    created: now,
+                                    ran: Some(now),
+                                    completed: None,
+                                }),
+                            });
+                        }
+                    }
+                    Ok(StreamChunk::NativeToolFinish {
+                        id,
+                        name,
+                        input,
+                        output,
+                        metadata,
+                        error,
+                    }) => {
+                        let now = now_millis();
+                        let native_meta = json!({ "providerExecuted": true });
+                        let idx = if let Some(&existing) = native_tool_indices.get(&id) {
+                            existing
+                        } else {
+                            if reasoning_started {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_REASONING_ENDED,
+                                    dir,
+                                    json!({
+                                        "sessionID": session.id,
+                                        "assistantMessageID": assistant_msg_id,
+                                        "ordinal": reasoning_ordinal,
+                                        "text": reasoning_acc,
+                                    }),
+                                );
+                                if !reasoning_acc.is_empty() {
+                                    streamed_blocks.push(AssistantContent::Reasoning {
+                                        text: std::mem::take(&mut reasoning_acc),
+                                        native: None,
+                                        time: Some(ReasoningTime {
+                                            created: reasoning_started_at,
+                                            completed: Some(now),
+                                        }),
+                                        created: Some(reasoning_started_at),
+                                        completed: Some(now),
+                                    });
+                                }
+                                reasoning_started = false;
+                                reasoning_ordinal += 1;
+                            }
+                            if text_started {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_TEXT_ENDED,
+                                    dir,
+                                    json!({
+                                        "sessionID": session.id,
+                                        "assistantMessageID": assistant_msg_id,
+                                        "ordinal": text_ordinal,
+                                        "text": text_acc,
+                                    }),
+                                );
+                                if !text_acc.is_empty() {
+                                    streamed_blocks.push(AssistantContent::Text {
+                                        text: std::mem::take(&mut text_acc),
+                                        native: None,
+                                        created: Some(text_started_at),
+                                        completed: Some(now),
+                                    });
+                                }
+                                text_started = false;
+                                text_ordinal += 1;
+                            }
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_INPUT_STARTED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "name": name,
+                                }),
+                            );
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_CALLED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "name": name,
+                                    "input": input,
+                                    "executed": true,
+                                    "native": native_meta,
+                                }),
+                            );
+                            let new_idx = streamed_blocks.len();
+                            native_tool_indices.insert(id.clone(), new_idx);
+                            streamed_blocks.push(AssistantContent::Tool {
+                                id: id.clone(),
+                                name: name.clone(),
+                                executed: Some(true),
+                                native: Some(native_meta.clone()),
+                                state: ToolCallState::Running {
+                                    input: input.clone(),
+                                    metadata: json!({}),
+                                    started: Some(now),
+                                },
+                                time: Some(ToolTime {
+                                    created: now,
+                                    ran: Some(now),
+                                    completed: None,
+                                }),
+                            });
+                            new_idx
+                        };
+
+                        let content_parts = if output.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![ToolOutputContent::Text { text: output }]
+                        };
+                        let meta_obj = if metadata.is_object() {
+                            metadata
+                        } else {
+                            json!({})
+                        };
+
+                        if let Some(err_msg) = error {
+                            let structured = SessionError {
+                                error_type: "tool_error".to_owned(),
+                                message: err_msg,
+                                status: None,
+                                response: None,
+                                retry_after_ms: None,
+                            };
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_FAILED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "error": structured,
+                                    "metadata": meta_obj,
+                                    "content": content_parts,
+                                    "executed": true,
+                                    "native": native_meta,
+                                }),
+                            );
+                            if let Some(AssistantContent::Tool {
+                                name: stored_name,
+                                state,
+                                time,
+                                ..
+                            }) = streamed_blocks.get_mut(idx)
+                            {
+                                *stored_name = name;
+                                let started = time.as_ref().and_then(|t| t.ran);
+                                *state = ToolCallState::Error {
+                                    input,
+                                    error: structured,
+                                    content: (!content_parts.is_empty()).then_some(content_parts),
+                                    metadata: Some(meta_obj),
+                                    started,
+                                    completed: Some(now),
+                                };
+                                if let Some(t) = time.as_mut() {
+                                    t.completed = Some(now);
+                                }
+                            }
+                        } else {
+                            self.inner.bus.publish(
+                                event_types::SESSION_TOOL_SUCCESS,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "id": id,
+                                    "content": content_parts,
+                                    "metadata": meta_obj,
+                                    "executed": true,
+                                    "native": native_meta,
+                                }),
+                            );
+                            if let Some(AssistantContent::Tool {
+                                name: stored_name,
+                                state,
+                                time,
+                                ..
+                            }) = streamed_blocks.get_mut(idx)
+                            {
+                                *stored_name = name;
+                                let started = time.as_ref().and_then(|t| t.ran);
+                                *state = ToolCallState::Completed {
+                                    input,
+                                    content: content_parts,
+                                    metadata: Some(meta_obj),
+                                    started,
+                                    completed: Some(now),
+                                };
+                                if let Some(t) = time.as_mut() {
+                                    t.completed = Some(now);
+                                }
+                            }
+                        }
                     }
                     Ok(StreamChunk::Usage(u)) => {
                         usage = u;
@@ -1399,7 +1759,10 @@ impl SessionEngine {
                 break;
             };
 
-            let no_output_emitted = !text_started && !reasoning_started && pending_tools.is_empty();
+            let no_output_emitted = !text_started
+                && !reasoning_started
+                && streamed_blocks.is_empty()
+                && pending_tools.is_empty();
             if err.is_transient() && no_output_emitted && !cancel.is_cancelled() {
                 if err.is_timeout_like() {
                     timeout_attempts += 1;
@@ -1474,7 +1837,7 @@ impl SessionEngine {
                         json!({
                             "sessionID": session.id,
                             "assistantMessageID": assistant_msg_id,
-                            "ordinal": 0,
+                            "ordinal": reasoning_ordinal,
                             "text": reasoning_acc,
                         }),
                     );
@@ -1486,21 +1849,21 @@ impl SessionEngine {
                         json!({
                             "sessionID": session.id,
                             "assistantMessageID": assistant_msg_id,
-                            "ordinal": 0,
+                            "ordinal": text_ordinal,
                             "text": text_acc,
                         }),
                     );
                 }
-                let mut partial_blocks = Vec::new();
+                let mut partial_blocks = streamed_blocks;
                 if !reasoning_acc.is_empty() {
                     partial_blocks.push(AssistantContent::Reasoning {
                         text: reasoning_acc,
                         native: None,
                         time: Some(ReasoningTime {
-                            created: step_started,
+                            created: reasoning_started_at,
                             completed: Some(interrupted_at),
                         }),
-                        created: Some(step_started),
+                        created: Some(reasoning_started_at),
                         completed: Some(interrupted_at),
                     });
                 }
@@ -1508,7 +1871,7 @@ impl SessionEngine {
                     partial_blocks.push(AssistantContent::Text {
                         text: text_acc,
                         native: None,
-                        created: Some(step_started),
+                        created: Some(text_started_at),
                         completed: Some(interrupted_at),
                     });
                 }
@@ -1690,7 +2053,7 @@ impl SessionEngine {
                 json!({
                     "sessionID": session.id,
                     "assistantMessageID": assistant_msg_id,
-                    "ordinal": 0,
+                    "ordinal": reasoning_ordinal,
                     "text": reasoning_acc,
                 }),
             );
@@ -1702,7 +2065,7 @@ impl SessionEngine {
                 json!({
                     "sessionID": session.id,
                     "assistantMessageID": assistant_msg_id,
-                    "ordinal": 0,
+                    "ordinal": text_ordinal,
                     "text": text_acc,
                 }),
             );
@@ -1722,17 +2085,62 @@ impl SessionEngine {
             }
         }
 
-        // Build content parts prior to tool execution.
-        let mut content_blocks = Vec::new();
+        // Auto-settle any native CLI tool card that never received an explicit finish event before EOF
+        // so cards never spin forever after the CLI exits.
+        for block in &mut streamed_blocks {
+            if let AssistantContent::Tool {
+                id,
+                state,
+                time,
+                native,
+                ..
+            } = block
+                && let ToolCallState::Running {
+                    input,
+                    metadata,
+                    started,
+                } = state
+            {
+                let settled_input = std::mem::take(input);
+                let settled_meta = std::mem::take(metadata);
+                let started_ts = *started;
+                self.inner.bus.publish(
+                    event_types::SESSION_TOOL_SUCCESS,
+                    dir,
+                    json!({
+                        "sessionID": session.id,
+                        "assistantMessageID": assistant_msg_id,
+                        "id": id,
+                        "content": [],
+                        "metadata": settled_meta,
+                        "executed": true,
+                        "native": native,
+                    }),
+                );
+                *state = ToolCallState::Completed {
+                    input: settled_input,
+                    content: Vec::new(),
+                    metadata: Some(settled_meta),
+                    started: started_ts,
+                    completed: Some(streamed_at),
+                };
+                if let Some(t) = time.as_mut() {
+                    t.completed = Some(streamed_at);
+                }
+            }
+        }
+
+        // Build content parts in chronological order prior to engine-owned tool execution.
+        let mut content_blocks = streamed_blocks;
         if !reasoning_acc.is_empty() {
             content_blocks.push(AssistantContent::Reasoning {
                 text: reasoning_acc,
                 native: None,
                 time: Some(ReasoningTime {
-                    created: step_started,
+                    created: reasoning_started_at,
                     completed: Some(streamed_at),
                 }),
-                created: Some(step_started),
+                created: Some(reasoning_started_at),
                 completed: Some(streamed_at),
             });
         }
@@ -1740,7 +2148,7 @@ impl SessionEngine {
             content_blocks.push(AssistantContent::Text {
                 text: text_acc,
                 native: None,
-                created: Some(step_started),
+                created: Some(text_started_at),
                 completed: Some(streamed_at),
             });
         }
@@ -2288,10 +2696,17 @@ fn session_denies_subagent(session: &SessionInfo) -> bool {
 
 fn resolve_collaboration_mode(session: &SessionInfo) -> CollaborationMode {
     if let Some(meta) = &session.metadata {
+        // Remote SSH workers / subagents execute on another host without access to the
+        // coordinator's local Swarm board; keep them in Single mode so they do not see
+        // phantom remote `swarm_*` tools or conflicting `<collaboration_mode>` prompts.
+        if meta.get("piguRemoteTeamWorker").and_then(Value::as_bool) == Some(true)
+            || meta.get("piguRemoteSubagent").and_then(Value::as_bool) == Some(true)
+        {
+            return CollaborationMode::Single;
+        }
         if meta.get(SWARM_ROOT_SESSION_METADATA_KEY).is_some()
             || meta.get(SWARM_MEMBER_METADATA_KEY).is_some()
             || meta.get(SWARM_ROLE_METADATA_KEY).is_some()
-            || meta.get("piguRemoteTeamWorker").and_then(Value::as_bool) == Some(true)
         {
             return CollaborationMode::Swarm;
         }
@@ -3200,5 +3615,159 @@ mod tests {
             })
             .collect();
         assert_eq!(assistant_texts, vec!["First half ", "second half done."]);
+    }
+
+    #[tokio::test]
+    async fn streams_and_persists_provider_executed_native_tool_cards_in_order() {
+        use std::sync::atomic::AtomicU32;
+
+        struct NativeCardProvider {
+            calls: AtomicU32,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for NativeCardProvider {
+            async fn stream(
+                &self,
+                _req: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(StreamChunk::TextDelta("Checking README.".into())))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeToolStart {
+                        id: "nat_1".into(),
+                        name: "shell".into(),
+                        input: json!({ "command": "echo HI" }),
+                        metadata: json!({ "provider": "codex" }),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeToolFinish {
+                        id: "nat_1".into(),
+                        name: "shell".into(),
+                        input: json!({ "command": "echo HI" }),
+                        output: "HI\n".into(),
+                        metadata: json!({ "status": "exited", "exit": 0, "command": "echo HI" }),
+                        error: None,
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::TextDelta("All done.".into())))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::Finish {
+                        reason: "stop".into(),
+                    }))
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let providers = ProviderRegistry::empty();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "codex/mock".into(),
+            ModelInfo {
+                id: "codex/mock".into(),
+                provider_id: "local".into(),
+                name: "Codex Mock".into(),
+                protocol: None,
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+            },
+        );
+        let provider = Arc::new(NativeCardProvider {
+            calls: AtomicU32::new(0),
+        });
+        providers.register_override(
+            ProviderInfo {
+                id: "local".into(),
+                name: "Local".into(),
+                source: "local".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models,
+            },
+            provider.clone(),
+        );
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: dir.path().to_path_buf(),
+                home_dir: dir.path().join("home"),
+                config_dir: dir.path().join("config"),
+                memory_data_dir: dir.path().join("data"),
+                auto_approve_permissions: true,
+            },
+            db,
+            providers,
+            McpManager::new(),
+        );
+        let mut sse = engine.bus().subscribe();
+        let session = engine
+            .create_session(&SessionCreateInput::default())
+            .unwrap();
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "run check".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        // Must NOT trigger a second engine tool-execution step!
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        let mut evt_types = Vec::new();
+        while let Ok(env) = sse.try_recv() {
+            evt_types.push(env.event_type);
+        }
+        assert!(
+            evt_types
+                .iter()
+                .any(|t| t == event_types::SESSION_TOOL_CALLED)
+        );
+        assert!(
+            evt_types
+                .iter()
+                .any(|t| t == event_types::SESSION_TOOL_SUCCESS)
+        );
+
+        let (msgs, _) = engine.list_messages(&session.id, 10, 0, false).unwrap();
+        let content = msgs
+            .iter()
+            .find_map(|m| match m {
+                SessionMessage::Assistant { content, .. } => Some(content),
+                _ => None,
+            })
+            .expect("assistant message present");
+        assert_eq!(content.len(), 3);
+        assert!(
+            matches!(&content[0], AssistantContent::Text { text, .. } if text == "Checking README.")
+        );
+        assert!(matches!(
+            &content[1],
+            AssistantContent::Tool {
+                id,
+                name,
+                state: ToolCallState::Completed { content: out, .. },
+                ..
+            } if id == "nat_1" && name == "shell" && matches!(out.first(), Some(ToolOutputContent::Text { text }) if text == "HI\n")
+        ));
+        assert!(matches!(&content[2], AssistantContent::Text { text, .. } if text == "All done."));
     }
 }

@@ -221,9 +221,7 @@ impl OverlayHost {
             req.screen_index,
             req.target_bounds,
         )
-        .ok_or_else(|| {
-            DesktopError::Sidecar("no host displays available for overlay".into())
-        })?;
+        .ok_or_else(|| DesktopError::Sidecar("no host displays available for overlay".into()))?;
 
         let id = Uuid::new_v4().to_string();
         let label = format!("pigu-overlay-{}", &id[..12]);
@@ -244,11 +242,8 @@ impl OverlayHost {
         }));
         let stop_hit_test = Arc::new(AtomicBool::new(false));
 
-        let control_handler = build_overlay_control_handler(
-            app.clone(),
-            label.clone(),
-            Arc::clone(&hit_state),
-        );
+        let control_handler =
+            build_overlay_control_handler(app.clone(), label.clone(), Arc::clone(&hit_state));
 
         let registered = self
             .hub
@@ -785,9 +780,7 @@ mod tests {
             1
         );
         assert_eq!(
-            select_display(&displays, None, Some(1), None)
-                .unwrap()
-                .name,
+            select_display(&displays, None, Some(1), None).unwrap().name,
             "Studio Display"
         );
         // Geometry hint wins over mismatched screen_index (e.g. xcap vs tao monitor order).

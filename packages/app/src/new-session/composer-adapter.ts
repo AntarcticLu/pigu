@@ -2,6 +2,7 @@ import { Predicate } from "effect"
 import { base64Encode } from "@opencode/util/encode"
 import { Session } from "@opencode/schema/session"
 import { Subagent } from "@opencode/schema/subagent"
+import { Swarm } from "@opencode/schema/swarm"
 import { createMemo, createSignal, onCleanup, startTransition } from "solid-js"
 import type { ComposerSession, NewSessionComposerAdapter } from "@/composer/adapter"
 import { useComposerState } from "@/composer/persistence"
@@ -223,7 +224,7 @@ export function createNewSessionComposerAdapter(props: {
               settled.resolve({
                 cleanupReady,
                 complete: () => pending.complete(submission.target()),
-                session: createdSession(effect.sessionID, effect.directory),
+                session: createdSession(effect.sessionID, effect.directory, selectedMode),
               })
 
               return
@@ -257,7 +258,11 @@ export function createNewSessionComposerAdapter(props: {
     },
   }
 
-  const createdSession = (id: Session.ID, directory: string): ComposerSession => ({
+  const createdSession = (
+    id: Session.ID,
+    directory: string,
+    mode: Subagent.CollaborationMode,
+  ): ComposerSession => ({
     id,
     directory,
     handoff: createSessionMessageHandoff(
@@ -269,6 +274,16 @@ export function createNewSessionComposerAdapter(props: {
     data,
     current: () => data.session.get(id),
     admitted: (messageID) => data.session.input.has(id, messageID) || !!data.session.message.get(id, messageID),
+    post:
+      mode === "swarm"
+        ? async (text: string) => {
+            const ref = directory ? { directory } : undefined
+            await serverSDK.api.rpc(Swarm.Definition).post(
+              { directory, sessionID: id, from: "user", text },
+              { location: ref },
+            )
+          }
+        : undefined,
   })
 
   return {

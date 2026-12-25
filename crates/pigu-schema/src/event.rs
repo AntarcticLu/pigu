@@ -123,9 +123,11 @@ pub mod event_types {
     /// Emitted when MCP server registry/connection status changes.
     pub const MCP_UPDATED: &str = "mcp.updated";
     /// Emitted when a Swarm/Team snapshot changes (members, board messages, tasks, worktrees).
-    pub const SWARM_CHANGED: &str = "swarm.changed";
+    /// Matches `Rpc.define({ id: "opencode.swarm" })` event wire format (`rpc.<id>.<event>`).
+    pub const SWARM_CHANGED: &str = "rpc.opencode.swarm.changed";
     /// Emitted when `SubAgent` roles or child runs change.
-    pub const SUBAGENT_CHANGED: &str = "subagent.changed";
+    /// Matches `Rpc.define({ id: "opencode.subagent" })` event wire format (`rpc.<id>.<event>`).
+    pub const SUBAGENT_CHANGED: &str = "rpc.opencode.subagent.changed";
     /// Emitted when a mobile IM robot's configuration or connection status changes.
     pub const MOBILE_UPDATED: &str = "mobile.updated";
     /// Emitted when server configuration changes.

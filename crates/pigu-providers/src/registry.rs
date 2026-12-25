@@ -321,16 +321,7 @@ impl ProviderRegistry {
         if let Some((engine, binary_path)) = guard.native_binaries.get(&model_ref.provider_id) {
             return Some((*engine, binary_path.clone()));
         }
-        let alias_engine = if model_ref.provider_id == "local"
-            || model_ref.provider_id == "native-cli"
-            || model_ref.provider_id.starts_with("local:")
-            || model_ref.provider_id.starts_with("local/")
-        {
-            let slug = model_ref.id.split('/').next().map_or("", str::trim);
-            pigu_schema::session::ExternalSourceApp::from_slug(slug)
-        } else {
-            pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
-        };
+        let alias_engine = resolve_native_alias_engine(model_ref);
         let engine = alias_engine?;
         let (_, binary_path) = guard.native_binaries.get(engine.as_str())?;
         Some((engine, binary_path.clone()))
@@ -354,19 +345,9 @@ impl ProviderRegistry {
             )));
         }
 
-        // Handle frontend / legacy `{ providerID: "local" | "native-cli", id: "agy" | "antigravity/..." | "claude/..." }`
+        // Handle frontend / legacy `{ providerID: "local" | "native-cli" | "local:agy", id: "agy/..." }`
         // as well as provider aliases like `"antigravity"` -> `"agy"` or `"dsh"` -> `"deepseek-harness"`.
-        let alias_engine = if model_ref.provider_id == "local"
-            || model_ref.provider_id == "native-cli"
-            || model_ref.provider_id.starts_with("local:")
-            || model_ref.provider_id.starts_with("local/")
-        {
-            let slug = model_ref.id.split('/').next().map_or("", str::trim);
-            pigu_schema::session::ExternalSourceApp::from_slug(slug)
-        } else {
-            pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
-        };
-        if let Some(engine) = alias_engine {
+        if let Some(engine) = resolve_native_alias_engine(model_ref) {
             if let Some((_, binary_path)) = guard.native_binaries.get(engine.as_str()) {
                 return Ok(Arc::new(NativeCliProvider::new(
                     engine,
@@ -851,19 +832,52 @@ fn discover_local_cli_submodels(
             }
         }
         ExternalSourceApp::Codex => {
+            let mut configured_provider: Option<String> = None;
             if let Ok(raw) = std::fs::read_to_string(home_dir.join(".codex").join("config.toml")) {
+                let mut current_section: Option<String> = None;
                 for line in raw.lines() {
                     let trimmed = line.trim();
-                    if trimmed.starts_with('[') {
-                        break;
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
                     }
-                    if let Some((k, v)) = trimmed.split_once('=')
-                        && k.trim() == "model"
-                    {
+                    if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        current_section = Some(sec.trim().to_owned());
+                        continue;
+                    }
+                    if let Some((k, v)) = trimmed.split_once('=') {
+                        let key = k.trim();
                         let val = v.trim().trim_matches(['"', '\'']);
-                        if !val.is_empty() {
-                            push(val.to_owned(), val.to_owned(), default_efforts());
+                        match current_section.as_deref() {
+                            None if key == "model" && !val.is_empty() => {
+                                push(val.to_owned(), val.to_owned(), default_efforts());
+                            }
+                            None if key == "model_provider" && !val.is_empty() => {
+                                configured_provider = Some(val.to_owned());
+                            }
+                            Some("tui.model_availability_nux") => {
+                                let slug = key.trim_matches(['"', '\'']);
+                                if !slug.is_empty() {
+                                    push(slug.to_owned(), slug.to_owned(), default_efforts());
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+                }
+            }
+            if let Some(prov_id) = configured_provider.as_deref()
+                && let Some(cloud) = cloud_providers.get(prov_id)
+            {
+                for m in cloud.models.values() {
+                    let lower = m.id.to_ascii_lowercase();
+                    let is_codex_compat = (lower.starts_with("gpt-")
+                        && !lower.starts_with("gpt-image"))
+                        || lower.starts_with("codex")
+                        || lower.starts_with("o1")
+                        || lower.starts_with("o3")
+                        || lower.starts_with("o4");
+                    if is_codex_compat {
+                        push(m.id.clone(), m.name.clone(), default_efforts());
                     }
                 }
             }
@@ -965,6 +979,28 @@ fn discover_local_cli_submodels(
     out
 }
 
+fn resolve_native_alias_engine(
+    model_ref: &ModelRef,
+) -> Option<pigu_schema::session::ExternalSourceApp> {
+    if let Some(rest) = model_ref
+        .provider_id
+        .strip_prefix("local:")
+        .or_else(|| model_ref.provider_id.strip_prefix("local/"))
+        && let Some(engine) = pigu_schema::session::ExternalSourceApp::from_slug(rest)
+    {
+        return Some(engine);
+    }
+    if model_ref.provider_id == "local"
+        || model_ref.provider_id == "native-cli"
+        || model_ref.provider_id.starts_with("local:")
+        || model_ref.provider_id.starts_with("local/")
+    {
+        let slug = model_ref.id.split('/').next().map_or("", str::trim);
+        return pigu_schema::session::ExternalSourceApp::from_slug(slug);
+    }
+    pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
+}
+
 fn pick_default_model(providers: &BTreeMap<String, ProviderInfo>) -> Option<ModelRef> {
     const PRIORITY: &[&str] = &[
         "pigutoken",
@@ -1062,7 +1098,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex/config.toml"),
-            "model = \"gpt-5.6-terra\"\n[projects.\"/opt\"]\ntrust_level = \"trusted\"\n",
+            "model_provider = \"pigutoken\"\nmodel = \"gpt-5.6-terra\"\n[tui.model_availability_nux]\n\"gpt-6-sol\" = 4\n[projects.\"/opt\"]\ntrust_level = \"trusted\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -1083,9 +1119,48 @@ mod tests {
         assert_eq!(agy[0].0, "gemini-4-neon");
         assert_eq!(agy[0].2, vec!["low", "medium", "high", "xhigh"]);
 
-        let codex = discover_local_cli_submodels(home, ExternalSourceApp::Codex, &empty);
+        let mut clouds = BTreeMap::new();
+        let mut pigu_models = BTreeMap::new();
+        for mid in ["gpt-6.2-sol", "gpt-image-2"] {
+            pigu_models.insert(
+                mid.to_owned(),
+                ModelInfo {
+                    id: mid.to_owned(),
+                    provider_id: "pigutoken".to_owned(),
+                    name: mid.to_owned(),
+                    protocol: None,
+                    model_type: "chat".to_owned(),
+                    limit: ModelLimit {
+                        context: 400_000,
+                        input: None,
+                        output: 32_768,
+                    },
+                    cost: ModelCost::default(),
+                    capabilities: ModelCapabilities::default(),
+                    variants: Vec::new(),
+                    status: "active".to_owned(),
+                },
+            );
+        }
+        clouds.insert(
+            "pigutoken".to_owned(),
+            ProviderInfo {
+                id: "pigutoken".to_owned(),
+                name: "PiguToken".to_owned(),
+                source: "custom".to_owned(),
+                env: Vec::new(),
+                base_url: Some("https://pigutoken.com/v1".to_owned()),
+                available: true,
+                binary_path: None,
+                models: pigu_models,
+            },
+        );
+        let codex = discover_local_cli_submodels(home, ExternalSourceApp::Codex, &clouds);
         let codex_ids: Vec<&str> = codex.iter().map(|(id, _, _)| id.as_str()).collect();
         assert!(codex_ids.contains(&"gpt-5.6-terra"));
+        assert!(codex_ids.contains(&"gpt-6-sol"));
+        assert!(codex_ids.contains(&"gpt-6.2-sol"));
+        assert!(!codex_ids.contains(&"gpt-image-2"));
         assert!(codex_ids.contains(&"gpt-6.1-sol"));
         assert!(codex_ids.contains(&"gpt-5.4"));
 

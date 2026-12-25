@@ -177,7 +177,7 @@ impl SubagentManager {
             let list = store
                 .project_enabled_builtins
                 .entry(dir.clone())
-                .or_default();
+                .or_insert_with(|| vec!["explore".to_owned(), "general".to_owned()]);
             if input.enabled {
                 if !list.iter().any(|x| x == agent_id) {
                     list.push(agent_id.to_owned());
@@ -418,6 +418,9 @@ impl SubagentManager {
         server_override: Option<&str>,
         target_dir_override: Option<&str>,
     ) -> SwarmResult<Value> {
+        // Normalize optional string inputs so strict-schema LLMs passing `""` for omitted
+        // fields behave identically to omitting the field.
+        let existing_session_id = existing_session_id.map(str::trim).filter(|s| !s.is_empty());
         let dir = normalize_directory(Some(parent_dir));
         let store = read_subagent_store(&self.inner.config_dir, &self.inner.home_dir);
         let roles = build_role_catalog(&dir, &store, &self.inner.config_dir, &self.inner.home_dir);
@@ -490,8 +493,15 @@ impl SubagentManager {
                 .await;
         }
 
-        // Local child session execution.
-        let resolved_model = parse_model_ref_str(model_str);
+        // Local child session execution. When no role/call override is configured, inherit
+        // the parent session's active model instead of falling back to an unrelated global default.
+        let resolved_model = parse_model_ref_str(model_str).or_else(|| {
+            self.inner
+                .engine
+                .get_session(parent_session_id)
+                .ok()
+                .and_then(|parent| parent.model)
+        });
         let child_session = if let Some(sid) = existing_session_id {
             let existing = self.inner.engine.get_session(sid)?;
             if let Some(m) = &resolved_model {
@@ -984,8 +994,7 @@ fn build_role_catalog(
         let global_model = store.global.get(id).cloned();
         let project_model = project_models.and_then(|m| m.get(id)).cloned();
         let effective_model = project_model.clone().or_else(|| global_model.clone());
-        let enabled =
-            enabled_builtins.is_none_or(|list| list.is_empty() || list.iter().any(|x| x == id));
+        let enabled = enabled_builtins.is_none_or(|list| list.iter().any(|x| x == id));
         roles.push(SubagentRole {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -1178,11 +1187,18 @@ impl Tool for SubagentTool {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::InvalidInput("missing `prompt`".to_owned()))?;
-        let system = input.get("system").and_then(Value::as_str);
-        let model = input.get("model").and_then(Value::as_str);
-        let server = input.get("server").and_then(Value::as_str);
-        let target_dir = input.get("targetDirectory").and_then(Value::as_str);
-        let session_id = input.get("sessionID").and_then(Value::as_str);
+        let opt_str = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let system = opt_str("system");
+        let model = opt_str("model");
+        let server = opt_str("server");
+        let target_dir = opt_str("targetDirectory");
+        let session_id = opt_str("sessionID");
         let background = input
             .get("background")
             .and_then(Value::as_bool)
@@ -1255,7 +1271,14 @@ impl Tool for SubagentCreateTool {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ToolError::InvalidInput("missing `id`".to_owned()))?;
-        let name = input.get("name").and_then(Value::as_str);
+        let opt_str = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let name = opt_str("name");
         let description = input
             .get("description")
             .and_then(Value::as_str)
@@ -1264,17 +1287,17 @@ impl Tool for SubagentCreateTool {
             .get("system")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let model = input.get("model").and_then(Value::as_str);
+        let model = opt_str("model");
         let read_only = input
             .get("readOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let scope = match input.get("scope").and_then(Value::as_str) {
+        let scope = match opt_str("scope") {
             Some("global") => SubagentScope::Global,
             _ => SubagentScope::Project,
         };
-        let server = input.get("server").and_then(Value::as_str);
-        let target_dir = input.get("targetDirectory").and_then(Value::as_str);
+        let server = opt_str("server");
+        let target_dir = opt_str("targetDirectory");
 
         let dir = ctx.cwd.display().to_string();
         let res = self
@@ -1412,5 +1435,45 @@ mod tests {
         assert!(role.read_only);
         assert_eq!(role.effective_model.as_deref(), Some("local/codex/gpt-5.4"));
         assert_eq!(mgr.tools().len(), 3);
+
+        // Verify disabling built-in roles persists cleanly (including disabling both).
+        let after_disable_explore = mgr
+            .set_enabled(&SubagentSetEnabledInput {
+                directory: Some(workspace.display().to_string()),
+                agent_id: "explore".to_owned(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(
+            !after_disable_explore
+                .roles
+                .iter()
+                .find(|r| r.id == "explore")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            after_disable_explore
+                .roles
+                .iter()
+                .find(|r| r.id == "general")
+                .unwrap()
+                .enabled
+        );
+        let after_disable_both = mgr
+            .set_enabled(&SubagentSetEnabledInput {
+                directory: Some(workspace.display().to_string()),
+                agent_id: "general".to_owned(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(
+            !after_disable_both
+                .roles
+                .iter()
+                .find(|r| r.id == "general")
+                .unwrap()
+                .enabled
+        );
     }
 }

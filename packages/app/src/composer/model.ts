@@ -322,22 +322,22 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         type: "custom" as const,
       }))
     const baseItems = [...customItems, ...builtinItems]
-
-    if (!localEngine) return baseItems
-
     const seen = new Set(baseItems.map((item) => item.trigger))
-    const nativeItems = nativeEngineSlashItems(localEngine, locale)
-      .filter((item) => !seen.has(item.trigger))
-      .map((item) => {
-        seen.add(item.trigger)
-        return {
-          id: `native-cli.${localEngine}.${item.trigger}`,
-          trigger: item.trigger,
-          title: item.title,
-          description: item.description,
-          type: "custom" as const,
-        }
-      })
+
+    const nativeItems = localEngine
+      ? nativeEngineSlashItems(localEngine, locale)
+          .filter((item) => !seen.has(item.trigger))
+          .map((item) => {
+            seen.add(item.trigger)
+            return {
+              id: `native-cli.${localEngine}.${item.trigger}`,
+              trigger: item.trigger,
+              title: item.title,
+              description: item.description,
+              type: "custom" as const,
+            }
+          })
+      : []
 
     const skillSlashItems = skills()
       .filter((skill) => /^[a-zA-Z0-9:_-]+$/.test(skill.id) && !seen.has(skill.id))
@@ -372,7 +372,10 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const submission = createComposerSubmit({
     adapter,
     mode,
-    commands: () => data.location.command.list({ directory: sdk().directory }),
+    commands: () =>
+      slashCommands()
+        .filter((item) => item.type === "custom")
+        .map((item) => ({ name: item.trigger })),
     editor: () => editor,
     queueScroll: () => requestAnimationFrame(() => editor?.scrollIntoView({ block: "nearest" })),
     addToHistory: (value, mode) => controller.addHistory(value, mode),

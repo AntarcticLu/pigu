@@ -255,19 +255,51 @@ function args(input: GenericToolInput | undefined) {
     .slice(0, 3)
 }
 
-export function GenericTool(props: { tool: string; status?: string; hideDetails?: boolean; input?: GenericToolInput }) {
+export function GenericTool(props: {
+  tool: string
+  status?: string
+  hideDetails?: boolean
+  input?: GenericToolInput
+  output?: string
+  defaultOpen?: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  forceOpen?: boolean
+}) {
   const i18n = useI18n()
+  const output = createMemo(() => props.output?.trim() ?? "")
 
   return (
     <BasicTool
       icon="mcp"
       status={props.status}
+      hasContent={output().length > 0}
+      defaultOpen={props.defaultOpen}
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      forceOpen={props.forceOpen}
       trigger={{
         title: i18n.t("ui.basicTool.called", { tool: props.tool }),
         subtitle: label(props.input),
         args: args(props.input),
       }}
       hideDetails={props.hideDetails}
-    />
+    >
+      <Show when={output()}>
+        {(text) => (
+          <div
+            data-component="tool-output"
+            data-scrollable
+            tabIndex={0}
+            role="region"
+            aria-label={i18n.t("ui.scrollView.ariaLabel")}
+          >
+            <pre class="m-0 whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-v2-text-text-muted">
+              {text()}
+            </pre>
+          </div>
+        )}
+      </Show>
+    </BasicTool>
   )
 }

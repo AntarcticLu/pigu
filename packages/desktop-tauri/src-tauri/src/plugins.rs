@@ -43,7 +43,8 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum plugin catalog JSON size accepted from network (1 MiB).
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 /// Official built-in P3 Plugin Developer Skill embedded directly from `pigu-pty`.
-const P3_DEV_SKILL_MARKDOWN: &str = include_str!("../../../../crates/pigu-pty/src/p3_plugin_dev.md");
+const P3_DEV_SKILL_MARKDOWN: &str =
+    include_str!("../../../../crates/pigu-pty/src/p3_plugin_dev.md");
 /// Storage namespace for generic plugin installer settings (e.g. configured catalog URL).
 const PLUGIN_SETTINGS_NS: &str = "pigu.plugins";
 /// Storage key for the optional plugin catalog URL.
@@ -1914,7 +1915,9 @@ mod tests {
             let opts = SimpleFileOptions::default();
             writer.start_file("plugin.json", opts).unwrap();
             writer
-                .write_all(br#"{"id":"acme.flat","name":"Flat Zip","version":"0.2.0","entry":"gui.js"}"#)
+                .write_all(
+                    br#"{"id":"acme.flat","name":"Flat Zip","version":"0.2.0","entry":"gui.js"}"#,
+                )
                 .unwrap();
             writer.start_file("gui.js", opts).unwrap();
             writer

@@ -200,8 +200,7 @@ impl SelfUpdateManager {
         asset_name: &str,
         expected_bytes: Option<u64>,
     ) -> Result<SelfUpdateState, String> {
-        let exe_path =
-            std::env::current_exe().map_err(|e| format!("无法获取当前应用路径: {e}"))?;
+        let exe_path = std::env::current_exe().map_err(|e| format!("无法获取当前应用路径: {e}"))?;
         ensure_packaged_executable(&exe_path)?;
 
         let stage_dir = std::env::temp_dir().join(format!(
@@ -212,8 +211,7 @@ impl SelfUpdateManager {
         let archive_path = stage_dir.join(asset_name);
         let extract_dir = stage_dir.join("extracted");
 
-        std::fs::create_dir_all(&stage_dir)
-            .map_err(|e| format!("创建临时升级目录失败: {e}"))?;
+        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时升级目录失败: {e}"))?;
 
         let result: Result<SelfUpdateState, String> = async {
             let downloaded_bytes = self
@@ -422,7 +420,8 @@ fn ensure_packaged_executable(exe_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let normalized = exe_path.to_string_lossy().to_ascii_lowercase();
-        if normalized.contains(r"\target\debug\") || normalized.contains(r"\pigu-tauri-target\debug\")
+        if normalized.contains(r"\target\debug\")
+            || normalized.contains(r"\pigu-tauri-target\debug\")
         {
             return Err("开发模式不支持原地替换安装包，请在正式打包版 Pigu.exe 中使用".to_owned());
         }
@@ -574,8 +573,8 @@ async fn stage_macos_update(
         return Err("更新包结构校验失败（缺少 Contents/MacOS/Pigu）".to_owned());
     }
 
-    let target_app =
-        resolve_mac_app_bundle_path(exe_path).unwrap_or_else(|| PathBuf::from("/Applications/Pigu.app"));
+    let target_app = resolve_mac_app_bundle_path(exe_path)
+        .unwrap_or_else(|| PathBuf::from("/Applications/Pigu.app"));
     let script_path = stage_dir.join("apply-update.sh");
     std::fs::write(&script_path, build_macos_apply_script())
         .map_err(|e| format!("写入升级脚本失败: {e}"))?;
@@ -837,8 +836,11 @@ async fn stage_windows_update(
     }))
     .map_err(|e| format!("序列化升级配置失败: {e}"))?;
     std::fs::write(&config_path, cfg_json).map_err(|e| format!("写入升级配置失败: {e}"))?;
-    std::fs::write(&script_path, format!("\u{feff}{}", build_windows_apply_script()))
-        .map_err(|e| format!("写入升级脚本失败: {e}"))?;
+    std::fs::write(
+        &script_path,
+        format!("\u{feff}{}", build_windows_apply_script()),
+    )
+    .map_err(|e| format!("写入升级脚本失败: {e}"))?;
 
     let mut cmd = std::process::Command::new("powershell.exe");
     if needs_elevation {
@@ -1320,7 +1322,9 @@ mod tests {
             Some(PathBuf::from("/Applications/Pigu.app"))
         );
         assert_eq!(
-            resolve_mac_app_bundle_path(Path::new("/Users/al/Applications/Pigu.app/Contents/MacOS/Pigu")),
+            resolve_mac_app_bundle_path(Path::new(
+                "/Users/al/Applications/Pigu.app/Contents/MacOS/Pigu"
+            )),
             Some(PathBuf::from("/Users/al/Applications/Pigu.app"))
         );
         assert_eq!(
