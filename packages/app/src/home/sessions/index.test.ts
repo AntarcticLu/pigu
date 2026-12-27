@@ -79,6 +79,20 @@ describe("Home session index", () => {
     )
   })
 
+  test("continues following cursors even when the server clamps page size below HOME_V2_SESSION_PAGE_LIMIT", async () => {
+    const all = history("/repo", 600)
+    const calls: Array<{ cursor?: string }> = []
+
+    const result = await loadHomeSessionIndex(async (input) => {
+      calls.push({ cursor: input.cursor })
+      if (!input.cursor) return { data: all.slice(0, 500), cursor: { next: "500" } }
+      return { data: all.slice(500), cursor: {} }
+    })
+
+    expect(calls).toEqual([{ cursor: undefined }, { cursor: "500" }])
+    expect(ids(result)).toEqual(ids(all.slice(0, HOME_SESSION_INDEX_LIMIT + SESSION_RECENT_LIMIT)))
+  })
+
   test("drops archived sessions before they can occupy a retained slot", async () => {
     const archived = history("/repo", 200).map((item) => ({ ...item, time: { ...item.time, archived: now } }))
 

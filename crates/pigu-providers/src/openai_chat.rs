@@ -13,7 +13,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::multimodal::protocol_base_url;
+use crate::multimodal::{
+    EndpointKind, detect_endpoint_kind, model_needs_reasoning_content,
+    model_uses_max_completion_tokens, protocol_base_url, sanitize_tool_schema,
+};
 use crate::sse::{
     SseParser, next_stream_chunk, parse_retry_after_ms, parse_should_retry, stream_idle_timeout,
 };
@@ -58,7 +61,7 @@ struct PendingToolCall {
     arguments_raw: String,
 }
 
-fn build_chat_body(request: &ChatRequest) -> Value {
+fn build_chat_body(request: &ChatRequest, base_url: &str) -> Value {
     let mut messages = Vec::new();
     let system_joined = request
         .system
@@ -71,13 +74,18 @@ fn build_chat_body(request: &ChatRequest) -> Value {
         messages.push(json!({ "role": "system", "content": system_joined }));
     }
 
+    let replay_reasoning = model_needs_reasoning_content(&request.model.id);
+
     for msg in &request.messages {
         match msg {
             ChatMessage::User(parts) => {
-                let has_images = parts
-                    .iter()
-                    .any(|p| matches!(p, UserContentPart::ImageBase64 { .. }));
-                if has_images {
+                let has_media = parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        UserContentPart::ImageBase64 { .. } | UserContentPart::FileBase64 { .. }
+                    )
+                });
+                if has_media {
                     let arr = parts
                         .iter()
                         .map(|part| match part {
@@ -85,6 +93,13 @@ fn build_chat_body(request: &ChatRequest) -> Value {
                             UserContentPart::ImageBase64 { mime, data } => json!({
                                 "type": "image_url",
                                 "image_url": { "url": format!("data:{mime};base64,{data}") }
+                            }),
+                            UserContentPart::FileBase64 { mime, data, name } => json!({
+                                "type": "file",
+                                "file": {
+                                    "filename": name.as_deref().unwrap_or("attachment"),
+                                    "file_data": format!("data:{mime};base64,{data}")
+                                }
                             }),
                         })
                         .collect::<Vec<_>>();
@@ -94,7 +109,8 @@ fn build_chat_body(request: &ChatRequest) -> Value {
                         .iter()
                         .filter_map(|p| match p {
                             UserContentPart::Text(t) => Some(t.as_str()),
-                            UserContentPart::ImageBase64 { .. } => None,
+                            UserContentPart::ImageBase64 { .. }
+                            | UserContentPart::FileBase64 { .. } => None,
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -103,11 +119,21 @@ fn build_chat_body(request: &ChatRequest) -> Value {
             }
             ChatMessage::Assistant(blocks) => {
                 let mut text_parts = Vec::new();
+                let mut reasoning_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 for block in blocks {
                     match block {
                         AssistantMessageBlock::Text(t) => text_parts.push(t.as_str()),
-                        AssistantMessageBlock::Reasoning(_) => {}
+                        AssistantMessageBlock::Reasoning(r) => {
+                            if !r.is_empty() {
+                                reasoning_parts.push(r.as_str());
+                            }
+                        }
+                        AssistantMessageBlock::ReasoningNative { text, .. } => {
+                            if !text.is_empty() {
+                                reasoning_parts.push(text.as_str());
+                            }
+                        }
                         AssistantMessageBlock::ToolCall {
                             id,
                             name,
@@ -131,6 +157,12 @@ fn build_chat_body(request: &ChatRequest) -> Value {
                 let text = text_parts.join("");
                 if !text.is_empty() || tool_calls.is_empty() {
                     obj.insert("content".to_owned(), Value::String(text));
+                }
+                if replay_reasoning && !reasoning_parts.is_empty() {
+                    obj.insert(
+                        "reasoning_content".to_owned(),
+                        Value::String(reasoning_parts.join("")),
+                    );
                 }
                 if !tool_calls.is_empty() {
                     obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
@@ -162,10 +194,32 @@ fn build_chat_body(request: &ChatRequest) -> Value {
         json!({ "include_usage": true }),
     );
     if let Some(max_tokens) = request.max_tokens {
-        body.insert("max_tokens".to_owned(), Value::from(max_tokens));
+        let key = if model_uses_max_completion_tokens(&request.model.id, base_url) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body.insert(key.to_owned(), Value::from(max_tokens));
     }
     if let Some(temp) = request.temperature {
         body.insert("temperature".to_owned(), Value::from(temp));
+    }
+    if let Some(variant) = request
+        .model
+        .variant
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+    {
+        apply_chat_thinking_variant(&mut body, &request.model.id, variant);
+    }
+    if detect_endpoint_kind(Some(base_url)) == EndpointKind::OpenAiOfficial
+        && !request.session_id.is_empty()
+    {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(request.session_id.clone()),
+        );
     }
     if !request.tools.is_empty() {
         let tools = request
@@ -177,7 +231,7 @@ fn build_chat_body(request: &ChatRequest) -> Value {
                     "function": {
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters,
+                        "parameters": sanitize_tool_schema(&t.parameters, ProviderProtocol::OpenAiChat),
                     }
                 })
             })
@@ -185,6 +239,38 @@ fn build_chat_body(request: &ChatRequest) -> Value {
         body.insert("tools".to_owned(), Value::Array(tools));
     }
     Value::Object(body)
+}
+
+fn apply_chat_thinking_variant(
+    body: &mut serde_json::Map<String, Value>,
+    model_id: &str,
+    variant: &str,
+) {
+    let lower_model = model_id.to_ascii_lowercase();
+    let lower_var = variant.to_ascii_lowercase();
+    let is_deepseek_or_glm = lower_model.contains("deepseek")
+        || lower_model.contains("glm-")
+        || lower_model.contains("kimi");
+    if lower_var == "none" {
+        if is_deepseek_or_glm {
+            body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+        } else {
+            body.insert(
+                "reasoning_effort".to_owned(),
+                Value::String("none".to_owned()),
+            );
+        }
+        return;
+    }
+    if matches!(
+        lower_var.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        body.insert("reasoning_effort".to_owned(), Value::String(lower_var));
+        if is_deepseek_or_glm {
+            body.insert("thinking".to_owned(), json!({ "type": "enabled" }));
+        }
+    }
 }
 
 #[async_trait]
@@ -196,7 +282,7 @@ impl LlmProvider for OpenAiChatProvider {
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
         let url = format!("{}/chat/completions", self.base_url);
-        let body = build_chat_body(&request);
+        let body = build_chat_body(&request, &self.base_url);
 
         let mut builder = self.client.post(&url).json(&body);
         if !self.api_key.trim().is_empty() {
@@ -235,13 +321,29 @@ impl LlmProvider for OpenAiChatProvider {
             next_stream_chunk(&mut byte_stream, &cancel, &self.provider_id, idle_timeout).await?
         {
             for frame in parser.push(&bytes) {
-                if handle_chat_frame(&frame.data, &mut tool_calls, &mut finish_reason, &tx).await? {
+                if handle_chat_frame(
+                    &self.provider_id,
+                    &frame.data,
+                    &mut tool_calls,
+                    &mut finish_reason,
+                    &tx,
+                )
+                .await?
+                {
                     break;
                 }
             }
         }
         for frame in parser.finish() {
-            if handle_chat_frame(&frame.data, &mut tool_calls, &mut finish_reason, &tx).await? {
+            if handle_chat_frame(
+                &self.provider_id,
+                &frame.data,
+                &mut tool_calls,
+                &mut finish_reason,
+                &tx,
+            )
+            .await?
+            {
                 break;
             }
         }
@@ -282,6 +384,7 @@ impl LlmProvider for OpenAiChatProvider {
 }
 
 async fn handle_chat_frame(
+    provider_id: &str,
     raw_data: &str,
     tool_calls: &mut BTreeMap<usize, PendingToolCall>,
     finish_reason: &mut Option<String>,
@@ -298,7 +401,35 @@ async fn handle_chat_frame(
         return Ok(false);
     };
 
-    if let Some(usage) = val.get("usage").and_then(Value::as_object) {
+    if let Some(err_val) = val.get("error").filter(|e| !e.is_null()) {
+        let status = err_val
+            .get("status")
+            .or_else(|| err_val.get("code"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&code| (400..=599).contains(&code))
+            .unwrap_or(502);
+        let msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err_val.to_string(), ToOwned::to_owned);
+        return Err(ProviderError::HttpStatus {
+            provider_id: provider_id.to_owned(),
+            status,
+            body: msg,
+            retry_after_ms: None,
+            should_retry: None,
+        });
+    }
+
+    let usage_obj = val.get("usage").and_then(Value::as_object).or_else(|| {
+        val.get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("usage"))
+            .and_then(Value::as_object)
+    });
+    if let Some(usage) = usage_obj {
         let input = usage
             .get("prompt_tokens")
             .and_then(Value::as_u64)
@@ -316,11 +447,19 @@ async fn handle_chat_frame(
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
             .and_then(Value::as_u64)
+            .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
             .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64))
             .unwrap_or(0);
         let cache_write = usage
-            .get("prompt_cache_miss_tokens")
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
             .and_then(Value::as_u64)
+            .or_else(|| {
+                usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+            })
             .unwrap_or(0);
         let _ = tx
             .send(Ok(StreamChunk::Usage(TokenUsage {

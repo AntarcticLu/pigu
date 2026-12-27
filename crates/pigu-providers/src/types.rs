@@ -23,7 +23,7 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
-/// Content part inside a user message (text or inline image).
+/// Content part inside a user message (text, inline image, or inline binary file such as PDF/audio/video).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserContentPart {
     /// Plain UTF-8 text.
@@ -35,6 +35,15 @@ pub enum UserContentPart {
         /// Base64 payload without `data:` prefix.
         data: String,
     },
+    /// Base64-encoded non-image multimodal document/media attachment (e.g. `application/pdf`, `audio/*`, `video/*`).
+    FileBase64 {
+        /// MIME type (e.g. `"application/pdf"`, `"audio/mpeg"`).
+        mime: String,
+        /// Base64 payload without `data:` prefix.
+        data: String,
+        /// Optional filename shown to providers supporting named file inputs.
+        name: Option<String>,
+    },
 }
 
 /// Content block inside an assistant history message.
@@ -44,6 +53,14 @@ pub enum AssistantMessageBlock {
     Text(String),
     /// Reasoning/thinking summary.
     Reasoning(String),
+    /// Reasoning/thinking block carrying provider-native replay metadata (Anthropic signature /
+    /// `redacted_thinking`, Gemini `thoughtSignature`, `OpenAI` Responses `encrypted_content`).
+    ReasoningNative {
+        /// Visible reasoning/thinking summary text (may be empty for redacted blocks).
+        text: String,
+        /// Provider-owned replay metadata JSON object.
+        native: Value,
+    },
     /// Tool invocation emitted by the model.
     ToolCall {
         /// Call ID matched by subsequent [`ChatMessage::ToolResult`].
@@ -131,6 +148,9 @@ pub enum StreamChunk {
     TextDelta(String),
     /// Incremental reasoning / thinking delta.
     ReasoningDelta(String),
+    /// Provider-native replay metadata attached to the active reasoning/tool turn
+    /// (Anthropic `signature`/`redactedData`, Gemini `thoughtSignature`, Responses `encryptedContent`).
+    ReasoningMetadata(Value),
     /// Complete tool call emitted by the model.
     ToolCall {
         /// Tool call ID (`call_...`).

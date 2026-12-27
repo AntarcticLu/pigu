@@ -188,18 +188,7 @@ fn resolve_config_base_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home).join(".config"));
-    }
-    #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return Some(PathBuf::from(profile).join(".config"));
-    }
-    None
+    crate::vscode_bridge::resolve_user_home_dir().map(|home| home.join(".config"))
 }
 
 /// Checks whether an external plugin ID is available (not colliding with or nested under a built-in).

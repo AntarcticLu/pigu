@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
-use tauri::menu::Menu;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::utils::config::WindowConfig;
 use tauri::{
     DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, Rect, RunEvent, WebviewBuilder,
@@ -114,15 +114,38 @@ pub fn run(context: tauri::Context) {
             }
         })
         .setup(|app| {
-            // Preserve the standard platform Edit menu so Cmd/Ctrl+C/V/X/A/Z work seamlessly
-            // across WKWebView inputs and embedded VS Code webviews.
-            if let Ok(menu) = Menu::default(app.handle()) {
+            // Build native Pigu menu bar preserving all standard OS Edit shortcuts (`Cmd/Ctrl+C/V/X/A/Z`)
+            // across WKWebView inputs and embedded VS Code webviews, plus Pigu View/Window controls.
+            if let Ok(menu) = build_pigu_menu(app.handle()) {
+                let _ = app.set_menu(menu);
+            } else if let Ok(menu) = Menu::default(app.handle()) {
                 let _ = app.set_menu(menu);
             }
+            app.on_menu_event(|handle, event| {
+                let id = event.id().as_ref();
+                if matches!(
+                    id,
+                    "app.installCli"
+                        | "app.relaunch"
+                        | "view.reload"
+                        | "view.toggleDevTools"
+                        | "view.resetZoom"
+                        | "view.zoomIn"
+                        | "view.zoomOut"
+                        | "view.toggleFullscreen"
+                        | "window.minimize"
+                        | "window.toggleMaximize"
+                        | "window.close"
+                ) {
+                    let state = handle.state::<AppState>();
+                    rpc::handle_menu_action(handle, &state, id);
+                }
+            });
 
             let db_path = resolve_storage_db_path(app)?;
             info!(path = %db_path.display(), "opening Pigu Tauri desktop storage");
             let storage = Arc::new(DesktopStorage::open(&db_path)?);
+            let saved_bounds = rpc::load_saved_window_bounds(&storage);
             let session = ShellSessionState::load(&storage);
             let initial_zoom = session.initial_zoom();
             let ssh = SshHost::new(Arc::clone(&storage));
@@ -158,17 +181,22 @@ pub fn run(context: tauri::Context) {
                 .start_configured_servers(app.handle());
             plugins::spawn_plugin_watcher(app.handle().clone());
 
-            let width = 1360.0;
-            let height = 820.0;
+            let width = saved_bounds.as_ref().map_or(1360.0, |b| b.width);
+            let height = saved_bounds.as_ref().map_or(820.0, |b| b.height);
+            let has_saved_pos = saved_bounds
+                .as_ref()
+                .is_some_and(|b| b.x.is_some() && b.y.is_some());
 
             let mut win_config = WindowConfig {
                 label: "main-window".into(),
                 title: "Pigu".into(),
                 width,
                 height,
+                x: saved_bounds.as_ref().and_then(|b| b.x),
+                y: saved_bounds.as_ref().and_then(|b| b.y),
                 min_width: Some(420.0),
                 min_height: Some(360.0),
-                center: true,
+                center: !has_saved_pos,
                 ..WindowConfig::default()
             };
             #[cfg(target_os = "macos")]
@@ -190,6 +218,9 @@ pub fn run(context: tauri::Context) {
             }
 
             let window = WindowBuilder::from_config(app, &win_config)?.build()?;
+            if saved_bounds.as_ref().is_some_and(|b| b.maximized) {
+                let _ = window.maximize();
+            }
 
             // Always size the root webview to the window's actual post-build inner size
             // (macOS may clamp requested height to the visible screen area).
@@ -231,6 +262,12 @@ pub fn run(context: tauri::Context) {
                                 json!({ "_tag": "WindowFullscreenChanged", "fullscreen": is_full }),
                             );
                         }
+                        persist_main_window_bounds(&app_handle, &win);
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    if let Some(win) = app_handle.get_window("main-window") {
+                        persist_main_window_bounds(&app_handle, &win);
                     }
                 }
                 WindowEvent::Focused(focused) => {
@@ -269,9 +306,19 @@ pub fn run(context: tauri::Context) {
     };
 
     app.run(|handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event
+            && let Some(win) = handle.get_window("main-window")
+        {
+            if win.is_minimized().unwrap_or(false) {
+                let _ = win.unminimize();
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
         if matches!(event, RunEvent::Exit) {
             let state = handle.state::<AppState>();
-            state.audio.stop();
+            state.audio.stop_all();
             state.recording.close_all();
             state.overlay.shutdown(handle);
             state.media.shutdown(handle, &state.embeds);
@@ -286,6 +333,125 @@ pub fn run(context: tauri::Context) {
             });
         }
     });
+}
+
+fn persist_main_window_bounds(app: &tauri::AppHandle, win: &tauri::Window) {
+    if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let Ok(size) = win.inner_size() else {
+        return;
+    };
+    let logical_size = size.to_logical::<f64>(scale);
+    if logical_size.width < 420.0 || logical_size.height < 360.0 {
+        return;
+    }
+    let pos = win
+        .outer_position()
+        .ok()
+        .map(|p| p.to_logical::<f64>(scale));
+    let maximized = win.is_maximized().unwrap_or(false);
+    let state = app.state::<AppState>();
+    rpc::save_window_bounds(
+        &state.storage,
+        &rpc::SavedWindowBounds {
+            x: pos.map(|p| p.x),
+            y: pos.map(|p| p.y),
+            width: logical_size.width,
+            height: logical_size.height,
+            maximized,
+        },
+    );
+}
+
+fn build_pigu_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let install_cli = MenuItem::with_id(
+        app,
+        "app.installCli",
+        "Install Pigu CLI",
+        true,
+        None::<&str>,
+    )?;
+    let relaunch = MenuItem::with_id(app, "app.relaunch", "Relaunch Pigu", true, None::<&str>)?;
+    let reload = MenuItem::with_id(app, "view.reload", "Reload", true, Some("CmdOrCtrl+R"))?;
+    let reset_zoom = MenuItem::with_id(
+        app,
+        "view.resetZoom",
+        "Actual Size",
+        true,
+        Some("CmdOrCtrl+0"),
+    )?;
+    let zoom_in = MenuItem::with_id(app, "view.zoomIn", "Zoom In", true, Some("CmdOrCtrl+="))?;
+    let zoom_out = MenuItem::with_id(app, "view.zoomOut", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
+    let fullscreen = MenuItem::with_id(
+        app,
+        "view.toggleFullscreen",
+        "Toggle Fullscreen",
+        true,
+        None::<&str>,
+    )?;
+
+    let app_sub = Submenu::with_items(
+        app,
+        "Pigu",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("About Pigu"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &install_cli,
+            &relaunch,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let edit_sub = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let view_sub = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &reload,
+            &PredefinedMenuItem::separator(app)?,
+            &reset_zoom,
+            &zoom_in,
+            &zoom_out,
+            &PredefinedMenuItem::separator(app)?,
+            &fullscreen,
+        ],
+    )?;
+
+    let window_sub = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    Menu::with_items(app, &[&app_sub, &edit_sub, &view_sub, &window_sub])
 }
 
 fn handle_main_drag_drop(app: &tauri::AppHandle, event: &DragDropEvent) {

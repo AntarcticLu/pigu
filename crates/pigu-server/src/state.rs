@@ -3,13 +3,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pigu_core::{SessionEngine, SessionEngineConfig};
-use pigu_db::{ExternalSessionUpsert, OpenOptions, PiguDb, PiguPaths};
+use pigu_db::{EXTERNAL_PARSER_VERSION, ExternalSessionUpsert, OpenOptions, PiguDb, PiguPaths};
 use pigu_mobile::{MobileManager, MobileManagerConfig};
 use pigu_providers::ProviderRegistry;
-use pigu_pty::external::discover_external_sessions;
+use pigu_pty::external::{discover_external_sessions, refresh_single_external_session};
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
 use pigu_pty::pty::{PtyManager, TicketStore};
 use pigu_pty::skill::SkillDiscoveryConfig;
@@ -17,6 +18,8 @@ use pigu_schema::session::ExternalSyncReport;
 use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
 use pigu_tools::McpManager;
 use tracing::{info, warn};
+
+const EXTERNAL_SYNC_COOLDOWN_MS: i64 = 15_000;
 
 /// Configuration used to initialize [`PiguServerState`].
 #[derive(Debug, Clone)]
@@ -99,6 +102,8 @@ struct PiguServerInner {
     tickets: TicketStore,
     memory: MemoryStore,
     skill_config: SkillDiscoveryConfig,
+    external_sync_in_flight: Arc<AtomicBool>,
+    last_external_sync_ms: Arc<AtomicI64>,
 }
 
 impl PiguServerState {
@@ -127,6 +132,8 @@ impl PiguServerState {
                 tickets: TicketStore::new(),
                 memory,
                 skill_config,
+                external_sync_in_flight: Arc::new(AtomicBool::new(false)),
+                last_external_sync_ms: Arc::new(AtomicI64::new(0)),
             }),
         }
     }
@@ -134,8 +141,125 @@ impl PiguServerState {
     /// Creates full standalone server state backed by `db` and auto-loaded providers + MCP manager.
     #[must_use]
     pub fn with_db(config: PiguServerConfig, db: PiguDb) -> Self {
-        let providers = ProviderRegistry::load(&config.home_dir, &config.config_dir);
-        Self::with_engine_parts(config, db, providers, McpManager::new(), false)
+        Self::with_db_options(config, db, false)
+    }
+
+    /// Creates full standalone server state backed by `db` with configurable headless auto-approval.
+    #[must_use]
+    pub fn with_db_options(
+        config: PiguServerConfig,
+        db: PiguDb,
+        auto_approve_permissions: bool,
+    ) -> Self {
+        let creds = extract_active_db_credentials(&db);
+        let providers =
+            ProviderRegistry::load_with_credentials(&config.home_dir, &config.config_dir, &creds);
+        let mcp = McpManager::new();
+        let state = Self::with_engine_parts(
+            config.clone(),
+            db,
+            providers,
+            mcp.clone(),
+            auto_approve_permissions,
+        );
+        // Hydrate configured MCP servers and starter cloud/CLI model catalogs asynchronously
+        // so server startup stays non-blocking while discovering live models and tools.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let home_dir = config.home_dir.clone();
+            let config_dir = config.config_dir.clone();
+            let default_dir = config.default_directory.clone();
+            let engine_opt = state.engine().cloned();
+            let state_for_models = state.clone();
+            tokio::spawn(async move {
+                let to_connect = mcp
+                    .load_from_config_dirs(&home_dir, &config_dir, Some(&default_dir))
+                    .await;
+                let dir_str = default_dir.display().to_string();
+                for name in to_connect {
+                    let mcp_clone = mcp.clone();
+                    let engine_clone = engine_opt.clone();
+                    let dir_clone = dir_str.clone();
+                    tokio::spawn(async move {
+                        let _ = mcp_clone.connect(&name).await;
+                        if let Some(eng) = engine_clone {
+                            let payload = serde_json::json!({
+                                "server": name,
+                                "name": name,
+                                "action": "connected",
+                            });
+                            eng.bus().publish(
+                                pigu_schema::event::event_types::MCP_STATUS_CHANGED,
+                                Some(&dir_clone),
+                                payload.clone(),
+                            );
+                            eng.bus().publish(
+                                pigu_schema::event::event_types::MCP_RESOURCES_CHANGED,
+                                Some(&dir_clone),
+                                payload,
+                            );
+                        }
+                    });
+                }
+            });
+
+            // Background provider model hydration for env / DB / cc-switch API keys that only have
+            // starter fallback models, plus initial Antigravity model cache seeding.
+            let hydrate_home = config.home_dir;
+            let hydrate_cfg = config.config_dir;
+            let hydrate_dir = config.default_directory.display().to_string();
+            tokio::spawn(async move {
+                let Some(eng) = state_for_models.engine() else {
+                    return;
+                };
+                let registry = eng.providers().clone();
+                let http = registry.http_client().clone();
+                let mut any_expanded = false;
+                for ep in registry.cloud_endpoints_snapshot() {
+                    if ep.api_key.trim().is_empty() {
+                        continue;
+                    }
+                    let model_count = registry
+                        .get_provider(&ep.provider_id)
+                        .map_or(0, |p| p.models.len());
+                    if model_count <= 6 {
+                        let discovered =
+                            pigu_providers::fetch_remote_models(&http, &ep.base_url, &ep.api_key)
+                                .await;
+                        if registry.merge_discovered_models(
+                            &ep.provider_id,
+                            &hydrate_cfg,
+                            &discovered,
+                        ) {
+                            any_expanded = true;
+                        }
+                    }
+                }
+                let agy_cache_exists = hydrate_home
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("pigu-models-cache.json")
+                    .is_file()
+                    || hydrate_home
+                        .join(".gemini")
+                        .join("antigravity-cli")
+                        .join("pigu-models-cache.json")
+                        .is_file();
+                if !agy_cache_exists
+                    && pigu_providers::refresh_agy_models_cache(&hydrate_home).await
+                {
+                    state_for_models.reload_providers(Some(&hydrate_dir));
+                    any_expanded = true;
+                }
+                if any_expanded {
+                    eng.bus().publish(
+                        pigu_schema::event::event_types::CREDENTIAL_UPDATED,
+                        Some(&hydrate_dir),
+                        serde_json::json!({}),
+                    );
+                }
+            });
+        }
+        state
     }
 
     /// Creates full standalone server state with explicitly supplied `providers` and `mcp` (ideal for tests).
@@ -211,6 +335,8 @@ impl PiguServerState {
                 tickets: TicketStore::new(),
                 memory,
                 skill_config,
+                external_sync_in_flight: Arc::new(AtomicBool::new(false)),
+                last_external_sync_ms: Arc::new(AtomicI64::new(0)),
             }),
         }
     }
@@ -291,29 +417,167 @@ impl PiguServerState {
         &self.inner.skill_config
     }
 
-    /// Spawns a background scan syncing local Antigravity / Codex / Claude / DSH / Pi sessions into `pigu.db`.
+    /// Hot-reloads the live [`ProviderRegistry`] from disk, env, and active SQLite credentials,
+    /// then emits `config.updated`, `provider.updated`, and `model.updated` SSE events with a valid location.
+    pub fn reload_providers(&self, directory: Option<&str>) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        let creds = self
+            .db()
+            .map(extract_active_db_credentials)
+            .unwrap_or_default();
+        engine.providers().reload_with_credentials(
+            &self.inner.config.home_dir,
+            &self.inner.config.config_dir,
+            &creds,
+        );
+        let default_dir = self.inner.config.default_directory.display().to_string();
+        let loc = directory
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_dir.as_str());
+        engine.bus().publish(
+            pigu_schema::event::event_types::CONFIG_UPDATED,
+            Some(loc),
+            serde_json::json!({}),
+        );
+        engine.bus().publish(
+            pigu_schema::event::event_types::PROVIDER_UPDATED,
+            Some(loc),
+            serde_json::json!({}),
+        );
+        engine.bus().publish(
+            pigu_schema::event::event_types::MODEL_UPDATED,
+            Some(loc),
+            serde_json::json!({}),
+        );
+    }
+
+    /// Spawns a background scan syncing local external CLI sessions into `pigu.db`.
     pub fn spawn_startup_external_sync(&self) {
+        self.spawn_external_sync_task(true);
+    }
+
+    /// Triggers a non-blocking background external session sync at most once per cooldown interval
+    /// (called from `GET /api/session` so sidebar polling stays live without blocking HTTP latency).
+    pub fn maybe_trigger_background_external_sync(&self) {
+        let now = now_epoch_ms();
+        let last = self.inner.last_external_sync_ms.load(Ordering::Relaxed);
+        if last > 0 && now.saturating_sub(last) < EXTERNAL_SYNC_COOLDOWN_MS {
+            return;
+        }
+        self.spawn_external_sync_task(false);
+    }
+
+    fn spawn_external_sync_task(&self, is_startup: bool) {
+        let Some(db) = self.inner.db.clone() else {
+            return;
+        };
+        if self
+            .inner
+            .external_sync_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let home_dir = self.inner.config.home_dir.clone();
+        let legacy_db = PiguPaths::resolve().legacy_db_path;
+        let in_flight = Arc::clone(&self.inner.external_sync_in_flight);
+        let last_sync = Arc::clone(&self.inner.last_external_sync_ms);
+
+        tokio::task::spawn_blocking(move || {
+            let outcome = run_external_sync_and_repair(&db, &home_dir, legacy_db.as_deref());
+            last_sync.store(now_epoch_ms(), Ordering::SeqCst);
+            in_flight.store(false, Ordering::SeqCst);
+            match outcome {
+                Ok(report) => {
+                    if is_startup || report.upserted > 0 {
+                        info!(
+                            startup = is_startup,
+                            discovered = report.discovered,
+                            upserted = report.upserted,
+                            skipped = report.skipped,
+                            duration_ms = report.duration_ms,
+                            "external session sync completed"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(startup = is_startup, error = %err, "external session sync failed");
+                }
+            }
+        });
+    }
+
+    /// On-demand single-session backfill/refresh before `GET /api/session/{id}/message` returns.
+    ///
+    /// Fast no-op for native sessions and already-fresh external sessions; heals empty/1-message
+    /// stubs, upgrades older `parserVersion` rows, and picks up newly appended external CLI turns.
+    pub async fn refresh_external_session_on_demand(&self, session_id: &str) {
+        if !session_id.starts_with("ses_ext_") {
+            return;
+        }
         let Some(db) = self.inner.db.clone() else {
             return;
         };
         let home_dir = self.inner.config.home_dir.clone();
-        let legacy_db = PiguPaths::resolve().legacy_db_path;
-        tokio::task::spawn_blocking(move || {
-            match run_external_sync_and_repair(&db, &home_dir, legacy_db.as_deref()) {
-                Ok(report) => {
-                    info!(
-                        discovered = report.discovered,
-                        upserted = report.upserted,
-                        skipped = report.skipped,
-                        duration_ms = report.duration_ms,
-                        "startup external session sync completed"
+        let sid = session_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(Some(target)) = db.get_external_session_refresh_target(&sid) else {
+                return;
+            };
+            if target.native_detached {
+                return;
+            }
+            let path_obj = Path::new(&target.file_path);
+            let file_is_summary_or_missing = target.file_path.is_empty()
+                || !path_obj.is_file()
+                || path_obj.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("json")
+                        || ext.eq_ignore_ascii_case("db")
+                        || ext.eq_ignore_ascii_case("sqlite")
+                });
+            let file_changed =
+                if !file_is_summary_or_missing && let Ok(meta) = std::fs::metadata(path_obj) {
+                    let cur_size = meta.len();
+                    let cur_mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                    cur_size != target.synced_file_size || cur_mtime != target.synced_mtime_ms
+                } else {
+                    false
+                };
+
+            let needs_refresh = target.message_count <= 1
+                || target.parser_version < EXTERNAL_PARSER_VERSION
+                || file_is_summary_or_missing
+                || file_changed;
+            if !needs_refresh {
+                return;
+            }
+
+            if let Some(summary) = refresh_single_external_session(
+                &home_dir,
+                target.source,
+                &target.external_id,
+                &target.file_path,
+                &target.directory,
+                target.title.as_deref(),
+            ) {
+                let payload = ExternalSessionUpsert::from_summary(&summary);
+                if let Err(err) = db.upsert_external_session(&payload) {
+                    warn!(
+                        session_id = %sid,
+                        error = %err,
+                        "on-demand external session refresh failed to upsert"
                     );
                 }
-                Err(err) => {
-                    warn!(error = %err, "startup external session sync failed");
-                }
             }
-        });
+        })
+        .await;
     }
 
     /// Cleanly terminates all active native PTY processes synchronously.
@@ -334,13 +598,27 @@ impl PiguServerState {
 }
 
 /// Discovers local external CLI sessions, skips Pigu-owned child rollouts, upserts canonical
-/// metadata + messages into `db`, and heals any rows previously damaged by `v1.2.0`.
+/// metadata + messages into `db`, cleans Windows `\\?\` verbatim paths, and heals any rows
+/// previously damaged by `v1.2.0`.
 pub fn run_external_sync_and_repair(
     db: &PiguDb,
     home_dir: &Path,
     legacy_db_path: Option<&Path>,
 ) -> pigu_pty::HostResult<ExternalSyncReport> {
     let started = Instant::now();
+    match db.repair_windows_verbatim_paths() {
+        Ok(repaired) if repaired > 0 => {
+            info!(
+                repaired,
+                "cleaned Windows verbatim path prefixes in pigu.db"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "Windows verbatim path cleanup encountered an error");
+        }
+    }
+
     let discovered = discover_external_sessions(home_dir)?;
     let (owned_ids, owned_paths) = db.list_owned_external_child_refs().unwrap_or_default();
 
@@ -359,7 +637,16 @@ pub fn run_external_sync_and_repair(
         let payload = ExternalSessionUpsert::from_summary(summary);
         match db.upsert_external_session(&payload) {
             Ok(true) => upserted += 1,
-            Ok(false) | Err(_) => skipped += 1,
+            Ok(false) => skipped += 1,
+            Err(err) => {
+                warn!(
+                    session_id = %summary.id,
+                    source = %summary.source.as_str(),
+                    error = %err,
+                    "failed to upsert discovered external session"
+                );
+                skipped += 1;
+            }
         }
     }
 
@@ -388,4 +675,46 @@ pub fn run_external_sync_and_repair(
         skipped,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+fn extract_active_db_credentials(db: &PiguDb) -> Vec<(String, String, Option<String>)> {
+    let Ok(rows) = db.list_credentials() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (cred, active) in rows {
+        if !active {
+            continue;
+        }
+        let Some(integration_id) = cred.integration_id.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cred.value) {
+            let key = parsed
+                .get("key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let base_url = parsed
+                .get("metadata")
+                .and_then(|m| m.get("baseURL").or_else(|| m.get("baseUrl")))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if !key.is_empty() {
+                out.push((integration_id, key, base_url));
+            }
+        } else if !cred.value.trim().is_empty() {
+            out.push((integration_id, cred.value.trim().to_owned(), None));
+        }
+    }
+    out
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }

@@ -33,9 +33,82 @@ pub struct ResolvedFile {
     pub mtime: Option<SystemTime>,
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `\\?\UNC\`, `//?/`, `//?/UNC/`).
+#[must_use]
+pub fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    }
+    if let Some(unc) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        return format!("//{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("//?/") {
+        return rest.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Strips Windows extended-length verbatim prefixes from a [`PathBuf`].
+#[must_use]
+pub fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
+        PathBuf::from(strip_windows_verbatim_str(&raw))
+    } else {
+        path
+    }
+}
+
+/// Canonicalizes `path` and strips any Windows verbatim `\\?\` prefix so paths remain compatible
+/// with Git, shells, project hashing, and cross-platform UI comparisons.
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim_path)
+}
+
+/// Resolves the active user's home directory safely across Unix and Windows (`USERPROFILE` first
+/// on Windows so Git Bash / MSYS POSIX `HOME` values do not break native path operations).
+#[must_use]
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(strip_windows_verbatim_path(PathBuf::from(profile)));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(strip_windows_verbatim_path(PathBuf::from(combined)));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() || !p.to_string_lossy().starts_with('/'))
+            .map(strip_windows_verbatim_path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+}
+
 /// Validates that `location_dir` exists and is a readable directory, returning its canonical path.
 pub fn resolve_location_root(location_dir: &Path) -> HostResult<PathBuf> {
-    let real = std::fs::canonicalize(location_dir).map_err(|_| HostError::LocationNotFound {
+    let real = canonicalize_clean(location_dir).map_err(|_| HostError::LocationNotFound {
         directory: location_dir.display().to_string(),
     })?;
     let meta = std::fs::metadata(&real).map_err(|_| HostError::LocationNotFound {
@@ -64,7 +137,7 @@ pub fn resolve_confined_file(location_dir: &Path, relative_path: &str) -> HostRe
         });
     }
 
-    let real = std::fs::canonicalize(&candidate).map_err(|_| HostError::NotFound {
+    let real = canonicalize_clean(&candidate).map_err(|_| HostError::NotFound {
         path: relative_path.to_owned(),
     })?;
     if !real.starts_with(&root) {
@@ -391,9 +464,8 @@ fn path_to_slash_string(path: &Path) -> String {
 }
 
 fn is_home_directory(path: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .and_then(|h| std::fs::canonicalize(h).ok())
+    resolve_user_home_dir()
+        .and_then(|h| canonicalize_clean(&h).ok())
         .is_some_and(|home| home == path)
 }
 

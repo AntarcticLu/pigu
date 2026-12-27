@@ -52,6 +52,12 @@ pub mod event_types {
     pub const SESSION_DELETED: &str = "session.deleted";
     /// Emitted when a session is forked from a parent session.
     pub const SESSION_FORKED: &str = "session.forked";
+    /// Emitted when a session moves to a different workspace directory.
+    pub const SESSION_MOVED: &str = "session.moved";
+    /// Emitted when a direct session shell command starts executing.
+    pub const SESSION_SHELL_STARTED: &str = "session.shell.started";
+    /// Emitted when a direct session shell command completes.
+    pub const SESSION_SHELL_ENDED: &str = "session.shell.ended";
     /// Emitted when a reversible rollback boundary is staged on a session.
     pub const SESSION_REVERT_STAGED: &str = "session.revert.staged";
     /// Emitted when a staged session revert is cleared (redo).
@@ -128,8 +134,22 @@ pub mod event_types {
     pub const FORM_REPLIED: &str = "form.replied";
     /// Emitted when an interactive form/question is cancelled.
     pub const FORM_CANCELLED: &str = "form.cancelled";
-    /// Emitted when MCP server registry/connection status changes.
+    /// Emitted when MCP server registry/connection status changes (legacy Pigu event).
     pub const MCP_UPDATED: &str = "mcp.updated";
+    /// Emitted when MCP server connection status changes (canonical `OpenCode` client event).
+    pub const MCP_STATUS_CHANGED: &str = "mcp.status.changed";
+    /// Emitted when MCP resources/templates change (canonical `OpenCode` client event).
+    pub const MCP_RESOURCES_CHANGED: &str = "mcp.resources.changed";
+    /// Emitted when a location reloads and shuts down prior services.
+    pub const LOCATION_SHUTDOWN: &str = "location.shutdown";
+    /// Emitted when project metadata or worktrees change.
+    pub const PROJECT_UPDATED: &str = "project.updated";
+    /// Emitted when Visual Markdown memory items change.
+    pub const MEMORY_CHANGED: &str = "rpc.opencode.memory.changed";
+    /// Emitted when `/goal` plugin state changes.
+    pub const GOAL_CHANGED: &str = "rpc.opencode.goal.changed";
+    /// Emitted when Sandbox preview artifacts change.
+    pub const SANDBOX_CHANGED: &str = "rpc.opencode.sandbox.changed";
     /// Emitted when a Swarm/Team snapshot changes (members, board messages, tasks, worktrees).
     /// Matches `Rpc.define({ id: "opencode.swarm" })` event wire format (`rpc.<id>.<event>`).
     pub const SWARM_CHANGED: &str = "rpc.opencode.swarm.changed";
@@ -150,4 +170,12 @@ pub mod event_types {
     pub const MODEL_UPDATED: &str = "model.updated";
     /// Emitted when plugin catalog updates.
     pub const PLUGIN_UPDATED: &str = "plugin.updated";
+    /// Emitted when a dynamic agent is registered or removed.
+    pub const AGENT_UPDATED: &str = "agent.updated";
+    /// Emitted when an SDK callback tool is registered or unregistered.
+    pub const SDK_TOOL_UPDATED: &str = "sdk.tool.updated";
+    /// Emitted when the model invokes a registered SDK callback tool and awaits a reply.
+    pub const SDK_TOOL_REQUESTED: &str = "sdk.tool.requested";
+    /// Emitted when a pending SDK callback tool invocation receives its reply.
+    pub const SDK_TOOL_REPLIED: &str = "sdk.tool.replied";
 }

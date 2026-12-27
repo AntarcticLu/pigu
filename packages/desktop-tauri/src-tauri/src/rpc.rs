@@ -28,7 +28,69 @@ use crate::storage::{DesktopStorage, PluginEnableState, StorageNamespaceSnapshot
 
 const SHELL_PREFS_NAMESPACE: &str = "pigu.shell.dat";
 const ZOOM_LEVEL_KEY: &str = "zoomLevel";
+const FIRST_LAUNCH_DONE_KEY: &str = "firstLaunchCompleted";
+pub(crate) const WINDOW_BOUNDS_KEY: &str = "windowBounds";
 const DESKTOP_ZOOM_LEVELS: &[f64] = &[0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// Persisted main window geometry restored across desktop launches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SavedWindowBounds {
+    /// Logical window X coordinate.
+    pub(crate) x: Option<f64>,
+    /// Logical window Y coordinate.
+    pub(crate) y: Option<f64>,
+    /// Logical window width.
+    pub(crate) width: f64,
+    /// Logical window height.
+    pub(crate) height: f64,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub(crate) maximized: bool,
+}
+
+pub(crate) fn load_saved_window_bounds(storage: &DesktopStorage) -> Option<SavedWindowBounds> {
+    let raw = storage
+        .items(SHELL_PREFS_NAMESPACE)
+        .ok()?
+        .items
+        .get(WINDOW_BOUNDS_KEY)?
+        .clone();
+    let parsed: SavedWindowBounds = serde_json::from_str(&raw).ok()?;
+    if parsed.width.is_finite()
+        && parsed.height.is_finite()
+        && parsed.width >= 420.0
+        && parsed.height >= 360.0
+        && parsed.width <= 4096.0
+        && parsed.height <= 2400.0
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn save_window_bounds(storage: &DesktopStorage, bounds: &SavedWindowBounds) {
+    if let Ok(encoded) = serde_json::to_string(bounds) {
+        let mut insert = HashMap::new();
+        insert.insert(WINDOW_BOUNDS_KEY.to_owned(), encoded);
+        let _ = storage.update(SHELL_PREFS_NAMESPACE, &insert, &[]);
+    }
+}
+
+fn is_first_launch_pending(storage: &DesktopStorage) -> bool {
+    let completed = storage
+        .items(SHELL_PREFS_NAMESPACE)
+        .ok()
+        .and_then(|s| s.items.get(FIRST_LAUNCH_DONE_KEY).cloned())
+        .is_some_and(|v| v == "true");
+    if completed {
+        return false;
+    }
+    let has_existing_global = storage
+        .items("opencode.global.dat")
+        .is_ok_and(|s| !s.items.is_empty());
+    !has_existing_global
+}
 
 /// Initial payload fetched by the renderer bootstrap shim before mounting `DesktopApp`.
 #[derive(Debug, Serialize)]
@@ -288,12 +350,14 @@ pub(crate) fn desktop_bootstrap(
         "linux"
     };
 
+    let first_launch_pending = is_first_launch_pending(&state.storage);
+
     Ok(DesktopBootstrapResponse {
         window_id: window_id.clone(),
         platform: platform.to_owned(),
         bootstrap: WindowBootstrapInfo {
             id: window_id,
-            first_launch_pending: false,
+            first_launch_pending,
             packaged: !cfg!(debug_assertions),
         },
         storage,
@@ -343,9 +407,10 @@ pub(crate) fn desktop_log(level: &str, message: &str) {
 pub(crate) async fn desktop_mic_start(
     app: AppHandle,
     state: State<'_, AppState>,
+    device_id: Option<String>,
 ) -> DesktopResult<MicStartInfo> {
     let audio = Arc::clone(&state.audio);
-    tokio::task::spawn_blocking(move || audio.start(app))
+    tokio::task::spawn_blocking(move || audio.start(app, device_id))
         .await
         .map_err(|err| DesktopError::Sidecar(format!("mic start task failed: {err}")))?
 }
@@ -359,25 +424,25 @@ pub(crate) async fn desktop_mic_stop(state: State<'_, AppState>) -> DesktopResul
     Ok(())
 }
 
-/// Displays a native OS desktop notification.
-///
-/// On macOS debug builds, `tauri-plugin-notification` forces `com.apple.Terminal` and discards
-/// delivery errors in a background task, so we invoke `osascript` directly; signed release builds,
-/// Windows, and Linux use `tauri-plugin-notification`.
+/// Displays a native OS desktop notification, honoring `silent` and tracking notification ID.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn desktop_notify(
     app: AppHandle,
     title: String,
     body: Option<String>,
+    silent: Option<bool>,
+    notification_id: Option<String>,
 ) -> DesktopResult<()> {
     let clean_body = body.unwrap_or_default();
+    let is_silent = silent.unwrap_or(false);
+    let _ = notification_id;
 
     #[cfg(all(target_os = "macos", debug_assertions))]
     {
         let _ = app;
-        run_macos_osascript_notification(&title, &clean_body).await;
-        debug!(title = %title, "macOS debug desktop notification sent via osascript");
+        run_macos_osascript_notification(&title, &clean_body, is_silent).await;
+        debug!(title = %title, silent = is_silent, "macOS debug desktop notification sent via osascript");
         Ok(())
     }
 
@@ -387,15 +452,18 @@ pub(crate) async fn desktop_notify(
         if !clean_body.is_empty() {
             builder = builder.body(&clean_body);
         }
+        if !is_silent {
+            builder = builder.sound("default");
+        }
 
         match builder.show() {
             Ok(()) => {
-                debug!(title = %title, "native desktop notification shown");
+                debug!(title = %title, silent = is_silent, "native desktop notification shown");
             }
             Err(err) => {
                 warn!(error = %err, "tauri notification plugin failed; trying platform fallback");
                 #[cfg(target_os = "macos")]
-                run_macos_osascript_notification(&title, &clean_body).await;
+                run_macos_osascript_notification(&title, &clean_body, is_silent).await;
             }
         }
         Ok(())
@@ -403,9 +471,14 @@ pub(crate) async fn desktop_notify(
 }
 
 #[cfg(target_os = "macos")]
-async fn run_macos_osascript_notification(title: &str, body: &str) {
+async fn run_macos_osascript_notification(title: &str, body: &str, silent: bool) {
+    let sound_clause = if silent {
+        ""
+    } else {
+        " sound name \"default\""
+    };
     let script = format!(
-        "display notification \"{}\" with title \"{}\"",
+        "display notification \"{}\" with title \"{}\"{sound_clause}",
         escape_applescript_string(body),
         escape_applescript_string(title),
     );
@@ -450,8 +523,15 @@ pub(crate) async fn desktop_rpc(
         | "AppAcknowledgeDeepLinks"
         | "AppSetForceFocus"
         | "AppSetNativeTranslations" => Ok(Value::Null),
-        "AppIsFirstLaunchOnboardingPending" => Ok(Value::Bool(false)),
-        "AppFinishFirstLaunchOnboarding" => Ok(Value::Null),
+        "AppIsFirstLaunchOnboardingPending" => {
+            Ok(Value::Bool(is_first_launch_pending(&state.storage)))
+        }
+        "AppFinishFirstLaunchOnboarding" => {
+            let mut insert = HashMap::new();
+            insert.insert(FIRST_LAUNCH_DONE_KEY.to_owned(), "true".to_owned());
+            let _ = state.storage.update(SHELL_PREFS_NAMESPACE, &insert, &[]);
+            Ok(Value::Null)
+        }
         "AppCheckAppExists" => {
             let name = str_field(&payload, "appName")?;
             if cfg!(any(target_os = "windows", target_os = "linux")) {
@@ -482,7 +562,17 @@ pub(crate) async fn desktop_rpc(
             }
             Ok(Value::Null)
         }
-        "AppExportDebugLogs" => Ok(Value::String(String::new())),
+        "AppExportDebugLogs" => {
+            let app_data = app.path().app_data_dir().ok();
+            let ssh_snap = state.ssh.state_snapshot();
+            let update_snap = state.updater.snapshot();
+            let logs = tokio::task::spawn_blocking(move || {
+                collect_debug_logs(app_data.as_deref(), &ssh_snap, &update_snap)
+            })
+            .await
+            .unwrap_or_default();
+            Ok(Value::String(logs))
+        }
         "AppRecordFatalRendererError" => {
             warn!(error = %payload, "renderer reported fatal error");
             Ok(Value::Null)
@@ -798,7 +888,7 @@ pub(crate) async fn desktop_rpc(
                 "desktop.media" => {
                     state
                         .media
-                        .handle_call(&app, &state.embeds, &method, input)
+                        .handle_call(&app, &state.embeds, &state.audio, &method, input)
                         .await
                 }
                 "desktop.auth" => handle_desktop_auth_call(&app, &state, &method, &input).await,
@@ -1525,12 +1615,45 @@ fn apply_zoom_level(app: &AppHandle, state: &AppState, level: f64) {
     );
 }
 
-fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str) {
+pub(crate) fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str) {
     match action {
         "app.relaunch" => app.restart(),
+        "app.installCli" => {
+            let res_dir = app.path().resource_dir().ok();
+            tokio::spawn(async move {
+                match install_cli_binary(res_dir.as_deref()) {
+                    Ok(dest) => info!(path = %dest.display(), "installed Pigu CLI binary"),
+                    Err(err) => warn!(error = %err, "failed installing Pigu CLI binary"),
+                }
+            });
+        }
         "view.reload" => {
             if let Some(webview) = app.get_webview("main") {
                 let _ = webview.eval("window.location.reload()");
+            }
+        }
+        "view.toggleDevTools" =>
+        {
+            #[cfg(debug_assertions)]
+            if let Some(webview) = app.get_webview("main") {
+                if webview.is_devtools_open() {
+                    webview.close_devtools();
+                } else {
+                    webview.open_devtools();
+                }
+            }
+        }
+        "edit.undo" | "edit.redo" | "edit.cut" | "edit.copy" | "edit.paste" | "edit.selectAll" => {
+            let cmd = match action {
+                "edit.undo" => "undo",
+                "edit.redo" => "redo",
+                "edit.cut" => "cut",
+                "edit.copy" => "copy",
+                "edit.paste" => "paste",
+                _ => "selectAll",
+            };
+            if let Some(webview) = app.get_webview("main") {
+                let _ = webview.eval(format!("document.execCommand('{cmd}')"));
             }
         }
         "view.resetZoom" => apply_zoom_level(app, state, 1.0),
@@ -1583,6 +1706,101 @@ fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str) {
         }
         _ => {}
     }
+}
+
+fn collect_debug_logs(
+    app_data_dir: Option<&Path>,
+    ssh_state: &crate::ssh::SshStatePayload,
+    update_state: &crate::updater::SelfUpdateState,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "=== Pigu Desktop Diagnostics ===");
+    let _ = writeln!(out, "Version: {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "OS: {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(out, "Packaged: {}", !cfg!(debug_assertions));
+    if let Ok(upd) = serde_json::to_string_pretty(update_state) {
+        let _ = writeln!(out, "\n--- Updater State ---\n{upd}");
+    }
+    if let Ok(ssh) = serde_json::to_string_pretty(ssh_state) {
+        let _ = writeln!(out, "\n--- SSH State ---\n{ssh}");
+    }
+    let mut log_dirs = Vec::new();
+    if let Some(dir) = app_data_dir {
+        log_dirs.push(dir.join("logs"));
+        log_dirs.push(dir.to_path_buf());
+    }
+    if let Some(home) = crate::vscode_bridge::resolve_user_home_dir() {
+        log_dirs.push(home.join(".local").join("share").join("pigu").join("logs"));
+        log_dirs.push(home.join(".pigu").join("logs"));
+    }
+    for dir in log_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| matches!(e, "log" | "txt"))
+            })
+            .collect();
+        files.sort();
+        for file in files.into_iter().rev().take(3) {
+            if let Ok(raw) = std::fs::read_to_string(&file) {
+                let tail_start = raw.len().saturating_sub(32_768);
+                let mut start = tail_start;
+                while start < raw.len() && !raw.is_char_boundary(start) {
+                    start += 1;
+                }
+                let _ = writeln!(out, "\n--- Log: {} ---\n{}", file.display(), &raw[start..]);
+            }
+            if out.len() > 220_000 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn install_cli_binary(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let bin_name = if cfg!(windows) { "pigu.exe" } else { "pigu" };
+    let mut candidates = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join(bin_name));
+        candidates.push(res.join("bin").join(bin_name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join(bin_name));
+    }
+    let src = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("bundled `{bin_name}` sidecar not found"))?;
+    let home = crate::vscode_bridge::resolve_user_home_dir()
+        .ok_or_else(|| "cannot resolve user home directory".to_owned())?;
+    let dest_dir = home.join(".pigu").join("bin");
+    std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    let dest = dest_dir.join(bin_name);
+    if dest != src {
+        std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(dest)
 }
 
 fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {

@@ -52,7 +52,7 @@ pub struct GitWorktreeEntry {
 /// Walks up from `dir` looking for a `.git` marker, returning the repository root if found.
 #[must_use]
 pub fn find_git_root(dir: &Path) -> Option<PathBuf> {
-    let mut current = std::fs::canonicalize(dir).ok()?;
+    let mut current = crate::fs::canonicalize_clean(dir).ok()?;
     loop {
         if current.join(".git").exists() {
             return Some(current);
@@ -301,7 +301,7 @@ pub fn worktree_list(repo_dir: &Path) -> HostResult<Vec<GitWorktreeEntry>> {
                 continue;
             }
             let path = PathBuf::from(trimmed);
-            let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+            let canonical = crate::fs::canonicalize_clean(&path).unwrap_or(path);
             let is_main = entries.is_empty();
             entries.push(GitWorktreeEntry {
                 directory: canonical,
@@ -331,7 +331,8 @@ pub fn worktree_create(
             force_required: false,
         });
     }
-    let canonical = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let canonical =
+        crate::fs::canonicalize_clean(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
 
     if let Some(cmd_str) = startup_command.map(str::trim).filter(|s| !s.is_empty()) {
         let mut cmd = if cfg!(windows) {

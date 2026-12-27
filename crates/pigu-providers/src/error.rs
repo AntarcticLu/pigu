@@ -92,6 +92,9 @@ impl ProviderError {
                 if *status == 429 && is_non_retryable_billing_limit(body) {
                     return false;
                 }
+                if *status == 503 && is_non_retryable_model_unavailable(body) {
+                    return false;
+                }
                 *status == 408 || *status == 429 || (500..=599).contains(status)
             }
             Self::Parse(msg) => {
@@ -204,6 +207,13 @@ fn is_non_retryable_billing_limit(body: &str) -> bool {
         || lower.contains("billing_hard_limit_reached")
         || lower.contains("credit balance is too low")
         || lower.contains("account is out of credits")
+}
+
+fn is_non_retryable_model_unavailable(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("model_not_found")
+        || lower.contains("no available channel")
+        || body.contains("无可用渠道")
 }
 
 fn apply_jitter_ms(base_ms: u64, attempt: u32) -> u64 {

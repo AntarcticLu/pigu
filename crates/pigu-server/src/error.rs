@@ -51,6 +51,19 @@ impl ApiError {
         )
     }
 
+    /// Convenience 404 resource-not-found error.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        let msg = message.into();
+        Self::new(
+            StatusCode::NOT_FOUND,
+            ApiErrorBody::FileNotFoundError {
+                path: msg.clone(),
+                message: msg,
+            },
+        )
+    }
+
     /// Convenience 404 `ProjectNotFoundError`.
     #[must_use]
     pub fn project_not_found(project_id: impl Into<String>) -> Self {
@@ -256,6 +269,22 @@ impl From<CoreError> for ApiError {
                 ApiErrorBody::FormNotFoundError {
                     message: format!("Form not found: {id}"),
                     id,
+                },
+            ),
+            CoreError::SdkToolNotFound(name) => Self::new(
+                StatusCode::NOT_FOUND,
+                ApiErrorBody::RpcError {
+                    kind: "sdk.tool_not_found".into(),
+                    message: format!("SDK tool not found: {name}"),
+                    data: None,
+                },
+            ),
+            CoreError::SdkToolCallNotFound(call_id) => Self::new(
+                StatusCode::NOT_FOUND,
+                ApiErrorBody::RpcError {
+                    kind: "sdk.tool_call_not_found".into(),
+                    message: format!("SDK tool call not found: {call_id}"),
+                    data: None,
                 },
             ),
             CoreError::Conflict { resource, message } => Self::new(

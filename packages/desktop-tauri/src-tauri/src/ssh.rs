@@ -2129,10 +2129,8 @@ async fn load_or_download_release_archive(
     version: &str,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let cache_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map(|h| h.join(".pigu").join("cache"));
+    let cache_dir =
+        crate::vscode_bridge::resolve_user_home_dir().map(|h| h.join(".pigu").join("cache"));
     let cache_file = cache_dir
         .as_ref()
         .map(|d| d.join(format!("pigu-v{version}-{platform}.tar.gz")));
@@ -2144,20 +2142,27 @@ async fn load_or_download_release_archive(
         return Ok(bytes);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .user_agent("Pigu-SSH-Sync")
-        .build()
-        .map_err(|e| format!("failed creating HTTP client: {e}"))?;
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("failed downloading {url}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("failed downloading {url}: HTTP {}", resp.status()));
-    }
+    let proxy = crate::updater::detect_system_http_proxy().await;
+    let dl_timeout = Duration::from_secs(180);
+    let resp = if let Some(proxy_url) = proxy.as_deref()
+        && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), dl_timeout)
+        && let Ok(r) = proxied.get(url).send().await
+        && r.status().is_success()
+    {
+        r
+    } else {
+        let direct = crate::updater::build_http_client(None, dl_timeout)
+            .ok_or_else(|| "failed creating direct HTTP client".to_owned())?;
+        let r = direct
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("failed downloading {url}: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("failed downloading {url}: HTTP {}", r.status()));
+        }
+        r
+    };
     let bytes = resp
         .bytes()
         .await
@@ -2537,19 +2542,23 @@ async fn probe_health_version(http: &SshHttp) -> Option<String> {
 }
 
 async fn probe_latest_github_release() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("Pigu-SSH-UpdateCheck")
-        .build()
-        .ok()?;
-    let resp = client
-        .head("https://github.com/AntarcticLu/pigu/releases/latest")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
+    let proxy = crate::updater::detect_system_http_proxy().await;
+    let timeout = Duration::from_secs(6);
+    let url = "https://github.com/AntarcticLu/pigu/releases/latest";
+    let resp = if let Some(proxy_url) = proxy.as_deref()
+        && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), timeout)
+        && let Ok(r) = proxied.head(url).send().await
+        && r.status().is_success()
+    {
+        r
+    } else {
+        let direct = crate::updater::build_http_client(None, timeout)?;
+        let r = direct.head(url).send().await.ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        r
+    };
     let final_url = resp.url().as_str();
     let (_, tag_tail) = final_url.rsplit_once("/releases/tag/")?;
     let tag = tag_tail.split(['/', '?', '#']).next().unwrap_or_default();

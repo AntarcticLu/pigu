@@ -35,8 +35,8 @@ use crate::remote::{
 };
 use crate::store::{
     DraftWorker, MAX_AUTO_WAKE_CHAIN, MAX_BOARD_MESSAGES, MAX_TOOL_HISTORY, StoredMember,
-    StoredSwarm, format_model_ref, normalize_directory, now_millis, parse_model_ref_str,
-    read_draft_store, read_swarm, write_draft_store, write_swarm,
+    StoredSwarm, delete_swarm, format_model_ref, normalize_directory, now_millis,
+    parse_model_ref_str, read_draft_store, read_swarm, write_draft_store, write_swarm,
 };
 use crate::worktree::{
     create_worktree, diff_worktree, inspect_worktree, is_git_repo_with_head, merge_worktree,
@@ -60,10 +60,12 @@ struct SwarmInner {
 }
 
 impl SwarmManager {
-    /// Creates a new [`SwarmManager`] backed by `engine`, `remotes`, and `data_dir`.
+    /// Creates a new [`SwarmManager`] backed by `engine`, `remotes`, and `data_dir`, subscribing
+    /// to live [`SessionEngine`] bus events for real-time status, tool cards, leader board sync,
+    /// and root-session deletion cleanup.
     #[must_use]
     pub fn new(engine: SessionEngine, remotes: RemoteServerRegistry, data_dir: PathBuf) -> Self {
-        Self {
+        let mgr = Self {
             inner: Arc::new(SwarmInner {
                 engine,
                 remotes,
@@ -71,7 +73,329 @@ impl SwarmManager {
                 swarms: Mutex::new(BTreeMap::new()),
                 session_index: Mutex::new(BTreeMap::new()),
             }),
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let listener = mgr.clone();
+            tokio::spawn(async move {
+                listener.run_event_loop().await;
+            });
         }
+        mgr
+    }
+
+    async fn run_event_loop(self) {
+        let mut rx = self.inner.engine.bus().subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(envelope) => {
+                    self.handle_bus_event(&envelope.event_type, &envelope.data)
+                        .await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    async fn handle_bus_event(&self, event_type: &str, data: &Value) {
+        let session_id = data
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("id").and_then(Value::as_str))
+            .unwrap_or_default();
+        if session_id.is_empty() {
+            return;
+        }
+
+        if event_type == event_types::SESSION_DELETED {
+            self.cleanup_deleted_session(session_id).await;
+            return;
+        }
+
+        let Some((swarm_id, member_name)) = self.lookup_indexed_member(session_id).await else {
+            return;
+        };
+
+        match event_type {
+            event_types::SESSION_EXECUTION_STARTED => {
+                let mut wake_user_prompt: Option<String> = None;
+                if let Ok(mut swarm) = self.ensure_swarm(&swarm_id, "").await {
+                    let now = now_millis();
+                    let mut is_leader = false;
+                    if let Some(m) = swarm.members.iter_mut().find(|m| m.name == member_name)
+                        && m.status != SwarmMemberStatus::Killed
+                    {
+                        is_leader = m.role == SwarmMemberRole::Leader;
+                        m.status = SwarmMemberStatus::Working;
+                        m.updated_at = now;
+                    }
+                    // If user prompted the leader directly via chat composer, mirror the prompt onto
+                    // the Swarm board and wake any explicitly `@mentioned` workers.
+                    if is_leader
+                        && let Some((msg_time, user_text)) = self.latest_local_user_text(session_id)
+                    {
+                        let last_user_board = swarm
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.from == "user")
+                            .map(|m| (m.created_at, m.text.as_str()));
+                        let is_new = match last_user_board {
+                            Some((ts, txt)) => {
+                                msg_time > ts.saturating_add(250) && txt != user_text
+                            }
+                            None => true,
+                        };
+                        if is_new {
+                            let known_names: Vec<String> = swarm
+                                .members
+                                .iter()
+                                .filter(|m| m.status != SwarmMemberStatus::Killed)
+                                .map(|m| m.name.clone())
+                                .collect();
+                            let mentions = extract_mentions(&user_text, &known_names);
+                            let worker_mentioned = mentions.iter().any(|m| {
+                                m != LEADER_NAME && (m == "all" || known_names.contains(m))
+                            });
+                            if worker_mentioned {
+                                wake_user_prompt = Some(user_text);
+                            } else {
+                                swarm.messages.push(SwarmBoardMessage {
+                                    id: format!(
+                                        "bmsg_{}",
+                                        &Uuid::new_v4().simple().to_string()[..12]
+                                    ),
+                                    swarm_id: swarm.swarm_id.clone(),
+                                    from: "user".to_owned(),
+                                    mentions,
+                                    text: user_text,
+                                    kind: SwarmMessageKind::Chat,
+                                    created_at: now,
+                                });
+                                if swarm.messages.len() > MAX_BOARD_MESSAGES {
+                                    let excess = swarm.messages.len() - MAX_BOARD_MESSAGES;
+                                    swarm.messages.drain(..excess);
+                                }
+                                swarm.auto_wake_chain_count = 0;
+                            }
+                        }
+                    }
+                    swarm.updated_at = now;
+                    let _ = self.save_and_notify(&swarm).await;
+                }
+                if let Some(prompt_text) = wake_user_prompt {
+                    let _ = self
+                        .post_internal(&swarm_id, "user", &prompt_text, SwarmMessageKind::Chat)
+                        .await;
+                }
+            }
+            event_types::SESSION_EXECUTION_SUCCEEDED
+            | event_types::SESSION_EXECUTION_FAILED
+            | event_types::SESSION_EXECUTION_INTERRUPTED => {
+                let mut leader_mention_post: Option<String> = None;
+                if let Ok(mut swarm) = self.ensure_swarm(&swarm_id, "").await {
+                    let now = now_millis();
+                    let mut is_leader = false;
+                    if let Some(m) = swarm.members.iter_mut().find(|m| m.name == member_name)
+                        && m.status != SwarmMemberStatus::Killed
+                    {
+                        is_leader = m.role == SwarmMemberRole::Leader;
+                        m.status = if event_type == event_types::SESSION_EXECUTION_FAILED {
+                            SwarmMemberStatus::Error
+                        } else if is_leader {
+                            SwarmMemberStatus::Idle
+                        } else {
+                            SwarmMemberStatus::Waiting
+                        };
+                        if event_type == event_types::SESSION_EXECUTION_FAILED {
+                            m.last_error = data
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                        } else {
+                            m.last_error = None;
+                        }
+                        m.updated_at = now;
+                    }
+                    if is_leader
+                        && event_type == event_types::SESSION_EXECUTION_SUCCEEDED
+                        && let Some((msg_time, reply_text)) =
+                            self.latest_local_assistant_text(session_id)
+                    {
+                        let already_posted = swarm.messages.iter().any(|m| {
+                            m.from == LEADER_NAME
+                                && (m.created_at >= msg_time || m.text.trim() == reply_text.trim())
+                        });
+                        if !already_posted {
+                            let known_names: Vec<String> = swarm
+                                .members
+                                .iter()
+                                .filter(|m| {
+                                    m.status != SwarmMemberStatus::Killed && m.name != LEADER_NAME
+                                })
+                                .map(|m| m.name.clone())
+                                .collect();
+                            let mentions = extract_mentions(&reply_text, &known_names);
+                            if !mentions.is_empty() {
+                                leader_mention_post = Some(reply_text);
+                            }
+                        }
+                    }
+                    self.refresh_worktree_stats(&mut swarm).await;
+                    swarm.updated_at = now;
+                    let _ = self.save_and_notify(&swarm).await;
+                }
+                if let Some(reply_text) = leader_mention_post {
+                    let _ = self
+                        .post_internal(&swarm_id, LEADER_NAME, &reply_text, SwarmMessageKind::Chat)
+                        .await;
+                }
+            }
+            event_types::SESSION_TOOL_CALLED
+            | event_types::SESSION_TOOL_SUCCESS
+            | event_types::SESSION_TOOL_FAILED => {
+                let tool_id = data.get("id").and_then(Value::as_str).unwrap_or_default();
+                if tool_id.is_empty() {
+                    return;
+                }
+                if let Ok(mut swarm) = self.ensure_swarm(&swarm_id, "").await {
+                    let now = now_millis();
+                    if let Some(member) = swarm.members.iter_mut().find(|m| m.name == member_name) {
+                        let status = match event_type {
+                            event_types::SESSION_TOOL_CALLED => SwarmToolStatus::Running,
+                            event_types::SESSION_TOOL_SUCCESS => SwarmToolStatus::Completed,
+                            _ => SwarmToolStatus::Error,
+                        };
+                        let tool_name = data
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let summary = data
+                            .pointer("/input/path")
+                            .or_else(|| data.pointer("/input/command"))
+                            .or_else(|| data.pointer("/input/action"))
+                            .or_else(|| data.pointer("/error/message"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.chars().take(80).collect::<String>());
+                        if let Some(existing) = member.tools.iter_mut().find(|t| t.id == tool_id) {
+                            existing.status = status;
+                            if let Some(s) = summary {
+                                existing.summary = Some(s);
+                            }
+                            existing.updated_at = now;
+                        } else {
+                            member.tools.insert(
+                                0,
+                                SwarmToolActivity {
+                                    id: tool_id.to_owned(),
+                                    name: tool_name.unwrap_or_else(|| "tool".to_owned()),
+                                    status,
+                                    summary,
+                                    updated_at: now,
+                                },
+                            );
+                            member.tools.truncate(MAX_TOOL_HISTORY);
+                        }
+                        member.updated_at = now;
+                        let snap = swarm.to_snapshot();
+                        {
+                            let mut cache = self.inner.swarms.lock().await;
+                            cache.insert(swarm.swarm_id.clone(), swarm);
+                        }
+                        self.emit_changed(&snap);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn lookup_indexed_member(&self, session_id: &str) -> Option<(String, String)> {
+        {
+            let idx = self.inner.session_index.lock().await;
+            if let Some(hit) = idx.get(session_id) {
+                return Some(hit.clone());
+            }
+        }
+        if let Some(loaded) = read_swarm(&self.inner.data_dir, session_id) {
+            self.index_and_cache(&loaded).await;
+            let idx = self.inner.session_index.lock().await;
+            return idx.get(session_id).cloned();
+        }
+        None
+    }
+
+    fn latest_local_user_text(&self, session_id: &str) -> Option<(i64, String)> {
+        let (messages, _) = self
+            .inner
+            .engine
+            .list_messages(session_id, 10, 0, true)
+            .ok()?;
+        for msg in messages {
+            if let SessionMessage::User { text, time, .. } = msg
+                && !text.trim().is_empty()
+            {
+                return Some((time.created, text.trim().to_owned()));
+            }
+        }
+        None
+    }
+
+    fn latest_local_assistant_text(&self, session_id: &str) -> Option<(i64, String)> {
+        let (messages, _) = self
+            .inner
+            .engine
+            .list_messages(session_id, 10, 0, true)
+            .ok()?;
+        for msg in messages {
+            if let SessionMessage::Assistant { content, time, .. } = msg {
+                let text = content
+                    .iter()
+                    .filter_map(|p| match p {
+                        AssistantContent::Text { text, .. } if !text.trim().is_empty() => {
+                            Some(text.trim())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !text.is_empty() {
+                    return Some((time.created, text));
+                }
+            }
+        }
+        None
+    }
+
+    async fn cleanup_deleted_session(&self, session_id: &str) {
+        let swarm_opt = {
+            let mut cache = self.inner.swarms.lock().await;
+            cache.remove(session_id)
+        }
+        .or_else(|| read_swarm(&self.inner.data_dir, session_id));
+        let Some(swarm) = swarm_opt else {
+            return;
+        };
+        let base_dir = PathBuf::from(&swarm.directory);
+        let mut idx = self.inner.session_index.lock().await;
+        idx.remove(session_id);
+        for member in &swarm.members {
+            idx.remove(&member.session_id);
+        }
+        drop(idx);
+
+        for member in &swarm.members {
+            if member.role == SwarmMemberRole::Leader {
+                continue;
+            }
+            if let Some(wt) = &member.worktree {
+                remove_worktree(&base_dir, Path::new(&wt.directory), wt.branch.as_deref()).await;
+            }
+            if member.target.is_none() && !member.session_id.is_empty() {
+                let _ = self.inner.engine.remove_session(&member.session_id).await;
+            }
+        }
+        delete_swarm(&self.inner.data_dir, &swarm.swarm_id);
     }
 
     /// Returns the 3 Swarm tools (`swarm_manage`, `swarm_post`, `swarm_task`) for `ToolRegistry`.
@@ -107,9 +431,14 @@ impl SwarmManager {
             .await
             .unwrap_or_else(|| sid.to_owned());
         let mut swarm = self.ensure_swarm(&swarm_id, &dir).await?;
+        let before = swarm.to_snapshot();
         self.refresh_worktree_stats(&mut swarm).await;
-        self.save_and_notify(&swarm).await?;
-        Ok(swarm.to_snapshot())
+        let after = swarm.to_snapshot();
+        if before != after {
+            swarm.updated_at = now_millis();
+            self.save_and_notify(&swarm).await?;
+        }
+        Ok(after)
     }
 
     /// Adds a worker to either a live Swarm (creating its local/worktree or cross-SSH session)
@@ -466,8 +795,57 @@ impl SwarmManager {
             .await
             .unwrap_or_else(|| sid.to_owned());
         let mut swarm = self.ensure_swarm(&swarm_id, &dir).await?;
+        let base_dir = PathBuf::from(&swarm.directory);
+        let git_ok = swarm.git_available;
         if let Some(member) = swarm.members.iter_mut().find(|m| m.name == name) {
-            member.workspace = input.workspace;
+            if member.target.is_some() {
+                member.workspace = SwarmWorkspaceMode::Inherit;
+            } else {
+                match input.workspace {
+                    SwarmWorkspaceMode::Worktree if git_ok => {
+                        if member.worktree.is_none() {
+                            let created = create_worktree(
+                                &base_dir,
+                                &self.inner.data_dir,
+                                &swarm.swarm_id,
+                                &name,
+                            )
+                            .await?;
+                            let wt_dir = created.directory.clone();
+                            member.worktree_base_commit = Some(created.base_commit);
+                            member.worktree = Some(SwarmWorktreeStats {
+                                directory: created.directory,
+                                branch: Some(created.branch),
+                                changed_files: 0,
+                                files: Vec::new(),
+                                merged: None,
+                            });
+                            if !member.session_id.is_empty() {
+                                let _ = self.inner.engine.move_session(&member.session_id, &wt_dir);
+                            }
+                        }
+                        member.workspace = SwarmWorkspaceMode::Worktree;
+                    }
+                    _ => {
+                        if let Some(wt) = member.worktree.take() {
+                            remove_worktree(
+                                &base_dir,
+                                Path::new(&wt.directory),
+                                wt.branch.as_deref(),
+                            )
+                            .await;
+                            member.worktree_base_commit = None;
+                            if !member.session_id.is_empty() {
+                                let _ = self
+                                    .inner
+                                    .engine
+                                    .move_session(&member.session_id, &swarm.directory);
+                            }
+                        }
+                        member.workspace = SwarmWorkspaceMode::Inherit;
+                    }
+                }
+            }
             member.updated_at = now_millis();
         }
         swarm.updated_at = now_millis();
@@ -1951,6 +2329,8 @@ mod tests {
                 capabilities: ModelCapabilities::default(),
                 variants: Vec::new(),
                 status: "active".into(),
+                base_url: None,
+                modality: None,
             },
         );
         providers.register_override(

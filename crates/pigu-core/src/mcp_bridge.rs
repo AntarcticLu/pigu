@@ -143,7 +143,7 @@ pub fn should_expose_tool_to_bridge(
     tool_name.starts_with("vscode_")
         || tool_name.starts_with("sandbox_")
         || tool_name.starts_with("browser_")
-        || tool_name.starts_with("mcp__")
+        || tool_name.starts_with("mcp_")
 }
 
 async fn handle_mcp_get() -> StatusCode {
@@ -264,7 +264,12 @@ async fn handle_single_jsonrpc(
             let mcp_tools: Vec<Value> = defs
                 .into_iter()
                 .filter(|d| {
-                    should_expose_tool_to_bridge(&d.name, lease.enable_subagent, lease.enable_swarm)
+                    tools.is_sdk_tool(&d.name)
+                        || should_expose_tool_to_bridge(
+                            &d.name,
+                            lease.enable_subagent,
+                            lease.enable_swarm,
+                        )
                 })
                 .map(|d| {
                     json!({
@@ -293,7 +298,13 @@ async fn handle_single_jsonrpc(
                     "error": { "code": -32602, "message": "Missing tool name in tools/call" }
                 }));
             }
-            if !should_expose_tool_to_bridge(tool_name, lease.enable_subagent, lease.enable_swarm) {
+            if !tools.is_sdk_tool(tool_name)
+                && !should_expose_tool_to_bridge(
+                    tool_name,
+                    lease.enable_subagent,
+                    lease.enable_swarm,
+                )
+            {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,

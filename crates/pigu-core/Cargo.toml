@@ -10,13 +10,16 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 globset = { workspace = true }
+hex = { workspace = true }
 pigu-db = { workspace = true }
 pigu-providers = { workspace = true }
 pigu-pty = { workspace = true }
 pigu-schema = { workspace = true }
 pigu-tools = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

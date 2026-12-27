@@ -40,6 +40,9 @@ impl Tool for GlobTool {
         let pattern = req_str(&input, "pattern")?.to_owned();
         let base_dir =
             opt_str(&input, "path").map_or_else(|| ctx.cwd.clone(), |p| ctx.resolve_path(p));
+        let display = base_dir.display().to_string();
+        ctx.require_permission("glob", vec![display.clone()], vec![display], None)
+            .await?;
 
         let matcher = Glob::new(&pattern)
             .map_err(|e| ToolError::InvalidInput(format!("invalid glob `{pattern}`: {e}")))?
@@ -124,6 +127,9 @@ impl Tool for GrepTool {
         let pattern = req_str(&input, "pattern")?.to_owned();
         let base_dir =
             opt_str(&input, "path").map_or_else(|| ctx.cwd.clone(), |p| ctx.resolve_path(p));
+        let display = base_dir.display().to_string();
+        ctx.require_permission("grep", vec![display.clone()], vec![display], None)
+            .await?;
         let case_insensitive = input
             .get("case_insensitive")
             .and_then(Value::as_bool)

@@ -209,13 +209,16 @@ pub fn format_vscode_context(state: &Value, workspace_dir: &str) -> String {
     lines.join("\n")
 }
 
-fn ensure_top_level_allowed(ctx: &ToolContext) -> ToolResult<PathBuf> {
+async fn ensure_top_level_allowed(ctx: &ToolContext) -> ToolResult<PathBuf> {
     if !ctx.is_top_level_session {
         return Err(ToolError::PermissionDenied(
             "VS Code UI tools are only available in top-level sessions, not in SubAgent or Team Worker sessions."
                 .to_owned(),
         ));
     }
+    let dir = ctx.cwd.display().to_string();
+    ctx.require_permission("vscode", vec![dir.clone()], vec![dir], None)
+        .await?;
     Ok(default_bridge_config_path(&ctx.home_dir))
 }
 
@@ -255,7 +258,7 @@ impl Tool for VsCodeGetStateTool {
     }
 
     async fn execute(&self, _input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let dir = ctx.cwd.display().to_string();
         if let Ok(result) = call_vscode_rpc(
             &ctx.http_client,
@@ -310,7 +313,7 @@ impl Tool for VsCodeOpenFileTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let target = ctx.resolve_path(req_str(&input, "path")?);
         let mut cmd = serde_json::Map::new();
         cmd.insert("type".to_owned(), Value::String("openFile".to_owned()));
@@ -371,7 +374,7 @@ impl Tool for VsCodeOpenDiffTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let target = ctx.resolve_path(req_str(&input, "path")?);
         let mut cmd = serde_json::Map::new();
         cmd.insert("type".to_owned(), Value::String("openDiff".to_owned()));
@@ -431,7 +434,7 @@ impl Tool for VsCodeSetSidebarTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let visible = input
             .get("visible")
             .and_then(Value::as_bool)
@@ -491,7 +494,7 @@ impl Tool for VsCodeSetTerminalTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let visible = input
             .get("visible")
             .and_then(Value::as_bool)
@@ -545,7 +548,7 @@ impl Tool for VsCodeRunInTerminalTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
-        let cfg_path = ensure_top_level_allowed(ctx)?;
+        let cfg_path = ensure_top_level_allowed(ctx).await?;
         let command = req_str(&input, "command")?.trim().to_owned();
         if contains_unsafe_terminal_control_chars(&command) {
             return Err(ToolError::InvalidInput(

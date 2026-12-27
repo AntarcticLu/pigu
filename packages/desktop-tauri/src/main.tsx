@@ -328,7 +328,23 @@ function installMicrophoneBridge() {
   const existingDevices = navigator.mediaDevices
   const originalGetUserMedia = existingDevices?.getUserMedia?.bind(existingDevices)
 
-  const createNativeMicStream = async (): Promise<MediaStream> => {
+  const extractConstraintDeviceId = (audio: MediaStreamConstraints["audio"]): string | undefined => {
+    if (!audio || typeof audio !== "object") return undefined
+    const raw = audio.deviceId
+    if (typeof raw === "string") return raw.trim() || undefined
+    if (Array.isArray(raw)) return typeof raw[0] === "string" ? raw[0].trim() || undefined : undefined
+    if (raw && typeof raw === "object") {
+      const exact = raw.exact
+      if (typeof exact === "string" && exact.trim()) return exact.trim()
+      if (Array.isArray(exact) && typeof exact[0] === "string" && exact[0].trim()) return exact[0].trim()
+      const ideal = raw.ideal
+      if (typeof ideal === "string" && ideal.trim()) return ideal.trim()
+      if (Array.isArray(ideal) && typeof ideal[0] === "string" && ideal[0].trim()) return ideal[0].trim()
+    }
+    return undefined
+  }
+
+  const createNativeMicStream = async (deviceId?: string): Promise<MediaStream> => {
     const queue: Float32Array[] = []
     let stopped = false
 
@@ -346,7 +362,10 @@ function installMicrophoneBridge() {
       reportRendererDiagnostic("warn", `native microphone error: ${event.payload?.message ?? "unknown"}`)
     })
 
-    const info = await invoke<MicStartResponse>("desktop_mic_start").catch((error: unknown) => {
+    const info = await invoke<MicStartResponse>(
+      "desktop_mic_start",
+      deviceId ? { deviceId } : {},
+    ).catch((error: unknown) => {
       stopped = true
       unlistenChunk()
       unlistenError()
@@ -435,7 +454,7 @@ function installMicrophoneBridge() {
       )
     }
 
-    return createNativeMicStream()
+    return createNativeMicStream(extractConstraintDeviceId(constraints?.audio))
   }
 
   const target = existingDevices ?? ({} as MediaDevices)
@@ -458,6 +477,9 @@ function installMicrophoneBridge() {
   })
 }
 
+const activeNotifications = new Map<string, TauriNotification>()
+let nextNotificationSeq = 0
+
 class TauriNotification extends EventTarget {
   static readonly permission: NotificationPermission = "granted"
 
@@ -465,6 +487,7 @@ class TauriNotification extends EventTarget {
     return Promise.resolve("granted")
   }
 
+  readonly id: string
   readonly title: string
   readonly body: string
   readonly icon: string
@@ -476,21 +499,33 @@ class TauriNotification extends EventTarget {
 
   constructor(title: string, options?: NotificationOptions) {
     super()
+    this.id = `notif_${Date.now()}_${++nextNotificationSeq}`
     this.title = title
     this.body = options?.body ?? ""
     this.icon = options?.icon ?? ""
     this.silent = options?.silent ?? false
+    activeNotifications.set(this.id, this)
+    window.setTimeout(() => {
+      activeNotifications.delete(this.id)
+    }, 5 * 60 * 1000)
 
-    void invoke("desktop_notify", { title, body: this.body || null })
+    void invoke("desktop_notify", {
+      title,
+      body: this.body || null,
+      silent: this.silent,
+      notificationId: this.id,
+    })
       .then(() => {
         this.onshow?.call(this as unknown as Notification, new Event("show"))
       })
       .catch(() => {
+        activeNotifications.delete(this.id)
         this.onerror?.call(this as unknown as Notification, new Event("error"))
       })
   }
 
   close() {
+    activeNotifications.delete(this.id)
     this.onclose?.call(this as unknown as Notification, new Event("close"))
   }
 }
@@ -500,6 +535,14 @@ function installNotificationBridge() {
     configurable: true,
     writable: true,
     value: TauriNotification,
+  })
+  void listen<{ readonly id?: string }>("pigu-notification-click", (event) => {
+    const id = event.payload?.id
+    const target = id ? activeNotifications.get(id) : Array.from(activeNotifications.values()).at(-1)
+    if (!target) return
+    activeNotifications.delete(target.id)
+    target.onclick?.call(target as unknown as Notification, new Event("click"))
+    target.dispatchEvent(new Event("click"))
   })
 }
 

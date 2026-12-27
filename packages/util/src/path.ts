@@ -47,9 +47,17 @@ const trimTrailingSlashes = (value: string) => {
 
 const isWindowsPath = (value: string) => value[1] === ":" || value.startsWith("\\\\")
 
+const stripWindowsVerbatimPrefix = (value: string) => {
+  if (/^\\\\\?\\unc\\/i.test(value)) return `\\\\${value.slice(8)}`
+  if (/^\/\/\?\/unc\//i.test(value)) return `//${value.slice(8)}`
+  if (value.startsWith("\\\\?\\") || value.startsWith("//?/")) return value.slice(4)
+  return value
+}
+
 /** A comparable form of a directory path: forward slashes for Windows paths, no trailing slash except on roots. */
 export function comparablePath(path: string) {
-  const value = isWindowsPath(path) ? path.replaceAll("\\", "/") : path
+  const clean = stripWindowsVerbatimPrefix(path)
+  const value = isWindowsPath(clean) ? clean.replaceAll("\\", "/") : clean
   const trimmed = trimTrailingSlashes(value)
   if (!trimmed && value.startsWith("/")) return "/"
   if (isDrive(trimmed)) return `${trimmed}/`

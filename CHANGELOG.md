@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.7 (2026-12-27)
+
+### 🚀 多语言零依赖 Agent Harness SDK（TS / Python / Java）、API 与订阅全自动扫描及纯 Rust 内核全量回归清零
+
+- **🧩 零依赖多语言 Agent Harness SDK 与零端口 `pigu rpc`**：
+  - 纯 Rust 内核新增开放 SDK 协议层：动态 Agent 增删查（`/api/agent`）、外部回调工具注册与实时 SSE / JSON-RPC 执行桥接（`/api/sdk/tool`）、OpenAPI 3.1 文档（`/api/openapi.json`）、单轮/多轮无头 CLI（`pigu run --json --session`）及零端口全双工 stdio JSON-RPC 2.0 引擎（`pigu rpc`）。
+  - 同步提供三套零第三方依赖官方 SDK：**TypeScript**（`packages/pigu-sdk`）、**Python 3.9+**（`sdks/python`）、**Java 17+**（`sdks/java`），完整暴露 `agents`、`tools` 回调、`sessions`（流式 / 问答 / fork / revert / compact / generate）、`memory`、`skills`、`mcp`、`swarm`、`subagent`、`permissions`、`forms`、`fs`、`vcs`、`mobile`、`websearch` 等全套 Harness 原语。
+- **🌐 API / 订阅双通道模型扫描、系统代理自适应与 9 大原生引擎对齐**：
+  - 新增跨平台系统代理自动感知（环境变量、macOS `scutil --proxy`、Windows 注册表 `Internet Settings`，15s 动态缓存 + loopback / `NO_PROXY` 绕过 + 代理异常直连回退），并为全部 9 大原生 CLI 子进程自动注入系统代理与登录 Shell 完整 `PATH`（解决桌面 GUI 环境下找不到自定义 Node/npm 目录中 `codex`/`claude` 的问题）。
+  - 全面升级 API 与订阅模型发现：新增无 `/v1` 中转站 `/v1/models` 探测、只读识别本机 `~/.codex/auth.json` / `~/.claude/settings*.json` / `~/.gemini/.env`、动态补齐 Codex（`CODEX_HOME`、`profiles`、`model_migrations`、`models_cache.json` 含思考档位）及 Claude / Antigravity / Pi / DSH / Cursor / OpenCode / Grok / WorkBuddy 模型与思考深度显示，修复部分机器不显示思考程度或新配置 API 扫描不到模型的问题。
+  - 增强中转站与协议兼容性：OpenAI Responses 遇未认证组织 `reasoning.summary` 400 报错时自动去 summary 保留 effort 重试；非官方中转站不支持 `/responses`（404/405/501）时自动回退 `/chat/completions`；HTTP 503 无可用渠道/模型不存在快速失败避免无效重试。
+- **🛠️ 纯 Rust 内核、Tauri 桌面壳与 Windows 兼容性全量还清**：
+  - 修复 Windows 外部会话路径规范化（`\\?\` 前缀、盘符大小写与分隔符统一）及会话扫描截断问题，彻底解决 Windows 端历史会话不全或仅显示单句的问题。
+  - 补齐并实测打通全部迁移回归能力：内联 `data:` 附件落盘为 `media:<sha256>`、`@file` 磁盘读取、多轮对话与文件撤回（`revert/stage+commit`）、`/btw`（`generate`）、`/skill` 挂载、`/move` 会话迁移、MCP 资源模板查询、WebSearch 供应商路由、移动端五平台（飞书 / 钉钉 / 企微 / QQ / 微信）交互闭环及桌面音视频/录屏/P3 插件稳定性。
+
+---
+
 ## v1.2.6 (2026-12-25)
 
 ### 🤖 修复 Antigravity / Claude 流式回复丢失，补齐厂商原生 `/compact` 与 9 大引擎统一斜杠命令路由

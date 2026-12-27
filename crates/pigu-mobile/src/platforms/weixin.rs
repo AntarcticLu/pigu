@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::error::{MobileError, MobileResult};
 use crate::platforms::{
-    ConnectorStatusCell, InboundMessage, InboundTx, MobileCard, OutboundSink, split_text_chunks,
+    ConnectorStatusCell, InboundAudio, InboundFile, InboundMessage, InboundTx, MobileCard,
+    OutboundSink, guess_mime_from_name, split_text_chunks,
 };
 use crate::qr::WEIXIN_DEFAULT_BASE_URL;
 
@@ -327,6 +328,8 @@ pub fn spawn_weixin_connector(
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     let mut text_parts = Vec::new();
+                    let mut audio_attachments = Vec::new();
+                    let mut file_attachments = Vec::new();
                     if let Some(items) = msg.get("item_list").and_then(Value::as_array) {
                         for item in items {
                             if let Some(t) = item
@@ -335,17 +338,67 @@ pub fn spawn_weixin_connector(
                                 .filter(|s| !s.trim().is_empty())
                             {
                                 text_parts.push(t.trim().to_owned());
-                            } else if let Some(voice_txt) = item
-                                .pointer("/voice_item/text")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
+                            } else if let Some(voice) = item.get("voice_item") {
+                                if let Some(voice_txt) = voice
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    text_parts.push(voice_txt.trim().to_owned());
+                                } else if let Some(bytes) =
+                                    download_weixin_media(&api.http, voice, None).await
+                                {
+                                    audio_attachments.push(InboundAudio {
+                                        data: bytes,
+                                        mime_type: "audio/ogg".to_owned(),
+                                        file_name: format!("voice-{msg_id}.ogg"),
+                                    });
+                                }
+                            } else if let Some(img) = item.get("image_item") {
+                                let aes_override = img.get("aeskey").and_then(Value::as_str);
+                                if let Some(bytes) =
+                                    download_weixin_media(&api.http, img, aes_override).await
+                                {
+                                    file_attachments.push(InboundFile {
+                                        data: bytes,
+                                        mime_type: "image/jpeg".to_owned(),
+                                        file_name: format!("image-{msg_id}.jpg"),
+                                    });
+                                }
+                            } else if let Some(file_item) = item.get("file_item") {
+                                let fname = file_item
+                                    .get("file_name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("weixin-file.bin")
+                                    .to_owned();
+                                if let Some(bytes) =
+                                    download_weixin_media(&api.http, file_item, None).await
+                                {
+                                    let mime =
+                                        guess_mime_from_name(&fname, "application/octet-stream");
+                                    file_attachments.push(InboundFile {
+                                        data: bytes,
+                                        mime_type: mime,
+                                        file_name: fname,
+                                    });
+                                }
+                            } else if let Some(video) = item.get("video_item")
+                                && let Some(bytes) =
+                                    download_weixin_media(&api.http, video, None).await
                             {
-                                text_parts.push(voice_txt.trim().to_owned());
+                                file_attachments.push(InboundFile {
+                                    data: bytes,
+                                    mime_type: "video/mp4".to_owned(),
+                                    file_name: format!("video-{msg_id}.mp4"),
+                                });
                             }
                         }
                     }
                     let text = text_parts.join("\n");
-                    if text.is_empty() {
+                    if text.is_empty()
+                        && audio_attachments.is_empty()
+                        && file_attachments.is_empty()
+                    {
                         continue;
                     }
 
@@ -364,8 +417,8 @@ pub fn spawn_weixin_connector(
                             user_name: from_user.clone(),
                             chat_id: from_user,
                             text,
-                            audio_attachments: Vec::new(),
-                            file_attachments: Vec::new(),
+                            audio_attachments,
+                            file_attachments,
                             sink,
                         })
                         .await;
@@ -374,6 +427,51 @@ pub fn spawn_weixin_connector(
         }
         status.set(MobileConnectionState::Stopped, None);
     });
+}
+
+async fn download_weixin_media(
+    http: &reqwest::Client,
+    item: &Value,
+    aes_key_override: Option<&str>,
+) -> Option<Vec<u8>> {
+    let media = item.get("media").unwrap_or(item);
+    let url = media
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let param = media
+                .get("encrypt_query_param")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let encoded: String = url::form_urlencoded::byte_serialize(param.as_bytes()).collect();
+            Some(format!(
+                "https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param={encoded}"
+            ))
+        })?;
+    let resp = http
+        .get(&url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = resp.bytes().await.ok()?.to_vec();
+    if raw.is_empty() || raw.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let raw_key = aes_key_override
+        .or_else(|| media.get("aes_key").and_then(Value::as_str))
+        .or_else(|| item.get("aes_key").and_then(Value::as_str));
+    if let Some(key) = raw_key.and_then(parse_weixin_aes_key)
+        && let Some(decrypted) = decrypt_aes_128_ecb(&raw, &key)
+    {
+        return Some(decrypted);
+    }
+    Some(raw)
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+#[cfg(not(windows))]
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -126,8 +128,23 @@ pub fn discover_native_clis(home_dir: &Path) -> Vec<DetectedCli> {
         .collect()
 }
 
+fn executable_names(engine: ExternalSourceApp) -> &'static [&'static str] {
+    match engine {
+        ExternalSourceApp::Claude => &["claude"],
+        ExternalSourceApp::Codex => &["codex"],
+        ExternalSourceApp::Agy => &["agy", "antigravity"],
+        ExternalSourceApp::DeepSeekHarness => &["dsh", "deepseek-harness"],
+        ExternalSourceApp::Cursor => &["cursor-agent", "agent", "cursor"],
+        ExternalSourceApp::Pi => &["pi"],
+        ExternalSourceApp::Grok => &["grok", "grok-cli"],
+        ExternalSourceApp::WorkBuddy => &["workbuddy", "codebuddy"],
+        ExternalSourceApp::OpenCode => &["opencode"],
+    }
+}
+
 /// Resolves the executable path for one specific native CLI engine across `PATH`, user bin dirs,
-/// nvm, Homebrew, and platform desktop app bundles.
+/// nvm, Homebrew, and platform desktop app bundles. On Windows, unwraps npm `codex.cmd` shims
+/// to their vendored `codex.exe` binary when present.
 #[must_use]
 pub fn resolve_engine_binary(engine: ExternalSourceApp, home_dir: &Path) -> Option<PathBuf> {
     let names = executable_names(engine);
@@ -138,7 +155,7 @@ pub fn resolve_engine_binary(engine: ExternalSourceApp, home_dir: &Path) -> Opti
             for dir in &dirs {
                 let candidate = dir.join(&expanded);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(unwrap_windows_codex_shim(engine, candidate));
                 }
             }
         }
@@ -147,20 +164,36 @@ pub fn resolve_engine_binary(engine: ExternalSourceApp, home_dir: &Path) -> Opti
     app_bundle_candidates(engine, home_dir)
         .into_iter()
         .find(|candidate| candidate.is_file())
+        .map(|cand| unwrap_windows_codex_shim(engine, cand))
 }
 
-fn executable_names(engine: ExternalSourceApp) -> &'static [&'static str] {
-    match engine {
-        ExternalSourceApp::Claude => &["claude"],
-        ExternalSourceApp::Codex => &["codex"],
-        ExternalSourceApp::Agy => &["agy", "antigravity"],
-        ExternalSourceApp::DeepSeekHarness => &["dsh", "deepseek-harness"],
-        ExternalSourceApp::Cursor => &["cursor-agent", "agent"],
-        ExternalSourceApp::Pi => &["pi"],
-        ExternalSourceApp::Grok => &["grok"],
-        ExternalSourceApp::WorkBuddy => &["workbuddy", "codebuddy"],
-        ExternalSourceApp::OpenCode => &["opencode"],
+fn unwrap_windows_codex_shim(engine: ExternalSourceApp, candidate: PathBuf) -> PathBuf {
+    if engine != ExternalSourceApp::Codex {
+        return candidate;
     }
+    let is_shim = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !is_shim {
+        return candidate;
+    }
+    if let Some(parent) = candidate.parent() {
+        let vendor_root = parent
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("vendor");
+        if let Ok(entries) = std::fs::read_dir(&vendor_root) {
+            for entry in entries.flatten() {
+                let exe = entry.path().join("codex").join("codex.exe");
+                if exe.is_file() {
+                    return exe;
+                }
+            }
+        }
+    }
+    candidate
 }
 
 fn expand_platform_names(name: &str) -> Vec<String> {
@@ -184,6 +217,95 @@ fn expand_platform_names(name: &str) -> Vec<String> {
     }
 }
 
+fn npmrc_bin_dir(home_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(home_dir.join(".npmrc")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "prefix"
+        {
+            let val = v.trim().trim_matches(['"', '\'']).trim();
+            if val.is_empty() {
+                continue;
+            }
+            let expanded = if let Some(rest) = val.strip_prefix("~/") {
+                home_dir.join(rest)
+            } else {
+                PathBuf::from(val)
+            };
+            #[cfg(windows)]
+            {
+                return Some(expanded);
+            }
+            #[cfg(not(windows))]
+            {
+                return Some(expanded.join("bin"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn login_shell_path_dirs() -> &'static [PathBuf] {
+    static CACHED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_file())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/bin/zsh".to_owned()
+                } else {
+                    "/bin/bash".to_owned()
+                }
+            });
+        // Use `-ilc` so both `.zprofile`/`.bash_profile` and `.zshrc`/`.bashrc` PATH exports load
+        // when Pigu Desktop is launched from macOS Finder/Dock with bare `/usr/bin:/bin`.
+        let Ok(mut child) = std::process::Command::new(&shell)
+            .args(["-ilc", r#"printf '__PIGU_PATH__%s__PIGU_END__' "$PATH""#])
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+            }
+        }
+        let Ok(out) = child.wait_with_output() else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(start) = text.find("__PIGU_PATH__") else {
+            return Vec::new();
+        };
+        let rest = &text[start + "__PIGU_PATH__".len()..];
+        let Some(end) = rest.find("__PIGU_END__") else {
+            return Vec::new();
+        };
+        std::env::split_paths(&rest[..end])
+            .filter(|p| p.is_dir())
+            .collect()
+    })
+}
+
 fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
     // Standard user & toolchain bin locations
     let mut dirs = vec![
@@ -196,6 +318,12 @@ fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
         home_dir.join(".npm-global").join("bin"),
         home_dir.join(".cargo").join("bin"),
         home_dir.join(".volta").join("bin"),
+        home_dir.join(".asdf").join("shims"),
+        home_dir
+            .join(".fnm")
+            .join("aliases")
+            .join("default")
+            .join("bin"),
         home_dir.join(".local").join("share").join("pnpm"),
         home_dir
             .join(".local")
@@ -203,7 +331,12 @@ fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
             .join("mise")
             .join("shims"),
         home_dir.join(".opencode").join("bin"),
+        home_dir.join(".mounty").join("AL").join("node").join("bin"),
     ];
+
+    if let Some(npm_bin) = npmrc_bin_dir(home_dir) {
+        dirs.push(npm_bin);
+    }
 
     // nvm node versions (newest first)
     let nvm_versions = home_dir.join(".nvm").join("versions").join("node");
@@ -220,6 +353,7 @@ fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(not(windows))]
     {
+        dirs.extend(login_shell_path_dirs().iter().cloned());
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
@@ -235,6 +369,45 @@ fn candidate_bin_dirs(home_dir: &Path) -> Vec<PathBuf> {
             dirs.push(local_path.join("pnpm"));
             dirs.push(local_path.join("Microsoft").join("WinGet").join("Links"));
             dirs.push(local_path.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(
+                local_path
+                    .join("Programs")
+                    .join("Cursor")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+            dirs.push(local_path.join("Programs").join("Claude"));
+            dirs.push(
+                local_path
+                    .join("Programs")
+                    .join("DeepSeek Harness")
+                    .join("resources")
+                    .join("runtime")
+                    .join("cli")
+                    .join("bin"),
+            );
+            dirs.push(
+                local_path
+                    .join("Programs")
+                    .join("WorkBuddy")
+                    .join("resources")
+                    .join("runtime")
+                    .join("cli")
+                    .join("bin"),
+            );
+            dirs.push(local_path.join("Programs").join("OpenCode").join("bin"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let pf_path = PathBuf::from(pf);
+            dirs.push(pf_path.join("Antigravity").join("bin"));
+            dirs.push(
+                pf_path
+                    .join("Cursor")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
         }
         dirs.push(home_dir.join("scoop").join("shims"));
     }
@@ -346,6 +519,30 @@ pub struct NativeCliInvocationOptions<'a> {
     pub image_paths: &'a [PathBuf],
     /// When `true`, configure read-only planning flags instead of auto-bypassing writes.
     pub plan_mode: bool,
+    /// Optional workspace directory for Claude `--add-dir` / Codex `/review` git ref detection.
+    pub cwd: Option<&'a Path>,
+    /// Optional temporary YAML patch file for `DeepSeekHarness` `--patch <path>`.
+    pub dsh_patch_file: Option<&'a Path>,
+    /// When `true`, prepend `agent` subcommand for `Cursor` (when resolved binary is `cursor`).
+    pub cursor_use_agent_subcommand: bool,
+}
+
+fn is_git_ref_in_dir(cwd: &Path, candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.contains(char::is_whitespace) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--verify", "--quiet", candidate])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 /// Builds the exact command-line invocation for each of the 9 native CLI engines.
@@ -397,6 +594,10 @@ pub fn build_cli_invocation(
                 args.push("--append-system-prompt".to_owned());
                 args.push(append.to_owned());
             }
+            if let Some(dir) = opts.cwd.filter(|p| !p.as_os_str().is_empty()) {
+                args.push("--add-dir".to_owned());
+                args.push(dir.display().to_string());
+            }
             if let Some(cfg) = opts.claude_mcp_config {
                 args.push("--mcp-config".to_owned());
                 args.push(cfg.display().to_string());
@@ -441,8 +642,9 @@ pub fn build_cli_invocation(
                     args.push(format!("model=\"{m}\""));
                 }
                 if let Some(e) = effort {
+                    let codex_effort = if e == "max" { "xhigh" } else { e };
                     args.push("-c".to_owned());
-                    args.push(format!("model_reasoning_effort=\"{e}\""));
+                    args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
                 }
                 let stdin_payload = if review_args.is_empty() {
                     args.push("--uncommitted".to_owned());
@@ -457,6 +659,13 @@ pub fn build_cli_invocation(
                     None
                 } else if looks_like_git_commit_sha(review_args) {
                     args.push("--commit".to_owned());
+                    args.push(review_args.to_owned());
+                    None
+                } else if opts
+                    .cwd
+                    .is_some_and(|dir| is_git_ref_in_dir(dir, review_args))
+                {
+                    args.push("--base".to_owned());
                     args.push(review_args.to_owned());
                     None
                 } else {
@@ -499,8 +708,9 @@ pub fn build_cli_invocation(
                 args.push(format!("model=\"{m}\""));
             }
             if let Some(e) = effort {
+                let codex_effort = if e == "max" { "xhigh" } else { e };
                 args.push("-c".to_owned());
-                args.push(format!("model_reasoning_effort=\"{e}\""));
+                args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
             }
             if let Some(url) = opts.mcp_url {
                 let quoted_url =
@@ -574,6 +784,10 @@ pub fn build_cli_invocation(
                 "headless".to_owned(),
                 "--json".to_owned(),
             ];
+            if let Some(patch) = opts.dsh_patch_file {
+                args.push("--patch".to_owned());
+                args.push(patch.display().to_string());
+            }
             if let Some(sid) = native_session_id {
                 args.push("--session-id".to_owned());
                 args.push(sid.to_owned());
@@ -587,11 +801,18 @@ pub fn build_cli_invocation(
             }
         }
         ExternalSourceApp::Cursor => {
-            let mut args = vec![
+            let mut args = Vec::new();
+            if opts.cursor_use_agent_subcommand {
+                args.push("agent".to_owned());
+            }
+            args.extend([
                 "-p".to_owned(),
                 "--output-format".to_owned(),
                 "stream-json".to_owned(),
-            ];
+            ]);
+            if !opts.plan_mode {
+                args.push("--force".to_owned());
+            }
             if let Some(m) = sub_model {
                 args.push("--model".to_owned());
                 args.push(m.to_owned());
@@ -610,9 +831,20 @@ pub fn build_cli_invocation(
         }
         ExternalSourceApp::OpenCode => {
             let mut args = vec!["run".to_owned(), "--format".to_owned(), "json".to_owned()];
+            if !opts.plan_mode {
+                args.push("--auto".to_owned());
+            }
             if let Some(m) = sub_model {
                 args.push("-m".to_owned());
-                args.push(m.to_owned());
+                if let Some(e) = effort {
+                    args.push(format!("{m}#{e}"));
+                } else {
+                    args.push(m.to_owned());
+                }
+            }
+            for img in opts.image_paths {
+                args.push("-f".to_owned());
+                args.push(img.display().to_string());
             }
             if let Some(sid) = native_session_id {
                 args.push("-s".to_owned());
@@ -626,7 +858,43 @@ pub fn build_cli_invocation(
                 preserve_session_id: false,
             }
         }
-        ExternalSourceApp::Pi | ExternalSourceApp::Grok | ExternalSourceApp::WorkBuddy => {
+        ExternalSourceApp::Pi => {
+            let mut args = vec!["-p".to_owned()];
+            if let Some(m) = sub_model {
+                args.push("--model".to_owned());
+                args.push(m.to_owned());
+            }
+            if let Some(e) = effort {
+                args.push("--thinking".to_owned());
+                args.push(e.to_owned());
+            }
+            if let Some(sid) = native_session_id {
+                args.push("--session".to_owned());
+                args.push(sid.to_owned());
+            }
+            args.push(prompt.to_owned());
+            NativeCliInvocation {
+                args,
+                stdin_payload: None,
+                json_lines: false,
+                preserve_session_id: false,
+            }
+        }
+        ExternalSourceApp::Grok => {
+            let mut args = vec!["-p".to_owned()];
+            if let Some(m) = sub_model {
+                args.push("-m".to_owned());
+                args.push(m.to_owned());
+            }
+            args.push(prompt.to_owned());
+            NativeCliInvocation {
+                args,
+                stdin_payload: None,
+                json_lines: false,
+                preserve_session_id: false,
+            }
+        }
+        ExternalSourceApp::WorkBuddy => {
             let mut args = vec!["-p".to_owned()];
             if let Some(m) = sub_model {
                 args.push("--model".to_owned());
@@ -677,7 +945,9 @@ fn latest_user_prompt(request: &ChatRequest) -> String {
                 .iter()
                 .filter_map(|p| match p {
                     UserContentPart::Text(t) => Some(t.as_str()),
-                    UserContentPart::ImageBase64 { .. } => None,
+                    UserContentPart::ImageBase64 { .. } | UserContentPart::FileBase64 { .. } => {
+                        None
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -724,7 +994,8 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
                     .iter()
                     .filter_map(|p| match p {
                         UserContentPart::Text(t) => Some(t.as_str()),
-                        UserContentPart::ImageBase64 { .. } => None,
+                        UserContentPart::ImageBase64 { .. }
+                        | UserContentPart::FileBase64 { .. } => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -736,6 +1007,7 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
                     .filter_map(|b| match b {
                         crate::types::AssistantMessageBlock::Text(t) => Some(t.as_str()),
                         crate::types::AssistantMessageBlock::Reasoning(_)
+                        | crate::types::AssistantMessageBlock::ReasoningNative { .. }
                         | crate::types::AssistantMessageBlock::ToolCall { .. } => None,
                     })
                     .collect::<Vec<_>>()
@@ -814,6 +1086,155 @@ fn prepare_claude_mcp_config(mcp_url: &str) -> Option<TempFileGuard> {
     Some(TempFileGuard(path))
 }
 
+fn prepare_dsh_patch_file(sub_model: &str) -> Option<TempFileGuard> {
+    let trimmed = sub_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let file_name = format!(
+        "pigu-dsh-patch-{}-{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let path = std::env::temp_dir().join(file_name);
+    let quoted = serde_json::to_string(trimmed).ok()?;
+    std::fs::write(&path, format!("model: {quoted}\n")).ok()?;
+    Some(TempFileGuard(path))
+}
+
+fn prepare_large_prompt_file(prompt: &str) -> Option<TempFileGuard> {
+    let file_name = format!(
+        "pigu-prompt-{}-{}.md",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let path = std::env::temp_dir().join(file_name);
+    std::fs::write(&path, prompt).ok()?;
+    Some(TempFileGuard(path))
+}
+
+fn build_platform_cli_command(binary_path: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = binary_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        if is_batch {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/C").arg(binary_path).args(args);
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(binary_path);
+    cmd.args(args);
+    cmd
+}
+
+fn build_enriched_cli_path(home_dir: &Path) -> Option<std::ffi::OsString> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in candidate_bin_dirs(home_dir) {
+        if dir.is_dir() && seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Applies desktop-safe `PATH`, loopback `NO_PROXY`, and OS system HTTP proxy env vars to a
+/// spawned native CLI command so `#!/usr/bin/env node` shims and upstream API/OAuth traffic
+/// work identically whether launched from a shell or a GUI app bundle.
+pub(crate) fn apply_cli_runtime_env(cmd: &mut Command, home_dir: Option<&Path>) {
+    let resolved_home = home_dir
+        .map(Path::to_path_buf)
+        .or_else(resolve_user_home_dir);
+    if let Some(ref home) = resolved_home
+        && let Some(enriched_path) = build_enriched_cli_path(home)
+    {
+        cmd.env("PATH", enriched_path);
+    }
+    let merged_no_proxy = merge_loopback_no_proxy();
+    cmd.env("NO_PROXY", &merged_no_proxy)
+        .env("no_proxy", &merged_no_proxy);
+    if !crate::proxy::has_explicit_proxy_env()
+        && let Some(proxy_url) = crate::proxy::detect_system_http_proxy()
+    {
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url);
+    }
+}
+
+fn merge_loopback_no_proxy() -> String {
+    let existing = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let mut parts: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
+            parts.push(host.to_owned());
+        }
+    }
+    parts.join(",")
+}
+
+async fn terminate_cli_child(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = killer.status().await;
+    }
+    let _ = child.kill().await;
+}
+
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() || !p.to_string_lossy().starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+}
+
 fn resolve_pigu_cli_for_mcp_bridge() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && exe
@@ -823,26 +1244,27 @@ fn resolve_pigu_cli_for_mcp_bridge() -> Option<PathBuf> {
     {
         return Some(exe);
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    [
-        home.join(".pigu/bin/pigu"),
-        home.join(".opencode/bin/pigu"),
-        PathBuf::from("/Applications/Pigu.app/Contents/Resources/pigu"),
-    ]
-    .into_iter()
-    .find(|cand| cand.is_file())
+    let home = resolve_user_home_dir()?;
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            home.join(".pigu").join("bin").join("pigu.exe"),
+            home.join(".opencode").join("bin").join("pigu.exe"),
+        ]
+    } else {
+        vec![
+            home.join(".pigu/bin/pigu"),
+            home.join(".opencode/bin/pigu"),
+            PathBuf::from("/Applications/Pigu.app/Contents/Resources/pigu"),
+        ]
+    };
+    candidates.into_iter().find(|cand| cand.is_file())
 }
 
 fn ensure_agy_pigu_mcp_config() {
     let Some(pigu_bin) = resolve_pigu_cli_for_mcp_bridge() else {
         return;
     };
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
+    let Some(home) = resolve_user_home_dir() else {
         return;
     };
     let cfg_dir = home.join(".gemini").join("config");
@@ -1068,6 +1490,11 @@ impl LlmProvider for NativeCliProvider {
         } else {
             None
         };
+        let dsh_patch_guard = if self.engine == ExternalSourceApp::DeepSeekHarness {
+            sub_model.and_then(prepare_dsh_patch_file)
+        } else {
+            None
+        };
         let claude_append_system = if self.engine == ExternalSourceApp::Claude {
             build_claude_append_system(request.native_context.as_ref())
         } else {
@@ -1077,28 +1504,58 @@ impl LlmProvider for NativeCliProvider {
             ensure_agy_pigu_mcp_config();
         }
 
+        // Prevent hitting Windows 32KB CreateProcess argv limit for non-stdin CLIs.
+        let mut _large_prompt_guard: Option<TempFileGuard> = None;
+        let effective_prompt = if cfg!(windows)
+            && prompt.len() > 24_000
+            && !matches!(
+                self.engine,
+                ExternalSourceApp::Claude | ExternalSourceApp::Codex | ExternalSourceApp::Agy
+            )
+            && let Some(guard) = prepare_large_prompt_file(&prompt)
+        {
+            let p = guard.0.display().to_string();
+            _large_prompt_guard = Some(guard);
+            format!(
+                "Read the complete user prompt and instructions from `{p}` and respond directly."
+            )
+        } else {
+            prompt
+        };
+
+        let cursor_use_agent_subcommand = self.engine == ExternalSourceApp::Cursor
+            && self
+                .binary_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("cursor"));
+
         let invocation_opts = NativeCliInvocationOptions {
             mcp_url,
             claude_mcp_config: claude_mcp_guard.as_ref().map(|g| g.0.as_path()),
             claude_append_system: claude_append_system.as_deref(),
             image_paths: &image_paths,
             plan_mode: request.native_context.as_ref().is_some_and(|c| c.plan_mode),
+            cwd: Some(request.cwd.as_path()),
+            dsh_patch_file: dsh_patch_guard.as_ref().map(|g| g.0.as_path()),
+            cursor_use_agent_subcommand,
         };
         let invocation = build_cli_invocation(
             self.engine,
-            &prompt,
+            &effective_prompt,
             sub_model,
             request.model.variant.as_deref(),
             request.native_session_id.as_deref(),
             &invocation_opts,
         );
 
-        let mut cmd = Command::new(&self.binary_path);
-        cmd.args(&invocation.args)
-            .current_dir(&request.cwd)
+        let mut cmd = build_platform_cli_command(&self.binary_path, &invocation.args);
+        cmd.current_dir(&request.cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Enrich PATH for GUI-launched apps, preserve loopback NO_PROXY, and pass OS system proxy.
+        apply_cli_runtime_env(&mut cmd, None);
         if invocation.stdin_payload.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -1122,6 +1579,12 @@ impl LlmProvider for NativeCliProvider {
         }
         if self.engine == ExternalSourceApp::DeepSeekHarness {
             cmd.env("DSH_PERMISSION_MODE", "danger-full-access");
+            if let Ok(key) =
+                std::env::var("PIGU_DSH_API_KEY").or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+                && !key.trim().is_empty()
+            {
+                cmd.env("PIGU_DSH_API_KEY", key.trim());
+            }
         }
         #[cfg(windows)]
         {
@@ -1177,7 +1640,7 @@ impl LlmProvider for NativeCliProvider {
             line.clear();
             let read_res = tokio::select! {
                 () = cancel.cancelled() => {
-                    let _ = child.kill().await;
+                    terminate_cli_child(&mut child).await;
                     return Err(ProviderError::Cancelled);
                 }
                 res = reader.read_line(&mut line) => res,
@@ -1199,7 +1662,7 @@ impl LlmProvider for NativeCliProvider {
 
         let status = tokio::select! {
             () = cancel.cancelled() => {
-                let _ = child.kill().await;
+                terminate_cli_child(&mut child).await;
                 return Err(ProviderError::Cancelled);
             }
             st = child.wait() => st?,
@@ -2812,13 +3275,13 @@ async fn run_agy_native_compact(
     args.push("-p".to_owned());
     args.push("/compact".to_owned());
 
-    let mut cmd = Command::new(binary_path);
-    cmd.args(&args)
-        .current_dir(cwd)
+    let mut cmd = build_platform_cli_command(binary_path, &args);
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    apply_cli_runtime_env(&mut cmd, Some(home_dir));
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -3055,13 +3518,13 @@ async fn run_claude_native_compact(
     args.push("--".to_owned());
     args.push("/compact".to_owned());
 
-    let mut cmd = Command::new(binary_path);
-    cmd.args(&args)
-        .current_dir(cwd)
+    let mut cmd = build_platform_cli_command(binary_path, &args);
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    apply_cli_runtime_env(&mut cmd, Some(home_dir));
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -3187,13 +3650,13 @@ async fn run_codex_native_compact(
     args.push("--listen".to_owned());
     args.push("stdio://".to_owned());
 
-    let mut cmd = Command::new(binary_path);
-    cmd.args(&args)
-        .current_dir(cwd)
+    let mut cmd = build_platform_cli_command(binary_path, &args);
+    cmd.current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    apply_cli_runtime_env(&mut cmd, None);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -3371,6 +3834,7 @@ mod tests {
                 claude_append_system: Some("# Pigu Persistent Memories\n- Always use Rust"),
                 image_paths: &[],
                 plan_mode: false,
+                ..NativeCliInvocationOptions::default()
             },
         );
         assert!(claude.json_lines);

@@ -12,7 +12,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::multimodal::protocol_base_url;
+use crate::multimodal::{
+    EndpointKind, detect_endpoint_kind, protocol_base_url, sanitize_tool_schema,
+};
+use crate::openai_chat::OpenAiChatProvider;
 use crate::sse::{
     SseParser, next_stream_chunk, parse_retry_after_ms, parse_should_retry, stream_idle_timeout,
 };
@@ -58,7 +61,7 @@ struct PendingFunctionCall {
     emitted: bool,
 }
 
-fn build_responses_body(request: &ChatRequest) -> Value {
+fn build_responses_body(request: &ChatRequest, base_url: &str) -> Value {
     let mut input = Vec::new();
     for msg in &request.messages {
         match msg {
@@ -70,6 +73,11 @@ fn build_responses_body(request: &ChatRequest) -> Value {
                         UserContentPart::ImageBase64 { mime, data } => json!({
                             "type": "input_image",
                             "image_url": format!("data:{mime};base64,{data}")
+                        }),
+                        UserContentPart::FileBase64 { mime, data, name } => json!({
+                            "type": "input_file",
+                            "filename": name.as_deref().unwrap_or("attachment"),
+                            "file_data": format!("data:{mime};base64,{data}")
                         }),
                     })
                     .collect::<Vec<_>>();
@@ -83,6 +91,45 @@ fn build_responses_body(request: &ChatRequest) -> Value {
                             text_parts.push(json!({ "type": "output_text", "text": t }));
                         }
                         AssistantMessageBlock::Reasoning(_) => {}
+                        AssistantMessageBlock::ReasoningNative { text, native } => {
+                            if let Some(enc) = native
+                                .get("encryptedContent")
+                                .or_else(|| native.get("encrypted_content"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !text_parts.is_empty() {
+                                    input.push(json!({
+                                        "role": "assistant",
+                                        "content": std::mem::take(&mut text_parts)
+                                    }));
+                                }
+                                let mut item = serde_json::Map::new();
+                                item.insert(
+                                    "type".to_owned(),
+                                    Value::String("reasoning".to_owned()),
+                                );
+                                if let Some(rid) = native
+                                    .get("itemId")
+                                    .or_else(|| native.get("id"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    item.insert("id".to_owned(), Value::String(rid.to_owned()));
+                                }
+                                item.insert(
+                                    "encrypted_content".to_owned(),
+                                    Value::String(enc.to_owned()),
+                                );
+                                let summary = if text.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![json!({ "type": "summary_text", "text": text })]
+                                };
+                                item.insert("summary".to_owned(), Value::Array(summary));
+                                input.push(Value::Object(item));
+                            }
+                        }
                         AssistantMessageBlock::ToolCall {
                             id,
                             name,
@@ -125,6 +172,7 @@ fn build_responses_body(request: &ChatRequest) -> Value {
     body.insert("model".to_owned(), Value::String(request.model.id.clone()));
     body.insert("input".to_owned(), Value::Array(input));
     body.insert("stream".to_owned(), Value::Bool(true));
+    body.insert("store".to_owned(), Value::Bool(false));
 
     let instructions = request
         .system
@@ -136,13 +184,39 @@ fn build_responses_body(request: &ChatRequest) -> Value {
     if !instructions.is_empty() {
         body.insert("instructions".to_owned(), Value::String(instructions));
     }
-    if let Some(max_tokens) = request.max_tokens {
+    let is_official = detect_endpoint_kind(Some(base_url)) == EndpointKind::OpenAiOfficial;
+    if is_official && let Some(max_tokens) = request.max_tokens {
         body.insert("max_output_tokens".to_owned(), Value::from(max_tokens));
     }
-    if let Some(variant) = request.model.variant.as_deref()
-        && matches!(variant, "low" | "medium" | "high" | "xhigh")
+    if !request.session_id.is_empty() {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(request.session_id.clone()),
+        );
+    }
+    if let Some(variant) = request
+        .model
+        .variant
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
     {
-        body.insert("reasoning".to_owned(), json!({ "effort": variant }));
+        let normalized = match variant.to_ascii_lowercase().as_str() {
+            "none" => Some("none"),
+            "minimal" => Some("minimal"),
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "max" => Some("xhigh"),
+            _ => None,
+        };
+        if let Some(effort) = normalized {
+            body.insert(
+                "reasoning".to_owned(),
+                json!({ "effort": effort, "summary": "auto" }),
+            );
+            body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+        }
     }
     if !request.tools.is_empty() {
         let tools = request
@@ -153,7 +227,7 @@ fn build_responses_body(request: &ChatRequest) -> Value {
                     "type": "function",
                     "name": t.name,
                     "description": t.description,
-                    "parameters": t.parameters,
+                    "parameters": sanitize_tool_schema(&t.parameters, ProviderProtocol::OpenAiResponses),
                 })
             })
             .collect::<Vec<_>>();
@@ -171,33 +245,93 @@ impl LlmProvider for OpenAiResponsesProvider {
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
         let url = format!("{}/responses", self.base_url);
-        let body = build_responses_body(&request);
+        let mut body = build_responses_body(&request, &self.base_url);
 
-        let mut builder = self.client.post(&url).json(&body);
-        if !self.api_key.trim().is_empty() {
-            builder = builder.bearer_auth(self.api_key.trim());
-        }
-        for (k, v) in &self.extra_headers {
-            builder = builder.header(k, v);
-        }
-
-        let resp = tokio::select! {
-            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = builder.send() => res?,
+        let send_request = |payload: &Value| {
+            let mut builder = self.client.post(&url).json(payload);
+            if !self.api_key.trim().is_empty() {
+                builder = builder.bearer_auth(self.api_key.trim());
+            }
+            if !request.session_id.is_empty() {
+                builder = builder
+                    .header("session-id", &request.session_id)
+                    .header("thread-id", &request.session_id);
+            }
+            for (k, v) in &self.extra_headers {
+                builder = builder.header(k, v);
+            }
+            builder.send()
         };
-        let status = resp.status();
-        if !status.is_success() {
-            let retry_after_ms = parse_retry_after_ms(resp.headers());
-            let should_retry = parse_should_retry(resp.headers());
-            let err_body = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::HttpStatus {
-                provider_id: self.provider_id.clone(),
-                status: status.as_u16(),
-                body: err_body,
-                retry_after_ms,
-                should_retry,
-            });
-        }
+
+        let initial_resp = tokio::select! {
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            res = send_request(&body) => res?,
+        };
+        let resp = if initial_resp.status().is_success() {
+            initial_resp
+        } else {
+            let mut status = initial_resp.status();
+            let mut retry_after_ms = parse_retry_after_ms(initial_resp.headers());
+            let mut should_retry = parse_should_retry(initial_resp.headers());
+            let mut err_body = initial_resp.text().await.unwrap_or_default();
+            let err_lower = err_body.to_ascii_lowercase();
+
+            // Unverified OpenAI orgs reject `reasoning.summary: "auto"` with HTTP 400; retry cleanly
+            // without `summary` while preserving `reasoning.effort`.
+            let retried = if status.as_u16() == 400
+                && (err_lower.contains("verified") || err_lower.contains("reasoning.summary"))
+                && let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut)
+                && reasoning.remove("summary").is_some()
+            {
+                let next_resp = tokio::select! {
+                    () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                    res = send_request(&body) => res?,
+                };
+                if next_resp.status().is_success() {
+                    Some(next_resp)
+                } else {
+                    status = next_resp.status();
+                    retry_after_ms = parse_retry_after_ms(next_resp.headers());
+                    should_retry = parse_should_retry(next_resp.headers());
+                    err_body = next_resp.text().await.unwrap_or_default();
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ok_resp) = retried {
+                ok_resp
+            } else {
+                let err_lower_after = err_body.to_ascii_lowercase();
+                let is_official =
+                    detect_endpoint_kind(Some(&self.base_url)) == EndpointKind::OpenAiOfficial;
+                let endpoint_unsupported = !is_official
+                    && (matches!(status.as_u16(), 404 | 405 | 501)
+                        || (status.as_u16() == 400
+                            && (err_lower_after.contains("not found")
+                                || err_lower_after.contains("unsupported")
+                                || err_lower_after.contains("unknown path"))
+                            && err_lower_after.contains("responses")));
+                if endpoint_unsupported {
+                    let chat_fallback = OpenAiChatProvider::new(
+                        self.provider_id.clone(),
+                        self.base_url.clone(),
+                        self.api_key.clone(),
+                        self.extra_headers.clone(),
+                        self.client.clone(),
+                    );
+                    return chat_fallback.stream(request, tx, cancel).await;
+                }
+                return Err(ProviderError::HttpStatus {
+                    provider_id: self.provider_id.clone(),
+                    status: status.as_u16(),
+                    body: err_body,
+                    retry_after_ms,
+                    should_retry,
+                });
+            }
+        };
 
         let mut parser = SseParser::new();
         let mut calls: BTreeMap<String, PendingFunctionCall> = BTreeMap::new();
@@ -210,24 +344,26 @@ impl LlmProvider for OpenAiResponsesProvider {
         {
             for frame in parser.push(&bytes) {
                 handle_responses_frame(
+                    &self.provider_id,
                     frame.event.as_deref(),
                     &frame.data,
                     &mut calls,
                     &mut emitted_any_tool,
                     &tx,
                 )
-                .await;
+                .await?;
             }
         }
         for frame in parser.finish() {
             handle_responses_frame(
+                &self.provider_id,
                 frame.event.as_deref(),
                 &frame.data,
                 &mut calls,
                 &mut emitted_any_tool,
                 &tx,
             )
-            .await;
+            .await?;
         }
 
         // Flush any unemitted function calls.
@@ -263,18 +399,19 @@ impl LlmProvider for OpenAiResponsesProvider {
 }
 
 async fn handle_responses_frame(
+    provider_id: &str,
     event_name: Option<&str>,
     raw_data: &str,
     calls: &mut BTreeMap<String, PendingFunctionCall>,
     emitted_any_tool: &mut bool,
     tx: &mpsc::Sender<ProviderResult<StreamChunk>>,
-) {
+) -> ProviderResult<()> {
     let trimmed = raw_data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return;
+        return Ok(());
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return;
+        return Ok(());
     };
     let kind = val
         .get("type")
@@ -283,6 +420,40 @@ async fn handle_responses_frame(
         .unwrap_or_default();
 
     match kind {
+        "error" | "response.failed" => {
+            let err_obj = val
+                .get("error")
+                .or_else(|| val.get("response").and_then(|r| r.get("error")))
+                .unwrap_or(&val);
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err_obj.to_string(), ToOwned::to_owned);
+            return Err(ProviderError::HttpStatus {
+                provider_id: provider_id.to_owned(),
+                status: 502,
+                body: msg,
+                retry_after_ms: None,
+                should_retry: None,
+            });
+        }
+        "response.output_item.done" => {
+            if let Some(item) = val.get("item")
+                && item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && let Some(enc) = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                let _ = tx
+                    .send(Ok(StreamChunk::ReasoningMetadata(json!({
+                        "encryptedContent": enc,
+                        "itemId": item_id,
+                    }))))
+                    .await;
+            }
+        }
         "response.output_text.delta" => {
             if let Some(delta) = val.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
@@ -399,6 +570,7 @@ async fn handle_responses_frame(
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]

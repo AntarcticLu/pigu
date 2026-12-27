@@ -53,6 +53,8 @@ pub enum ProviderModality {
     Video,
     /// Speech / audio transcription & synthesis.
     Audio,
+    /// PDF document understanding.
+    Pdf,
 }
 
 /// Reference selecting a concrete model from a provider (plus optional reasoning effort variant).
@@ -176,6 +178,12 @@ pub struct ModelInfo {
     /// Lifecycle status (`"active"`, `"beta"`, `"deprecated"`).
     #[serde(default = "default_active_status")]
     pub status: String,
+    /// Optional per-model API base URL override.
+    #[serde(rename = "baseURL", default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional explicit primary modality (`text`, `image`, `video`, `audio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<ProviderModality>,
 }
 
 fn default_chat_type() -> String {

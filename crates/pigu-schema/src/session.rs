@@ -132,8 +132,26 @@ impl ExternalSourceApp {
     }
 }
 
-/// Single parsed user/assistant turn extracted from an external CLI transcript.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single normalized tool call captured inside an external CLI assistant turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalToolEntry {
+    /// Tool call identifier (`call_...`).
+    pub id: String,
+    /// Canonical tool name (`shell`, `read`, `write`, `edit`, `grep`, etc.).
+    pub name: String,
+    /// Structured JSON input arguments.
+    pub input: Value,
+    /// Truncated textual tool output.
+    pub output: String,
+    /// Whether the tool call failed.
+    #[serde(default, rename = "isError")]
+    pub is_error: bool,
+    /// Completion timestamp (Unix ms).
+    pub time: i64,
+}
+
+/// Single parsed user/assistant/compaction turn extracted from an external CLI transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExternalTranscriptEntry {
     /// Visible human prompt turn.
@@ -151,16 +169,29 @@ pub enum ExternalTranscriptEntry {
         /// Optional reasoning/thinking block.
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
+        /// Optional tool calls executed during this assistant step.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<ExternalToolEntry>,
         /// Optional model ID reported on this turn.
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// Turn timestamp (Unix ms).
         time: i64,
     },
+    /// Context compaction boundary preserved from the external CLI transcript.
+    Compaction {
+        /// Compaction trigger (`"auto"` or `"manual"`).
+        #[serde(default)]
+        reason: String,
+        /// Compaction summary text.
+        summary: String,
+        /// Turn timestamp (Unix ms).
+        time: i64,
+    },
 }
 
 /// Summary of one discovered external CLI session on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalSessionSummary {
     /// Deterministic Pigu session ID (`ses_ext_<source>_<sha1>`).
     pub id: String,
@@ -528,6 +559,9 @@ pub struct SessionCreateInput {
     /// Optional initial model ref.
     #[serde(default)]
     pub model: Option<ModelRef>,
+    /// Optional custom system prompt addendum persisted in session metadata (`systemPrompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     /// Optional initial metadata.
     #[serde(default)]
     pub metadata: Option<Value>,
@@ -654,6 +688,9 @@ pub struct SessionPromptInput {
     /// Optional attached skills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<PromptSkillAttachment>,
+    /// Optional mentioned agents (`@agent`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<Value>,
     /// Optional arbitrary metadata.
     #[serde(default)]
     pub metadata: Option<Value>,
@@ -672,6 +709,7 @@ impl Default for SessionPromptInput {
             text: String::new(),
             files: Vec::new(),
             skills: Vec::new(),
+            agents: Vec::new(),
             metadata: None,
             delivery: InboxDelivery::Steer,
             resume: true,

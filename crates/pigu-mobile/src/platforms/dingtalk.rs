@@ -1,12 +1,14 @@
 //! `DingTalk` Stream WebSocket connector.
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt as _, StreamExt as _};
 use pigu_schema::mobile::{DingTalkCredentials, MobileConnectionState, MobilePlatformType};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
@@ -15,10 +17,117 @@ use uuid::Uuid;
 
 use crate::error::{MobileError, MobileResult};
 use crate::platforms::{
-    ConnectorStatusCell, InboundMessage, InboundTx, MobileCard, OutboundSink, split_text_chunks,
+    ConnectorStatusCell, InboundFile, InboundMessage, InboundTx, MobileCard, OutboundSink,
+    guess_mime_from_name, split_text_chunks,
 };
 
 const DINGTALK_GATEWAY_OPEN_URL: &str = "https://api.dingtalk.com/v1.0/gateway/connections/open";
+const DINGTALK_OAUTH_TOKEN_URL: &str = "https://api.dingtalk.com/v1.0/oauth2/accessToken";
+const DINGTALK_FILE_DOWNLOAD_URL: &str =
+    "https://api.dingtalk.com/v1.0/robot/messageFiles/download";
+
+#[derive(Clone)]
+struct DingTalkApiClient {
+    http: reqwest::Client,
+    client_id: String,
+    client_secret: String,
+    token_cache: Arc<Mutex<Option<(String, Instant)>>>,
+}
+
+impl DingTalkApiClient {
+    fn new(http: reqwest::Client, creds: &DingTalkCredentials) -> Self {
+        Self {
+            http,
+            client_id: creds.client_id.trim().to_owned(),
+            client_secret: creds.client_secret.trim().to_owned(),
+            token_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn access_token(&self) -> Option<String> {
+        {
+            let guard = self.token_cache.lock().await;
+            if let Some((tok, exp)) = guard.as_ref()
+                && Instant::now() < *exp
+            {
+                return Some(tok.clone());
+            }
+        }
+        let resp = self
+            .http
+            .post(DINGTALK_OAUTH_TOKEN_URL)
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "appKey": self.client_id,
+                "appSecret": self.client_secret,
+            }))
+            .send()
+            .await
+            .ok()?;
+        let val: Value = resp.json().await.ok()?;
+        let tok = val
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let expire = val
+            .get("expireIn")
+            .and_then(Value::as_u64)
+            .unwrap_or(7200)
+            .saturating_sub(120);
+        *self.token_cache.lock().await =
+            Some((tok.clone(), Instant::now() + Duration::from_secs(expire)));
+        Some(tok)
+    }
+
+    async fn download_robot_file(
+        &self,
+        download_code: &str,
+        robot_code: &str,
+    ) -> Option<(Vec<u8>, String)> {
+        let token = self.access_token().await?;
+        let resp = self
+            .http
+            .post(DINGTALK_FILE_DOWNLOAD_URL)
+            .header("x-acs-dingtalk-access-token", token)
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "downloadCode": download_code,
+                "robotCode": if robot_code.is_empty() { &self.client_id } else { robot_code },
+            }))
+            .send()
+            .await
+            .ok()?;
+        let val: Value = resp.json().await.ok()?;
+        let dl_url = val
+            .get("downloadUrl")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("http"))?;
+        let file_resp = self
+            .http
+            .get(dl_url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .ok()?;
+        if !file_resp.status().is_success() {
+            return None;
+        }
+        let mime = file_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap_or("application/octet-stream")
+            .trim()
+            .to_owned();
+        let bytes = file_resp.bytes().await.ok()?.to_vec();
+        if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+            return None;
+        }
+        Some((bytes, mime))
+    }
+}
 
 struct DingTalkWebhookSink {
     http: reqwest::Client,
@@ -86,6 +195,8 @@ pub fn spawn_dingtalk_connector(
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let api = DingTalkApiClient::new(http.clone(), &creds);
+        let mut seen = HashSet::<String>::new();
         let mut backoff_secs = 2u64;
         while !cancel.is_cancelled() {
             status.set(MobileConnectionState::Connecting, None);
@@ -212,12 +323,120 @@ pub fn spawn_dingtalk_connector(
                             let Ok(data) = serde_json::from_str::<Value>(payload_str) else {
                                 continue;
                             };
-                            let text = data
-                                .pointer("/text/content")
+                            let dedup_id = data
+                                .get("msgId")
                                 .and_then(Value::as_str)
-                                .map(str::trim)
-                                .unwrap_or_default()
-                                .to_owned();
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(message_id);
+                            if !dedup_id.is_empty() && !seen.insert(dedup_id.to_owned()) {
+                                continue;
+                            }
+                            if seen.len() > 2048 {
+                                seen.clear();
+                            }
+
+                            let robot_code = data
+                                .get("robotCode")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let msgtype = data
+                                .get("msgtype")
+                                .and_then(Value::as_str)
+                                .unwrap_or("text");
+                            let mut text = String::new();
+                            let mut file_attachments = Vec::new();
+                            match msgtype {
+                                "audio" => {
+                                    text = data
+                                        .pointer("/content/recognition")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                }
+                                "picture" => {
+                                    if let Some(code) = data
+                                        .pointer("/content/downloadCode")
+                                        .and_then(Value::as_str)
+                                        && let Some((bytes, mime)) =
+                                            api.download_robot_file(code, robot_code).await
+                                    {
+                                        file_attachments.push(InboundFile {
+                                            data: bytes,
+                                            mime_type: if mime == "application/octet-stream" {
+                                                "image/png".to_owned()
+                                            } else {
+                                                mime
+                                            },
+                                            file_name: format!("dingtalk-{dedup_id}.png"),
+                                        });
+                                    }
+                                }
+                                "file" => {
+                                    if let Some(code) = data
+                                        .pointer("/content/downloadCode")
+                                        .and_then(Value::as_str)
+                                    {
+                                        let file_name = data
+                                            .pointer("/content/fileName")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("dingtalk-file.bin")
+                                            .to_owned();
+                                        if let Some((bytes, mime)) =
+                                            api.download_robot_file(code, robot_code).await
+                                        {
+                                            let resolved = guess_mime_from_name(&file_name, &mime);
+                                            file_attachments.push(InboundFile {
+                                                data: bytes,
+                                                mime_type: resolved,
+                                                file_name,
+                                            });
+                                        }
+                                    }
+                                }
+                                "richText" => {
+                                    let mut segs = Vec::new();
+                                    if let Some(arr) =
+                                        data.pointer("/content/richText").and_then(Value::as_array)
+                                    {
+                                        for item in arr {
+                                            if let Some(t) = item
+                                                .get("text")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                segs.push(t.trim().to_owned());
+                                            }
+                                            if let Some(code) = item
+                                                .get("downloadCode")
+                                                .and_then(Value::as_str)
+                                                && let Some((bytes, mime)) =
+                                                    api.download_robot_file(code, robot_code).await
+                                            {
+                                                file_attachments.push(InboundFile {
+                                                    data: bytes,
+                                                    mime_type: if mime == "application/octet-stream"
+                                                    {
+                                                        "image/png".to_owned()
+                                                    } else {
+                                                        mime
+                                                    },
+                                                    file_name: "dingtalk-rich.png".to_owned(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    text = segs.join("\n");
+                                }
+                                _ => {
+                                    text = data
+                                        .pointer("/text/content")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                }
+                            }
                             let user_id = data
                                 .get("senderStaffId")
                                 .and_then(Value::as_str)
@@ -240,7 +459,8 @@ pub fn spawn_dingtalk_connector(
                                 .unwrap_or_default()
                                 .to_owned();
 
-                            if text.is_empty() || user_id.is_empty() {
+                            if user_id.is_empty() || (text.is_empty() && file_attachments.is_empty())
+                            {
                                 continue;
                             }
                             let sink: Arc<dyn OutboundSink> = Arc::new(DingTalkWebhookSink {
@@ -252,17 +472,17 @@ pub fn spawn_dingtalk_connector(
                                     robot_id: robot_id.clone(),
                                     platform: MobilePlatformType::Dingtalk,
                                     session_key: format!("dingtalk:{robot_id}:{chat_id}"),
-                                    message_id: if message_id.is_empty() {
+                                    message_id: if dedup_id.is_empty() {
                                         Uuid::new_v4().to_string()
                                     } else {
-                                        message_id.to_owned()
+                                        dedup_id.to_owned()
                                     },
                                     user_id,
                                     user_name,
                                     chat_id,
                                     text,
                                     audio_attachments: Vec::new(),
-                                    file_attachments: Vec::new(),
+                                    file_attachments,
                                     sink,
                                 })
                                 .await;

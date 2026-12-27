@@ -11,6 +11,7 @@ use crate::handlers;
 use crate::phase2_handlers;
 use crate::phase3_handlers;
 use crate::phase4_handlers;
+use crate::sdk_handlers;
 use crate::state::PiguServerState;
 
 /// Builds the embeddable Phase 1 Strangler-Fig router containing all stateless host IO,
@@ -99,7 +100,12 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
     let db_routes = Router::new()
         .route("/global/health", get(handlers::health))
         .route("/api/info", get(handlers::server_info))
+        .route("/api/openapi.json", get(sdk_handlers::openapi_spec))
         .route("/api/location", get(handlers::location_get))
+        .route(
+            "/api/location/reload",
+            post(phase2_handlers::location_reload),
+        )
         .route("/api/vcs/init", post(handlers::vcs_init_handler))
         .route("/api/project", get(handlers::project_list))
         .route("/api/project/{project_id}", patch(handlers::project_update))
@@ -131,8 +137,30 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
         )
         .route("/api/model", get(phase2_handlers::model_list))
         .route("/api/model/default", get(phase2_handlers::model_default))
-        .route("/api/agent", get(phase2_handlers::agent_list))
-        .route("/api/agent/{agent_id}", get(phase2_handlers::agent_get))
+        .route(
+            "/api/agent",
+            get(phase2_handlers::agent_list).post(sdk_handlers::agent_register),
+        )
+        .route(
+            "/api/agent/{agent_id}",
+            get(phase2_handlers::agent_get).delete(sdk_handlers::agent_remove),
+        )
+        // Cross-language SDK callback tools
+        .route(
+            "/api/sdk/tool",
+            get(sdk_handlers::sdk_tool_list)
+                .post(sdk_handlers::sdk_tool_register)
+                .delete(sdk_handlers::sdk_tool_unregister_owner),
+        )
+        .route(
+            "/api/sdk/tool/{name}",
+            delete(sdk_handlers::sdk_tool_unregister),
+        )
+        .route("/api/sdk/tool/call", get(sdk_handlers::sdk_tool_call_list))
+        .route(
+            "/api/sdk/tool/call/{call_id}/reply",
+            post(sdk_handlers::sdk_tool_call_reply),
+        )
         // Phase 2: Sessions, Inbox, Messages, Execution Control
         .route(
             "/api/session",
@@ -180,6 +208,18 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
         .route(
             "/api/experimental/session/{session_id}/wait",
             post(phase2_handlers::session_wait),
+        )
+        .route(
+            "/api/session/{session_id}/background",
+            post(phase2_handlers::session_background),
+        )
+        .route(
+            "/api/session/{session_id}/generate",
+            post(phase2_handlers::session_generate),
+        )
+        .route(
+            "/api/experimental/session/import",
+            post(phase2_handlers::session_import),
         )
         .route(
             "/api/session/{session_id}/fork",
@@ -428,7 +468,23 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
             get(phase4_handlers::usage_limits),
         )
         .route("/api/reference", get(phase4_handlers::reference_list))
-        .route("/api/shell", get(phase4_handlers::shell_list))
+        .route(
+            "/api/shell",
+            get(phase4_handlers::shell_list).post(phase4_handlers::shell_create),
+        )
+        .route(
+            "/api/shell/{shell_id}",
+            get(phase4_handlers::shell_get).delete(phase4_handlers::shell_remove),
+        )
+        .route(
+            "/api/shell/{shell_id}/output",
+            get(phase4_handlers::shell_output),
+        )
+        .route(
+            "/api/websearch/provider",
+            get(phase4_handlers::websearch_providers),
+        )
+        .route("/api/websearch", post(phase4_handlers::websearch_query))
         .route(
             "/api/experimental/media/{hash}",
             get(phase4_handlers::media_get),
@@ -850,6 +906,8 @@ mod tests {
                 capabilities: ModelCapabilities::default(),
                 variants: Vec::new(),
                 status: "active".into(),
+                base_url: None,
+                modality: None,
             },
         );
         providers.register_override(
@@ -1587,6 +1645,373 @@ mod tests {
         let (after_msgs, _) = db.list_messages(&session_id, 10, 0, false).unwrap();
         assert_eq!(after_msgs.len(), 1);
         assert_eq!(after_msgs[0].id(), m1);
+
+        state.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn sdk_custom_agent_callback_tool_and_openapi_end_to_end() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use pigu_providers::{
+            ChatRequest, LlmProvider, ProviderRegistry, ProviderResult, StreamChunk,
+        };
+        use pigu_schema::event::event_types;
+        use pigu_schema::provider::{
+            ModelCapabilities, ModelCost, ModelInfo, ModelLimit, ProviderInfo, ProviderProtocol,
+        };
+        use pigu_tools::McpManager;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        struct ToolCallingProvider {
+            step: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ToolCallingProvider {
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                let current = self.step.fetch_add(1, Ordering::SeqCst);
+                if current == 0 {
+                    assert!(
+                        request.system.iter().any(|s| s.contains("SRE Persona")),
+                        "missing custom agent prompt: {:?}",
+                        request.system
+                    );
+                    assert!(
+                        request
+                            .system
+                            .iter()
+                            .any(|s| s.contains("Include tracking code")),
+                        "missing per-session system prompt: {:?}",
+                        request.system
+                    );
+                    assert!(
+                        request.tools.iter().any(|t| t.name == "lookup_order"),
+                        "missing SDK callback tool in LLM tool definitions"
+                    );
+                    let _ = tx
+                        .send(Ok(StreamChunk::ToolCall {
+                            id: "call_sdk_1".into(),
+                            name: "lookup_order".into(),
+                            arguments: serde_json::json!({ "orderId": "ORD-42" }),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(Ok(StreamChunk::Finish {
+                            reason: "tool_calls".into(),
+                        }))
+                        .await;
+                } else {
+                    let tool_reply = request
+                        .messages
+                        .iter()
+                        .find_map(|m| match m {
+                            pigu_providers::ChatMessage::ToolResult { content, .. } => {
+                                Some(content.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let _ = tx
+                        .send(Ok(StreamChunk::TextDelta(format!(
+                            "Order lookup result: {tool_reply}"
+                        ))))
+                        .await;
+                    let _ = tx
+                        .send(Ok(StreamChunk::Finish {
+                            reason: "stop".into(),
+                        }))
+                        .await;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        let providers = ProviderRegistry::empty();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "sdk-mock".into(),
+            ModelInfo {
+                id: "sdk-mock".into(),
+                provider_id: "mock".into(),
+                name: "SDK Mock".into(),
+                protocol: Some(ProviderProtocol::OpenAiChat),
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+                base_url: None,
+                modality: None,
+            },
+        );
+        providers.register_override(
+            ProviderInfo {
+                id: "mock".into(),
+                name: "Mock Provider".into(),
+                source: "custom".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models,
+            },
+            Arc::new(ToolCallingProvider {
+                step: AtomicUsize::new(0),
+            }),
+        );
+
+        let cfg = PiguServerConfig {
+            default_directory: workspace,
+            home_dir: dir.path().join("home"),
+            config_dir: dir.path().join("config"),
+            memory_data_dir: dir.path().join("data"),
+            advertised_urls: vec!["http://127.0.0.1:4096".into()],
+            password: None,
+        };
+        let state = PiguServerState::with_engine_parts(cfg, db, providers, McpManager::new(), true);
+        let app = build_standalone_router(state.clone());
+
+        // 1. OpenAPI spec endpoint
+        let oa_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oa_resp.status(), StatusCode::OK);
+        let oa_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(oa_resp.into_body(), 256 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(oa_json["openapi"], "3.1.0");
+        assert!(oa_json["paths"]["/api/sdk/tool"].is_object());
+        assert!(oa_json["paths"]["/api/agent"]["post"].is_object());
+
+        // 2. Register custom agent & verify built-in protection
+        let reg_agent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "ops-ai",
+                            "name": "Ops Assistant",
+                            "prompt": "SRE Persona: verify live data first."
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_agent.status(), StatusCode::OK);
+
+        let del_builtin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/agent/pigu")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_builtin.status(), StatusCode::CONFLICT);
+
+        // 3. Register cross-language SDK callback tool
+        let reg_tool = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sdk/tool")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "lookup_order",
+                            "description": "Look up order status by ID",
+                            "ownerID": "sdk-client-1",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "orderId": { "type": "string" } },
+                                "required": ["orderId"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_tool.status(), StatusCode::OK);
+
+        // 4. Create session bound to custom agent + per-session system prompt
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "agent": "ops-ai",
+                            "system": "Include tracking code in final response.",
+                            "model": { "providerID": "mock", "id": "sdk-mock" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let session_id = created["data"]["id"].as_str().unwrap().to_owned();
+
+        // 5. Subscribe to event bus to simulate external SDK replying to sdk.tool.requested over HTTP
+        let mut rx = state.engine().unwrap().bus().subscribe();
+        let app_for_reply = app.clone();
+        let reply_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if ev.event_type == event_types::SDK_TOOL_REQUESTED {
+                    let call_id = ev.data["callID"].as_str().unwrap().to_owned();
+                    let order_id = ev.data["input"]["orderId"].as_str().unwrap().to_owned();
+                    let reply_resp = app_for_reply
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::POST)
+                                .uri(format!("/api/sdk/tool/call/{call_id}/reply"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::json!({
+                                        "output": { "orderId": order_id, "status": "shipped", "tracking": "TRK-99" }
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(reply_resp.status(), StatusCode::NO_CONTENT);
+                    break;
+                }
+            }
+        });
+
+        // 6. Prompt and wait for full multi-step completion
+        let prompt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/prompt"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "text": "Where is ORD-42?" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt_resp.status(), StatusCode::OK);
+
+        let wait_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{session_id}/wait"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_resp.status(), StatusCode::NO_CONTENT);
+        reply_task.await.unwrap();
+
+        // 7. Verify final assistant message contains the external SDK tool output
+        let msgs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/session/{session_id}/message"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msgs_resp.status(), StatusCode::OK);
+        let msgs_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(msgs_resp.into_body(), 128 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let all_text = msgs_json.to_string();
+        assert!(
+            all_text.contains("TRK-99"),
+            "missing tool output in history: {all_text}"
+        );
+        assert!(all_text.contains("shipped"));
+
+        // 8. Owner cleanup & custom agent deletion
+        let del_owner = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/sdk/tool?ownerID=sdk-client-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_owner.status(), StatusCode::OK);
+
+        let del_agent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/agent/ops-ai")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_agent.status(), StatusCode::NO_CONTENT);
 
         state.shutdown_async().await;
     }

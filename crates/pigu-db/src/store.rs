@@ -10,7 +10,8 @@ use pigu_schema::project::{
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
     AssistantContent, AssistantTime, CreatedTime, ExternalSessionSummary, ExternalSourceApp,
-    ExternalTranscriptEntry, SessionMessage, SessionSummary, TokenUsage,
+    ExternalTranscriptEntry, SessionError, SessionMessage, SessionSummary, TokenUsage,
+    ToolCallState, ToolOutputContent, ToolTime,
 };
 use pigu_schema::worktree::WorktreeDirectory;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -19,10 +20,36 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{DbError, DbResult};
 use crate::migrate::{MigrationOutcome, OpenOptions, now_millis, open_and_prepare};
-use crate::paths::PiguPaths;
+use crate::paths::{PiguPaths, strip_windows_verbatim_prefix};
 
-const EXTERNAL_PARSER_VERSION: i64 = 8;
+/// Current Rust external session parser version stored in `session_v2.metadata.parserVersion`.
+pub const EXTERNAL_PARSER_VERSION: i64 = 9;
 const EXTERNAL_MESSAGE_SEQ_BASE: i64 = 1_000_000;
+
+/// Metadata snapshot used to decide whether an external session needs on-demand transcript refresh.
+#[derive(Debug, Clone)]
+pub struct ExternalRefreshTarget {
+    /// Source engine slug (`codex`, `claude`, `agy`, `deepseek-harness`, ...).
+    pub source: ExternalSourceApp,
+    /// Upstream conversation/thread ID.
+    pub external_id: String,
+    /// Stored transcript file path on disk (already stripped of `\\?\` prefix).
+    pub file_path: String,
+    /// Stored working directory.
+    pub directory: String,
+    /// Stored session title, if any.
+    pub title: Option<String>,
+    /// Last synced file byte size.
+    pub synced_file_size: u64,
+    /// Last synced file mtime (Unix ms).
+    pub synced_mtime_ms: i64,
+    /// Stored `metadata.parserVersion` (0 when absent).
+    pub parser_version: i64,
+    /// Current message count in `session_message`.
+    pub message_count: i64,
+    /// Whether the user explicitly detached/reverted this external session inside Pigu.
+    pub native_detached: bool,
+}
 
 /// High-level diagnostic counters for `pigu db status`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -590,8 +617,12 @@ impl PiguDb {
                     (0, false, false, 0, 0)
                 };
 
+            let clean_item_dir = strip_windows_verbatim_prefix(&item.directory);
+            let clean_file_path = strip_windows_verbatim_prefix(&item.file_path);
+
             let mut existing_meta_obj: Map<String, Value> = Map::new();
             let mut is_corrupted_v120 = false;
+            let mut needs_parser_upgrade = false;
             if let Some(ref prev) = existing {
                 if let Some(meta_str) = prev.metadata.as_deref()
                     && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(meta_str)
@@ -608,12 +639,28 @@ impl PiguDb {
                         return Ok(false);
                     }
 
+                    let stored_pv = map
+                        .get("parserVersion")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    needs_parser_upgrade = stored_pv < EXTERNAL_PARSER_VERSION;
+                    let has_verbatim_dir = prev.directory.starts_with(r"\\?\")
+                        || prev.directory.starts_with("//?/");
                     let same_size = map.get("syncedFileSize").and_then(Value::as_u64)
                         == Some(item.synced_file_size);
                     let same_mtime = map.get("syncedMtimeMs").and_then(Value::as_i64)
                         == Some(item.synced_mtime_ms);
+                    let incoming_len = i64::try_from(item.entries.len()).unwrap_or(i64::MAX);
                     let needs_messages = !item.entries.is_empty() && existing_msg_count == 0;
-                    if !is_corrupted_v120 && same_size && same_mtime && !needs_messages {
+                    let incoming_richer = incoming_len > existing_msg_count;
+                    if !is_corrupted_v120
+                        && !has_verbatim_dir
+                        && !needs_parser_upgrade
+                        && same_size
+                        && same_mtime
+                        && !needs_messages
+                        && !incoming_richer
+                    {
                         return Ok(false);
                     }
                     existing_meta_obj = map;
@@ -624,14 +671,16 @@ impl PiguDb {
 
             // Preserve non-fallback existing directory if the newly discovered one is a fallback dir.
             let (final_project_id, final_directory) = if let Some(ref prev) = existing
+                && !prev.directory.starts_with(r"\\?\")
+                && !prev.directory.starts_with("//?/")
                 && !is_fallback_project_dir(&prev.directory)
                 && Path::new(&prev.directory).is_dir()
-                && is_fallback_project_dir(&item.directory)
+                && is_fallback_project_dir(&clean_item_dir)
             {
                 (prev.project_id.clone(), prev.directory.clone())
             } else {
-                let pid = ensure_project_for_directory(conn, &item.directory)?;
-                (pid, item.directory.clone())
+                let pid = ensure_project_for_directory(conn, &clean_item_dir)?;
+                (pid, clean_item_dir.clone())
             };
 
             // Preserve intentional non-fallback titles on already healthy rows; repair broken fallback titles.
@@ -666,7 +715,7 @@ impl PiguDb {
                 "externalID".to_owned(),
                 Value::String(item.external_id.clone()),
             );
-            existing_meta_obj.insert("filePath".to_owned(), Value::String(item.file_path.clone()));
+            existing_meta_obj.insert("filePath".to_owned(), Value::String(clean_file_path));
             existing_meta_obj.insert(
                 "parserVersion".to_owned(),
                 Value::Number(EXTERNAL_PARSER_VERSION.into()),
@@ -738,9 +787,13 @@ impl PiguDb {
             )?;
 
             // Populate `session_message` safely without ever destroying richer existing history
-            // (such as TS-imported tool calls/compactions or longer transcripts).
+            // (such as TS-imported tool calls/compactions or longer transcripts), while upgrading
+            // earlier single-sentence stubs when parser v9 extracts a fuller conversation.
             if !item.entries.is_empty() {
                 let incoming_len = i64::try_from(item.entries.len()).unwrap_or(i64::MAX);
+                let replace_ext_messages = !has_native_msgs
+                    && ((!existing_has_rich_parts && incoming_len >= existing_msg_count)
+                        || (needs_parser_upgrade && incoming_len > existing_msg_count));
                 if existing_msg_count == 0 {
                     insert_external_entries_in_tx(
                         &tx,
@@ -750,10 +803,7 @@ impl PiguDb {
                         &item.entries,
                         EXTERNAL_MESSAGE_SEQ_BASE,
                     )?;
-                } else if !has_native_msgs
-                    && !existing_has_rich_parts
-                    && incoming_len >= existing_msg_count
-                {
+                } else if replace_ext_messages {
                     tx.execute(
                         "DELETE FROM session_part WHERE session_id = ?1 AND message_id LIKE 'msg_ext_%'",
                         params![item.id],
@@ -1186,12 +1236,196 @@ impl PiguDb {
 
         Ok(restored_sessions)
     }
+
+    /// Cleans any Windows verbatim `\\?\` or `//?/` prefixes stored in `project`, `worktree`, and
+    /// `session_v2` by earlier builds, merging duplicate project rows cleanly.
+    pub fn repair_windows_verbatim_paths(&self) -> DbResult<usize> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let mut repaired = 0_usize;
+
+            let dirty_sessions: Vec<(String, String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, directory, metadata
+                     FROM session_v2
+                     WHERE directory LIKE '\\\\?\\%'
+                        OR directory LIKE '//?/%'
+                        OR metadata LIKE '%\\\\\\\\?\\\\%'
+                        OR metadata LIKE '%//?/%'",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .flatten()
+                    .collect()
+            };
+
+            for (sid, dir, meta_opt) in dirty_sessions {
+                let clean_dir = strip_windows_verbatim_prefix(&dir);
+                let mut next_meta = meta_opt.clone();
+                if let Some(raw_meta) = meta_opt.as_deref()
+                    && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw_meta)
+                    && let Some(fp) = obj.get("filePath").and_then(Value::as_str)
+                {
+                    let clean_fp = strip_windows_verbatim_prefix(fp);
+                    if clean_fp != fp {
+                        obj.insert("filePath".to_owned(), Value::String(clean_fp));
+                        if let Ok(s) = serde_json::to_string(&Value::Object(obj)) {
+                            next_meta = Some(s);
+                        }
+                    }
+                }
+                if clean_dir != dir || next_meta != meta_opt {
+                    let pid = ensure_project_for_directory(&tx, &clean_dir)?;
+                    tx.execute(
+                        "UPDATE session_v2 SET project_id = ?1, directory = ?2, metadata = ?3 WHERE id = ?4",
+                        params![pid, clean_dir, next_meta, sid],
+                    )?;
+                    repaired += 1;
+                }
+            }
+
+            let dirty_projects: Vec<(String, String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, worktree, time_active
+                     FROM project
+                     WHERE worktree LIKE '\\\\?\\%' OR worktree LIKE '//?/%'",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .flatten()
+                    .collect()
+            };
+
+            for (old_pid, worktree, time_active) in dirty_projects {
+                let clean_wt = strip_windows_verbatim_prefix(&worktree);
+                if clean_wt == worktree {
+                    continue;
+                }
+                let new_pid = ensure_project_for_directory(&tx, &clean_wt)?;
+                if new_pid == old_pid {
+                    tx.execute(
+                        "UPDATE project SET worktree = ?1 WHERE id = ?2",
+                        params![clean_wt, old_pid],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE session_v2 SET project_id = ?1, directory = CASE WHEN directory = ?2 THEN ?3 ELSE directory END WHERE project_id = ?4",
+                        params![new_pid, worktree, clean_wt, old_pid],
+                    )?;
+                    tx.execute(
+                        "UPDATE OR IGNORE worktree SET project_id = ?1 WHERE project_id = ?2",
+                        params![new_pid, old_pid],
+                    )?;
+                    tx.execute(
+                        "UPDATE OR IGNORE permission SET project_id = ?1 WHERE project_id = ?2",
+                        params![new_pid, old_pid],
+                    )?;
+                    tx.execute(
+                        "UPDATE project SET time_active = MAX(COALESCE(time_active, 0), ?1) WHERE id = ?2",
+                        params![time_active, new_pid],
+                    )?;
+                    tx.execute("DELETE FROM project WHERE id = ?1", params![old_pid])?;
+                }
+                repaired += 1;
+            }
+
+            tx.commit()?;
+            Ok(repaired)
+        })
+    }
+
+    /// Reads lightweight external session metadata and message count for on-demand refresh checks.
+    pub fn get_external_session_refresh_target(
+        &self,
+        session_id: &str,
+    ) -> DbResult<Option<ExternalRefreshTarget>> {
+        if !session_id.starts_with("ses_ext_") {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let row: Option<(String, Option<String>, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT s.directory, s.title, s.metadata,
+                            (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id)
+                     FROM session_v2 s
+                     WHERE s.id = ?1",
+                    params![session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((directory, title, meta_opt, message_count)) = row else {
+                return Ok(None);
+            };
+            let meta_map = meta_opt
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.as_object().cloned());
+            let source = meta_map
+                .as_ref()
+                .and_then(|m| {
+                    m.get("source")
+                        .or_else(|| m.get("externalSource"))
+                        .and_then(Value::as_str)
+                })
+                .and_then(ExternalSourceApp::from_slug)
+                .or_else(|| ExternalSourceApp::from_session_id(session_id));
+            let Some(source) = source else {
+                return Ok(None);
+            };
+            let external_id = meta_map
+                .as_ref()
+                .and_then(|m| m.get("externalID").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let Some(external_id) = external_id else {
+                return Ok(None);
+            };
+            let file_path = meta_map
+                .as_ref()
+                .and_then(|m| {
+                    m.get("filePath")
+                        .or_else(|| m.get("externalFilePath"))
+                        .and_then(Value::as_str)
+                })
+                .map(strip_windows_verbatim_prefix)
+                .unwrap_or_default();
+            let synced_file_size = meta_map
+                .as_ref()
+                .and_then(|m| m.get("syncedFileSize").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let synced_mtime_ms = meta_map
+                .as_ref()
+                .and_then(|m| m.get("syncedMtimeMs").and_then(Value::as_i64))
+                .unwrap_or(0);
+            let parser_version = meta_map
+                .as_ref()
+                .and_then(|m| m.get("parserVersion").and_then(Value::as_i64))
+                .unwrap_or(0);
+            let native_detached = meta_map
+                .as_ref()
+                .and_then(|m| m.get("nativeSessionDetached").and_then(Value::as_bool))
+                == Some(true);
+
+            Ok(Some(ExternalRefreshTarget {
+                source,
+                external_id,
+                file_path,
+                directory: strip_windows_verbatim_prefix(&directory),
+                title,
+                synced_file_size,
+                synced_mtime_ms,
+                parser_version,
+                message_count,
+                native_detached,
+            }))
+        })
+    }
 }
 
 fn external_entry_time(entry: &ExternalTranscriptEntry) -> i64 {
     match entry {
         ExternalTranscriptEntry::User { time, .. }
-        | ExternalTranscriptEntry::Assistant { time, .. } => *time,
+        | ExternalTranscriptEntry::Assistant { time, .. }
+        | ExternalTranscriptEntry::Compaction { time, .. } => *time,
     }
 }
 
@@ -1376,6 +1610,7 @@ fn insert_external_entries_in_tx(
             ExternalTranscriptEntry::Assistant {
                 text,
                 thinking,
+                tools,
                 model,
                 time,
             } => {
@@ -1400,6 +1635,58 @@ fn insert_external_entries_in_tx(
                         completed: Some(*time),
                     });
                 }
+                for tool in tools {
+                    let state = if tool.is_error {
+                        ToolCallState::Error {
+                            input: tool.input.clone(),
+                            error: SessionError {
+                                error_type: "tool_error".to_owned(),
+                                message: if tool.output.trim().is_empty() {
+                                    "Tool execution failed".to_owned()
+                                } else {
+                                    tool.output.clone()
+                                },
+                                status: None,
+                                response: None,
+                                retry_after_ms: None,
+                            },
+                            content: (!tool.output.trim().is_empty()).then(|| {
+                                vec![ToolOutputContent::Text {
+                                    text: tool.output.clone(),
+                                }]
+                            }),
+                            metadata: None,
+                            started: None,
+                            completed: None,
+                        }
+                    } else {
+                        ToolCallState::Completed {
+                            input: tool.input.clone(),
+                            content: vec![ToolOutputContent::Text {
+                                text: if tool.output.trim().is_empty() {
+                                    "Done".to_owned()
+                                } else {
+                                    tool.output.clone()
+                                },
+                            }],
+                            metadata: None,
+                            started: None,
+                            completed: None,
+                        }
+                    };
+                    content.push(AssistantContent::Tool {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        executed: Some(true),
+                        native: None,
+                        state,
+                        time: Some(ToolTime {
+                            created: tool.time,
+                            ran: Some(tool.time),
+                            completed: Some(tool.time),
+                        }),
+                    });
+                }
                 if content.is_empty() {
                     continue;
                 }
@@ -1407,6 +1694,12 @@ fn insert_external_entries_in_tx(
                     || default_model.clone(),
                     |m| build_local_model_ref(source, Some(m)),
                 );
+                let finish =
+                    if !tools.is_empty() && text.as_ref().is_none_or(|t| t.trim().is_empty()) {
+                        "tool-calls"
+                    } else {
+                        "stop"
+                    };
                 SessionMessage::Assistant {
                     id: msg_id.clone(),
                     session_id: session_id.to_owned(),
@@ -1414,7 +1707,7 @@ fn insert_external_entries_in_tx(
                     model: item_model,
                     content,
                     snapshot: None,
-                    finish: Some("stop".to_owned()),
+                    finish: Some(finish.to_owned()),
                     raw_finish: None,
                     native: None,
                     error: None,
@@ -1429,6 +1722,28 @@ fn insert_external_entries_in_tx(
                     },
                 }
             }
+            ExternalTranscriptEntry::Compaction {
+                reason,
+                summary,
+                time,
+            } => SessionMessage::Compaction {
+                id: msg_id.clone(),
+                session_id: session_id.to_owned(),
+                status: "completed".to_owned(),
+                reason: if reason.trim().is_empty() {
+                    "auto".to_owned()
+                } else {
+                    reason.clone()
+                },
+                summary: summary.clone(),
+                model: Some(default_model.clone()),
+                native: None,
+                error: None,
+                cost: None,
+                tokens: None,
+                metadata: None,
+                time: CreatedTime { created: *time },
+            },
         };
 
         let data_json = serde_json::to_string(&msg)?;
@@ -1448,16 +1763,16 @@ fn insert_external_entries_in_tx(
         if let SessionMessage::Assistant { content, time, .. } = &msg {
             for (ordinal_idx, part) in content.iter().enumerate() {
                 let ordinal = i64::try_from(ordinal_idx).unwrap_or(0);
-                let part_type = match part {
-                    AssistantContent::Text { .. } => "text",
-                    AssistantContent::Reasoning { .. } => "reasoning",
-                    AssistantContent::Tool { .. } => "tool",
+                let (part_type, call_id) = match part {
+                    AssistantContent::Text { .. } => ("text", None),
+                    AssistantContent::Reasoning { .. } => ("reasoning", None),
+                    AssistantContent::Tool { id, .. } => ("tool", Some(id.as_str())),
                 };
                 let part_json = serde_json::to_string(part)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
-                    params![msg_id, session_id, ordinal, part_type, time.created, part_json],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                    params![msg_id, session_id, ordinal, part_type, call_id, time.created, part_json],
                 )?;
             }
         }
@@ -1527,6 +1842,8 @@ fn extract_owned_child_refs_from_kv(
 }
 
 pub(crate) fn ensure_project_for_directory(conn: &Connection, directory: &str) -> DbResult<String> {
+    let clean_dir = strip_windows_verbatim_prefix(directory);
+    let directory = clean_dir.as_str();
     if let Some(existing_id) = conn
         .query_row(
             "SELECT id FROM project WHERE worktree = ?1 LIMIT 1",
@@ -1785,6 +2102,7 @@ mod tests {
                 ExternalTranscriptEntry::Assistant {
                     text: Some("Working on it!".into()),
                     thinking: None,
+                    tools: Vec::new(),
                     model: Some("claude-sonnet-4".into()),
                     time: 1500,
                 },
@@ -1905,5 +2223,138 @@ mod tests {
             dir.path().display().to_string()
         );
         assert_eq!(restored.metadata.unwrap()["source"], "agy");
+    }
+
+    #[test]
+    fn repair_windows_verbatim_paths_cleans_and_merges_duplicate_projects() {
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        let clean_dir = r"C:\Users\alice\repo";
+        let dirty_dir = r"\\?\C:\Users\alice\repo";
+
+        db.with_conn(|conn| {
+            let clean_pid = ensure_project_for_directory(conn, clean_dir)?;
+            let mut hasher = Sha1::new();
+            hasher.update(dirty_dir.as_bytes());
+            let dirty_pid = hex::encode(hasher.finalize());
+            conn.execute(
+                "INSERT INTO project (id, worktree, vcs, time_created, time_updated, time_active, sandboxes)
+                 VALUES (?1, ?2, 'git', 1000, 1000, 5000, '[]')",
+                params![dirty_pid, dirty_dir],
+            )?;
+            let dirty_meta = serde_json::json!({
+                "source": "codex",
+                "filePath": r"\\?\C:\Users\alice\.codex\sessions\rollout.jsonl",
+                "parserVersion": 8
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, metadata, time_created, time_updated)
+                 VALUES ('ses_ext_codex_win1', ?1, 'ext-win1', ?2, 'Win session', '1.2.6', ?3, 1000, 5000)",
+                params![dirty_pid, dirty_dir, dirty_meta],
+            )?;
+            assert_ne!(clean_pid, dirty_pid);
+            Ok(())
+        })
+        .unwrap();
+
+        let repaired = db.repair_windows_verbatim_paths().unwrap();
+        assert!(repaired >= 2);
+
+        let projects = db.list_projects(false).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].canonical, clean_dir);
+
+        let session = db.get_session("ses_ext_codex_win1").unwrap().unwrap();
+        assert_eq!(session.location.directory, clean_dir);
+        assert_eq!(session.project_id, projects[0].id);
+        assert_eq!(
+            session.metadata.unwrap()["filePath"],
+            r"C:\Users\alice\.codex\sessions\rollout.jsonl"
+        );
+    }
+
+    #[test]
+    fn parser_v9_upgrades_existing_single_sentence_stub_with_full_history() {
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        let stub = ExternalSessionUpsert {
+            id: "ses_ext_codex_stub1".into(),
+            source: "codex".into(),
+            source_label: "Codex".into(),
+            external_id: "thread-stub1".into(),
+            directory: dir.path().display().to_string(),
+            title: "Explain auth".into(),
+            model: Some("gpt-5".into()),
+            created_at: 1000,
+            updated_at: 2000,
+            synced_file_size: 4096,
+            synced_mtime_ms: 2000,
+            file_path: "/tmp/rollout.jsonl.zst".into(),
+            entries: vec![ExternalTranscriptEntry::User {
+                text: "Explain auth".into(),
+                time: 1000,
+            }],
+        };
+        assert!(db.upsert_external_session(&stub).unwrap());
+
+        // Simulate older parserVersion = 8 stored in DB for this 1-sentence stub.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE session_v2 SET metadata = json_set(metadata, '$.parserVersion', 8) WHERE id = 'ses_ext_codex_stub1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let full = ExternalSessionUpsert {
+            entries: vec![
+                ExternalTranscriptEntry::User {
+                    text: "Explain auth".into(),
+                    time: 1000,
+                },
+                ExternalTranscriptEntry::Assistant {
+                    text: None,
+                    thinking: Some("Checking auth module".into()),
+                    tools: vec![pigu_schema::session::ExternalToolEntry {
+                        id: "call_1".into(),
+                        name: "read".into(),
+                        input: serde_json::json!({ "path": "auth.rs" }),
+                        output: "pub fn verify() {}".into(),
+                        is_error: false,
+                        time: 1200,
+                    }],
+                    model: Some("gpt-5".into()),
+                    time: 1200,
+                },
+                ExternalTranscriptEntry::Assistant {
+                    text: Some("Auth verifies bearer tokens.".into()),
+                    thinking: None,
+                    tools: Vec::new(),
+                    model: Some("gpt-5".into()),
+                    time: 1500,
+                },
+                ExternalTranscriptEntry::Compaction {
+                    reason: "auto".into(),
+                    summary: "Summarized earlier turns.".into(),
+                    time: 1800,
+                },
+            ],
+            ..stub
+        };
+
+        // Even with identical synced_file_size & synced_mtime_ms, parser v9 must upgrade the 1-sentence stub!
+        assert!(db.upsert_external_session(&full).unwrap());
+        let (msgs, _) = db
+            .list_messages("ses_ext_codex_stub1", 20, 0, false)
+            .unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].message_type(), "user");
+        assert_eq!(msgs[1].message_type(), "assistant");
+        assert_eq!(msgs[2].message_type(), "assistant");
+        assert_eq!(msgs[3].message_type(), "compaction");
     }
 }

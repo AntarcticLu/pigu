@@ -1,6 +1,8 @@
 import { Option, Schema } from "effect"
 import type { Bridge, BridgeMessage } from "@opencode/plugin/gui/host"
 import type {
+  DesktopAudioDeviceList,
+  DesktopAudioOutputInfo,
   DesktopAuth,
   DesktopBadge,
   DesktopCapture,
@@ -23,6 +25,7 @@ import type {
   DesktopRecordingBundleInfo,
   DesktopRecordingFileRead,
   DesktopRecordingFinalized,
+  DesktopRecordingRootDirInfo,
   DesktopRecordingSession,
   DesktopRecordingStartOptions,
   DesktopSecretBackend,
@@ -80,6 +83,23 @@ const OpenOverlayResultSchema = Schema.Struct({
   width: Schema.Number,
   height: Schema.Number,
   scaleFactor: Schema.Number,
+})
+
+const AudioDeviceSchema = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  isDefault: Schema.Boolean,
+})
+
+const AudioDeviceListSchema = Schema.Struct({
+  inputs: Schema.Array(AudioDeviceSchema),
+  outputs: Schema.Array(AudioDeviceSchema),
+})
+
+const AudioOutputInfoSchema = Schema.Struct({
+  sampleRate: Schema.Number,
+  channels: Schema.Number,
+  deviceId: Schema.String,
 })
 
 const MediaCapabilitiesSchema = Schema.Struct({
@@ -171,6 +191,11 @@ const RecordingDeleteBundleSchema = Schema.Struct({
   deleted: Schema.Boolean,
 })
 
+const RecordingResolveRootDirSchema = Schema.Struct({
+  rootDir: Schema.String,
+  exists: Schema.Boolean,
+})
+
 const SecretBackendSchema = Schema.Literals(["keychain", "dpapi", "secret-service", "local-file"])
 const SecretBackendResponseSchema = Schema.Struct({ backend: SecretBackendSchema })
 const SecretGetSchema = Schema.Struct({ value: Schema.NullOr(Schema.String) })
@@ -238,6 +263,8 @@ const decodeDisplay = Schema.decodeUnknownOption(DisplayInfoSchema)
 const decodeDisplays = Schema.decodeUnknownOption(DisplayInfoListSchema)
 const decodeOpenOverlay = Schema.decodeUnknownOption(OpenOverlayResultSchema)
 const decodeCapabilities = Schema.decodeUnknownOption(MediaCapabilitiesSchema)
+const decodeAudioDeviceList = Schema.decodeUnknownOption(AudioDeviceListSchema)
+const decodeAudioOutputInfo = Schema.decodeUnknownOption(AudioOutputInfoSchema)
 const decodeOpenSurface = Schema.decodeUnknownOption(OpenSurfaceResultSchema)
 const decodeDelivered = Schema.decodeUnknownOption(DeliveredResultSchema)
 const decodeBridgeEvent = Schema.decodeUnknownOption(BridgeEventIdSchema)
@@ -251,6 +278,7 @@ const decodeRecordingBundles = Schema.decodeUnknownOption(RecordingBundleListSch
 const decodeRecordingReadFile = Schema.decodeUnknownOption(RecordingReadFileSchema)
 const decodeRecordingOpenFile = Schema.decodeUnknownOption(RecordingOpenFileSchema)
 const decodeRecordingDeleteBundle = Schema.decodeUnknownOption(RecordingDeleteBundleSchema)
+const decodeRecordingResolveRootDir = Schema.decodeUnknownOption(RecordingResolveRootDirSchema)
 const decodeSecretBackend = Schema.decodeUnknownOption(SecretBackendResponseSchema)
 const decodeSecretGet = Schema.decodeUnknownOption(SecretGetSchema)
 const decodeSecretSet = Schema.decodeUnknownOption(SecretSetSchema)
@@ -302,6 +330,7 @@ export function createDesktopNativeCapabilities(
 
   const secretNamespace = `plugin:${pluginId}`
   let badgeTouched = false
+  let audioOutputActive = false
 
   const activeCaptureStops = new Set<() => Promise<void>>()
   const activeOverlayIds = new Set<string>()
@@ -391,6 +420,13 @@ export function createDesktopNativeCapabilities(
         .catch(() => undefined)
     })
     activeRecordingIds.clear()
+
+    if (audioOutputActive) {
+      audioOutputActive = false
+      void bridge
+        .call({ ipc: "desktop.media", method: "stopAudioOutput", input: {} })
+        .catch(() => undefined)
+    }
 
     if (badgeTouched) {
       badgeTouched = false
@@ -559,6 +595,48 @@ export function createDesktopNativeCapabilities(
       const parsed = Option.getOrUndefined(decodeCapabilities(raw))
       if (!parsed) throw new Error("Invalid media capabilities response from desktop host")
       return parsed
+    },
+
+    async listAudioDevices(): Promise<DesktopAudioDeviceList> {
+      const raw = await bridge.call({
+        ipc: "desktop.media",
+        method: "listAudioDevices",
+        input: {},
+      })
+      return Option.getOrElse(decodeAudioDeviceList(raw), (): DesktopAudioDeviceList => ({
+        inputs: [],
+        outputs: [],
+      }))
+    },
+
+    async startAudioOutput(options?: { readonly deviceId?: string }): Promise<DesktopAudioOutputInfo> {
+      const raw = await bridge.call({
+        ipc: "desktop.media",
+        method: "startAudioOutput",
+        input: options ?? {},
+      })
+      const parsed = Option.getOrUndefined(decodeAudioOutputInfo(raw))
+      if (!parsed) throw new Error("Invalid startAudioOutput response from desktop host")
+      audioOutputActive = true
+      return parsed
+    },
+
+    async pushAudioOutput(pcm16Base64: string): Promise<void> {
+      if (!audioOutputActive) return
+      await bridge.call({
+        ipc: "desktop.media",
+        method: "pushAudioOutput",
+        input: { pcm16Base64 },
+      })
+    },
+
+    async stopAudioOutput(): Promise<void> {
+      audioOutputActive = false
+      await bridge.call({
+        ipc: "desktop.media",
+        method: "stopAudioOutput",
+        input: {},
+      })
     },
 
     async openSurface(options: DesktopMediaSurfaceOptions): Promise<DesktopMediaSurfaceHandle> {
@@ -758,6 +836,28 @@ export function createDesktopNativeCapabilities(
         content: null,
         bytes: 0,
       }))
+    },
+
+    async writeBundleFile(options) {
+      const raw = await bridge.call({
+        ipc: "desktop.recording",
+        method: "writeBundleFile",
+        input: options,
+      })
+      const parsed = Option.getOrUndefined(decodeRecordingWrite(raw))
+      if (!parsed) throw new Error("Invalid desktop.recording writeBundleFile response from desktop host")
+      return parsed
+    },
+
+    async resolveRootDir(options): Promise<DesktopRecordingRootDirInfo> {
+      const raw = await bridge.call({
+        ipc: "desktop.recording",
+        method: "resolveRootDir",
+        input: options ?? {},
+      })
+      const parsed = Option.getOrUndefined(decodeRecordingResolveRootDir(raw))
+      if (!parsed) throw new Error("Invalid desktop.recording resolveRootDir response from desktop host")
+      return parsed
     },
 
     async openBundleFile(options): Promise<boolean> {

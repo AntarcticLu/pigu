@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.pigu</groupId>
+    <artifactId>pigu-sdk</artifactId>
+    <version>1.2.7</version>
+    <packaging>jar</packaging>
+
+    <name>Pigu Java SDK</name>
+    <description>Zero-dependency Java 17+ SDK for the pure-Rust Pigu AI workspace kernel (HTTP/SSE and stdio JSON-RPC)</description>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>17</maven.compiler.release>
+    </properties>
+
+    <dependencies>
+        <!-- Zero runtime dependencies: uses JDK 17+ java.net.http and standard library only -->
+    </dependencies>
+</project>

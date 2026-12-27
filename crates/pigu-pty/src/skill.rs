@@ -47,7 +47,7 @@ pub fn discover_skills(
         if !root.is_dir() {
             continue;
         }
-        let resolved_root = std::fs::canonicalize(&root).unwrap_or(root);
+        let resolved_root = crate::fs::canonicalize_clean(&root).unwrap_or(root);
         for file_path in scan_skill_files(&resolved_root) {
             let Ok(raw) = std::fs::read_to_string(&file_path) else {
                 continue;
@@ -65,7 +65,7 @@ fn collect_skill_roots(location_dir: &Path, config: &SkillDiscoveryConfig) -> Ve
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |dir: PathBuf| {
-        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let key = crate::fs::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
         if seen.insert(key) {
             ordered.push(dir);
         }
@@ -134,9 +134,10 @@ fn collect_skill_roots(location_dir: &Path, config: &SkillDiscoveryConfig) -> Ve
 
     // Ancestor project skill directories (outermost -> innermost so closest directory wins).
     let mut ancestors = Vec::new();
-    let mut cursor = std::fs::canonicalize(location_dir).ok();
+    let canonical_home = crate::fs::canonicalize_clean(home).unwrap_or_else(|_| home.clone());
+    let mut cursor = crate::fs::canonicalize_clean(location_dir).ok();
     while let Some(dir) = cursor {
-        if dir == *home {
+        if dir == canonical_home {
             break;
         }
         let has_vcs = dir.join(".git").exists() || dir.join(".hg").exists();

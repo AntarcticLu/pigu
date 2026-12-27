@@ -87,6 +87,8 @@ pub struct TurnSnapshotRange {
 pub struct SessionListFilter {
     /// Filter by owning project ID.
     pub project_id: Option<String>,
+    /// Filter by exact workspace directory path.
+    pub directory: Option<String>,
     /// Filter by parent session ID (`Some(id)` for children of `id`).
     pub parent_id: Option<String>,
     /// When `true`, only return top-level sessions (`parent_id IS NULL`).
@@ -95,6 +97,8 @@ pub struct SessionListFilter {
     pub search: Option<String>,
     /// Include archived sessions when `true`.
     pub include_archived: bool,
+    /// Sort oldest-first when `true` (default `false` = newest-first).
+    pub ascending: bool,
     /// Maximum rows to return (default 50, capped at 500).
     pub limit: usize,
     /// Offset for cursor pagination.
@@ -238,6 +242,12 @@ impl PiguDb {
                 bound.push(pid.clone());
                 clauses.push(format!("project_id = ?{}", bound.len()));
             }
+            if let Some(dir) = &filter.directory
+                && !dir.trim().is_empty()
+            {
+                bound.push(dir.trim().to_owned());
+                clauses.push(format!("directory = ?{}", bound.len()));
+            }
             if let Some(parent_id) = &filter.parent_id {
                 bound.push(parent_id.clone());
                 clauses.push(format!("parent_id = ?{}", bound.len()));
@@ -259,6 +269,7 @@ impl PiguDb {
             } else {
                 format!("WHERE {}", clauses.join(" AND "))
             };
+            let order_dir = if filter.ascending { "ASC" } else { "DESC" };
             let limit_idx = bound.len() + 1;
             let offset_idx = bound.len() + 2;
 
@@ -266,7 +277,7 @@ impl PiguDb {
                 "SELECT {SESSION_COLUMNS}
                  FROM session_v2
                  {where_sql}
-                 ORDER BY time_updated DESC, id DESC
+                 ORDER BY time_updated {order_dir}, id {order_dir}
                  LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
             );
 
@@ -303,8 +314,9 @@ impl PiguDb {
                 .ok_or_else(|| DbError::SessionNotFound(session_id.to_owned()))?;
 
             let title = match &patch.title {
-                Some(t) if !t.trim().is_empty() => Some(t.trim().to_owned()),
-                _ => existing.title.clone(),
+                Some(t) if t.trim().is_empty() => None,
+                Some(t) => Some(t.trim().to_owned()),
+                None => existing.title.clone(),
             };
             let metadata_json = match &patch.metadata {
                 Some(val) => Some(serde_json::to_string(val)?),
@@ -1068,12 +1080,12 @@ impl PiguDb {
         })
     }
 
-    /// Updates an existing saved permission rule by ID.
+    /// Updates an existing saved permission rule by ID (preserving omitted fields).
     pub fn update_saved_permission(
         &self,
         id: &str,
-        action: &str,
-        resource: &str,
+        action: Option<&str>,
+        resource: Option<&str>,
     ) -> DbResult<PermissionSaved> {
         let now = now_millis();
         self.with_conn(|conn| {
@@ -1089,25 +1101,33 @@ impl PiguDb {
             let Some(prev) = existing else {
                 return Err(DbError::PermissionNotFound(id.to_owned()));
             };
+            let next_action = action
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&prev.action);
+            let next_resource = resource
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&prev.resource);
 
             let dup: Option<String> = conn
                 .query_row(
                     "SELECT id FROM permission
                      WHERE project_id = ?1 AND action = ?2 AND resource = ?3 AND id != ?4",
-                    params![prev.project_id, action, resource, id],
+                    params![prev.project_id, next_action, next_resource, id],
                     |r| r.get(0),
                 )
                 .optional()?;
             if dup.is_some() {
                 return Err(DbError::PermissionConflict {
-                    action: action.to_owned(),
-                    resource: resource.to_owned(),
+                    action: next_action.to_owned(),
+                    resource: next_resource.to_owned(),
                 });
             }
 
             conn.execute(
                 "UPDATE permission SET action = ?1, resource = ?2, time_updated = ?3 WHERE id = ?4",
-                params![action, resource, now, id],
+                params![next_action, next_resource, now, id],
             )?;
 
             conn.query_row(
@@ -1126,6 +1146,42 @@ impl PiguDb {
         self.with_conn(|conn| {
             let affected = conn.execute("DELETE FROM permission WHERE id = ?1", params![id])?;
             Ok(affected > 0)
+        })
+    }
+
+    /// Stores (or ignores if already present) a content-addressed binary media blob in `blob`.
+    pub fn put_blob(
+        &self,
+        hash: &str,
+        mime: &str,
+        data: &[u8],
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> DbResult<()> {
+        let now = now_millis();
+        let byte_len = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        let w = width.map(i64::from);
+        let h = height.map(i64::from);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO blob (hash, mime, bytes, width, height, data, time_created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![hash, mime, byte_len, w, h, data, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reads one content-addressed media blob `(mime, bytes)` by SHA-256 hash from `blob`.
+    pub fn get_blob(&self, hash: &str) -> DbResult<Option<(String, Vec<u8>)>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT mime, data FROM blob WHERE hash = ?1",
+                params![hash],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(DbError::from)
         })
     }
 
@@ -2203,7 +2259,7 @@ mod tests {
             1
         );
         let updated = db
-            .update_saved_permission(&saved.id, "shell", "cargo *")
+            .update_saved_permission(&saved.id, Some("shell"), Some("cargo *"))
             .unwrap();
         assert_eq!(updated.resource, "cargo *");
         assert!(db.remove_saved_permission(&saved.id).unwrap());

@@ -228,3 +228,99 @@ pub fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     }
     chunks
 }
+
+/// Builds a `multipart/form-data` payload with text fields and one binary file part.
+#[must_use]
+pub(crate) fn build_multipart_body(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    file_name: &str,
+    mime_type: &str,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(data.len() + 512);
+    for (k, v) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+        );
+    }
+    let safe_name = file_name.replace(['"', '\r', '\n'], "_");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{file_field}\"; filename=\"{safe_name}\"\r\nContent-Type: {mime_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Decrypts an AES-256-CBC payload with PKCS#7 padding (supporting both 16-byte and 32-byte blocks).
+#[must_use]
+pub(crate) fn decrypt_aes_256_cbc(
+    ciphertext: &[u8],
+    key: &[u8; 32],
+    iv: &[u8; 16],
+) -> Option<Vec<u8>> {
+    use aes::Aes256;
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockDecrypt as _, KeyInit as _};
+
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return None;
+    }
+    let cipher = Aes256::new(GenericArray::from_slice(key));
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for chunk in ciphertext.chunks_exact(16) {
+        let mut block_arr = [0u8; 16];
+        block_arr.copy_from_slice(chunk);
+        let block = GenericArray::from_mut_slice(&mut block_arr);
+        cipher.decrypt_block(block);
+        for (b, p) in block_arr.iter_mut().zip(prev.iter()) {
+            *b ^= *p;
+        }
+        out.extend_from_slice(&block_arr);
+        prev.copy_from_slice(chunk);
+    }
+    let pad = usize::from(*out.last()?);
+    if pad == 0 || pad > 32 || pad > out.len() {
+        return Some(out);
+    }
+    let split = out.len() - pad;
+    let expected = u8::try_from(pad).ok()?;
+    if out[split..].iter().all(|&b| b == expected) {
+        out.truncate(split);
+    }
+    Some(out)
+}
+
+/// Infers a MIME type from a filename extension, falling back to `fallback`.
+#[must_use]
+pub(crate) fn guess_mime_from_name(file_name: &str, fallback: &str) -> String {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "txt" | "md" | "log" | "rs" | "ts" | "tsx" | "js" | "py" | "json" | "toml" | "yaml"
+        | "yml" => "text/plain",
+        _ => fallback,
+    }
+    .to_owned()
+}

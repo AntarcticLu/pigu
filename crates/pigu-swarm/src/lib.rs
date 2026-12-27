@@ -9,6 +9,6 @@ pub mod swarm;
 pub mod worktree;
 
 pub use error::{SwarmError, SwarmResult};
-pub use remote::RemoteServerRegistry;
+pub use remote::{RemoteServerRegistry, extract_remote_assistant_result};
 pub use subagent::SubagentManager;
 pub use swarm::SwarmManager;

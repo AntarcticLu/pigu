@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { encodeFilePath, getDirectory, getFilename, getFilenameTruncated, truncateMiddle } from "./path.js"
+import {
+  comparablePath,
+  containsDirectory,
+  encodeFilePath,
+  getDirectory,
+  getFilename,
+  getFilenameTruncated,
+  truncateMiddle,
+} from "./path.js"
 
 describe("client paths", () => {
   test("reads POSIX and Windows paths with the same rules", () => {
@@ -36,6 +44,14 @@ describe("client paths", () => {
   test("keeps filename truncation stable", () => {
     expect(getFilenameTruncated("/repo/long-component-name.tsx", 16)).toBe("long-compon….tsx")
     expect(truncateMiddle("abcdefghijklmnop", 9)).toBe("abcd…mnop")
+  })
+
+  test("strips Windows verbatim prefixes in comparablePath and containsDirectory", () => {
+    expect(comparablePath("\\\\?\\C:\\Users\\alice\\project\\")).toBe("C:/Users/alice/project")
+    expect(comparablePath("//?/C:/Users/alice/project")).toBe("C:/Users/alice/project")
+    expect(comparablePath("\\\\?\\UNC\\server\\share\\repo")).toBe("//server/share/repo")
+    expect(containsDirectory("C:\\Users\\alice\\project", "\\\\?\\C:\\Users\\alice\\project\\sub")).toBe(true)
+    expect(containsDirectory("\\\\?\\C:\\Users\\alice\\project", "c:/users/alice/project")).toBe(true)
   })
 
   test("truncates in the middle without overflowing small widths", () => {

@@ -61,6 +61,18 @@ pub enum MobileCommand {
         /// Optional user ID argument.
         arg: String,
     },
+    /// `.allow` / `.always` / `.deny` (reply to a pending permission request).
+    Approve {
+        /// Decision (`once`, `always`, `reject`).
+        decision: String,
+        /// Optional specific permission request ID.
+        id: String,
+    },
+    /// Unrecognized dot-command (replies with friendly usage hint instead of forwarding to LLM).
+    Unknown {
+        /// Original unrecognized command head.
+        raw: String,
+    },
     /// Regular natural-language prompt forwarded to the active Pigu session.
     Prompt {
         /// Prompt text.
@@ -95,6 +107,12 @@ pub fn parse_mobile_input(raw: &str) -> MobileCommand {
     if body.is_empty() {
         return MobileCommand::Help;
     }
+    // Ellipsis messages like `...hello` or `..` are natural text, not dot-commands.
+    if body.starts_with('.') || body.starts_with('。') || body.starts_with('．') {
+        return MobileCommand::Prompt {
+            text: trimmed.to_owned(),
+        };
+    }
 
     let mut parts = body.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or_default().to_ascii_lowercase();
@@ -106,6 +124,18 @@ pub fn parse_mobile_input(raw: &str) -> MobileCommand {
         "whoami" => MobileCommand::Whoami,
         "stop" | "abort" | "cancel" => MobileCommand::Stop,
         "skip" => MobileCommand::Skip,
+        "allow" | "approve" | "once" | "y" | "yes" => MobileCommand::Approve {
+            decision: "once".to_owned(),
+            id: rest.to_owned(),
+        },
+        "always" => MobileCommand::Approve {
+            decision: "always".to_owned(),
+            id: rest.to_owned(),
+        },
+        "deny" | "reject" | "n" | "no" => MobileCommand::Approve {
+            decision: "reject".to_owned(),
+            id: rest.to_owned(),
+        },
         "ps" | "btw" | "steer" => MobileCommand::Steer {
             text: rest.to_owned(),
         },
@@ -139,12 +169,34 @@ pub fn parse_mobile_input(raw: &str) -> MobileCommand {
             arg: rest.to_owned(),
         },
         "project" | "p" => {
-            let (sub, arg) = split_sub_arg(rest, "list");
-            MobileCommand::Project { sub, arg }
+            if let Some(q) = rest.strip_prefix('?') {
+                MobileCommand::Project {
+                    sub: "search".to_owned(),
+                    arg: q.trim().to_owned(),
+                }
+            } else {
+                let (sub, arg) = split_sub_arg(rest, "list");
+                match sub.as_str() {
+                    "list" | "ls" | "switch" | "use" | "new" | "search" | "remote" | "local" => {
+                        MobileCommand::Project { sub, arg }
+                    }
+                    _ => MobileCommand::Project {
+                        sub: "switch".to_owned(),
+                        arg: rest.to_owned(),
+                    },
+                }
+            }
         }
         "chat" | "c" | "session" | "s" => {
             let (sub, arg) = split_sub_arg(rest, "list");
-            MobileCommand::Chat { sub, arg }
+            match sub.as_str() {
+                "list" | "ls" | "new" | "switch" | "use" | "history" | "name" | "rename"
+                | "compact" | "delete" | "rm" | "undo" => MobileCommand::Chat { sub, arg },
+                _ => MobileCommand::Chat {
+                    sub: "switch".to_owned(),
+                    arg: rest.to_owned(),
+                },
+            }
         }
         "model" | "m" => {
             if rest.is_empty() {
@@ -178,9 +230,7 @@ pub fn parse_mobile_input(raw: &str) -> MobileCommand {
             let (sub, arg) = split_sub_arg(rest, "list");
             MobileCommand::Access { sub, arg }
         }
-        _ => MobileCommand::Prompt {
-            text: trimmed.to_owned(),
-        },
+        _ => MobileCommand::Unknown { raw: head },
     }
 }
 

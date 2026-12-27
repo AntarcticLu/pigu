@@ -51,13 +51,24 @@ impl EventBus {
         directory: Option<&str>,
         data: Value,
     ) -> ServerEvent {
+        self.publish_with_id(self.next_event_id(), event_type, directory, data)
+    }
+
+    /// Publishes one [`ServerEvent`] with an explicit event ID (e.g. matching `msg_` -> `evt_`).
+    pub fn publish_with_id(
+        &self,
+        id: impl Into<String>,
+        event_type: impl Into<String>,
+        directory: Option<&str>,
+        data: Value,
+    ) -> ServerEvent {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| i64::try_from(d.as_millis()).ok());
 
         let event = ServerEvent {
-            id: self.next_event_id(),
+            id: id.into(),
             event_type: event_type.into(),
             created: now_ms,
             location: directory.map(|dir| LocationRef {

@@ -1517,10 +1517,61 @@ export interface DesktopMediaSurfaceHandle {
   close(): Promise<void>
 }
 
+/** Descriptor for a native OS audio input (microphone) or output (speaker) device. */
+export interface DesktopAudioDevice {
+  /** Stable identifier passed back to `getUserMedia` or `startAudioOutput`. */
+  readonly id: string
+  /** Human-readable device label from the OS audio stack. */
+  readonly label: string
+  /** True when this device is the current OS default input/output device. */
+  readonly isDefault: boolean
+}
+
+/** Snapshot of available OS audio input and output devices returned by `DesktopMedia.listAudioDevices`. */
+export interface DesktopAudioDeviceList {
+  /** Available OS audio input (microphone) devices. */
+  readonly inputs: readonly DesktopAudioDevice[]
+  /** Available OS audio output (speaker) devices. */
+  readonly outputs: readonly DesktopAudioDevice[]
+}
+
+/** Hardware configuration returned when starting a native speaker output stream. */
+export interface DesktopAudioOutputInfo {
+  /** Negotiated output sample rate in Hz. */
+  readonly sampleRate: number
+  /** Number of output audio channels. */
+  readonly channels: number
+  /** Resolved OS device identifier actually opened for playback. */
+  readonly deviceId: string
+}
+
 /** Host media capability discovery and secure-origin child WebView surface API. */
 export interface DesktopMedia {
   /** Reports which native media, capture, overlay, and secure-surface features are available on this host. */
   capabilities(): Promise<DesktopMediaCapabilities>
+  /**
+   * Enumerates available OS microphones and speakers directly from the native audio host
+   * (works on macOS WKWebView where browser `enumerateDevices` omits output devices).
+   */
+  listAudioDevices?(): Promise<DesktopAudioDeviceList>
+  /**
+   * Starts a native OS speaker output stream on a specific output device (useful on macOS WKWebView
+   * where `HTMLAudioElement.setSinkId` is unavailable).
+   *
+   * @param options - Optional output device selection parameters.
+   */
+  startAudioOutput?(options?: {
+    /** Target OS output device identifier; omits or empty to use the system default speaker. */
+    readonly deviceId?: string
+  }): Promise<DesktopAudioOutputInfo>
+  /**
+   * Appends a base64-encoded mono little-endian PCM16 chunk to the active native speaker output stream.
+   *
+   * @param pcm16Base64 - Base64-encoded mono signed 16-bit little-endian PCM audio payload.
+   */
+  pushAudioOutput?(pcm16Base64: string): Promise<void>
+  /** Stops the active native speaker output stream cleanly. */
+  stopAudioOutput?(): Promise<void>
   /**
    * Opens an isolated secure-origin child WebView surface (with full `getUserMedia` camera & hardware AEC on macOS).
    *
@@ -1582,7 +1633,7 @@ export interface DesktopAuth {
 
 /** Options for `DesktopRecording.startSession`. */
 export interface DesktopRecordingStartOptions {
-  /** Safe relative root directory under the user's home folder (e.g. `"PiguMeet/Recordings"`). */
+  /** Storage root directory (relative to home such as `"PiguMeet/Recordings"`, `~/...`, or validated absolute path). */
   readonly rootDir?: string
   /** Base folder name for this bundle; numeric suffixes are added automatically on collision. */
   readonly folderName: string
@@ -1590,6 +1641,14 @@ export interface DesktopRecordingStartOptions {
   readonly subdirs?: readonly string[]
   /** Optional initial UTF-8 text files (such as a draft `"manifest.json"`) to write immediately. */
   readonly initialFiles?: Readonly<Record<string, string>>
+}
+
+/** Result returned by `DesktopRecording.resolveRootDir`. */
+export interface DesktopRecordingRootDirInfo {
+  /** Resolved absolute storage root directory path on disk. */
+  readonly rootDir: string
+  /** Whether the resolved directory currently exists on disk. */
+  readonly exists: boolean
 }
 
 /** Result returned by `DesktopRecordingSession.finalize`. */
@@ -1701,6 +1760,37 @@ export interface DesktopRecording {
     /** Bundle-relative path (1-2 segments deep, e.g. `"minutes.md"`). */
     readonly relativePath: string
   }): Promise<DesktopRecordingFileRead>
+  /**
+   * Writes or updates a file (UTF-8 text or base64 binary) inside an existing finalized recording bundle.
+   *
+   * @param options - Target root directory, bundle ID, bundle-relative path, and content.
+   */
+  writeBundleFile?(options: {
+    /** Storage root directory (relative to home, `~/...`, or validated absolute path). */
+    readonly rootDir?: string
+    /** Target bundle directory name. */
+    readonly bundleId: string
+    /** Bundle-relative path (1-2 segments deep, e.g. `"minutes.md"` or `"manifest.json"`). */
+    readonly relativePath: string
+    /** Plain UTF-8 text content. */
+    readonly text?: string
+    /** Base64-encoded binary content (optional data-URL prefix allowed). */
+    readonly dataBase64?: string
+  }): Promise<{
+    /** Normalized forward-slash relative path inside the bundle. */
+    readonly relativePath: string
+    /** Total bytes written. */
+    readonly bytes: number
+  }>
+  /**
+   * Resolves and validates a configured `rootDir` into its absolute local directory path.
+   *
+   * @param options - Optional root directory setting; defaults to the host default when omitted.
+   */
+  resolveRootDir?(options?: {
+    /** Storage root directory (relative to home, `~/...`, or validated absolute path). */
+    readonly rootDir?: string
+  }): Promise<DesktopRecordingRootDirInfo>
   /**
    * Opens a file inside a saved recording bundle (such as `minutes.html` or `meeting.mp4`) with the OS default app.
    *

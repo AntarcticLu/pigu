@@ -13,13 +13,15 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::multimodal::protocol_base_url;
+use crate::multimodal::{protocol_base_url, sanitize_tool_schema};
 use crate::sse::{
     SseParser, next_stream_chunk, parse_retry_after_ms, parse_should_retry, stream_idle_timeout,
 };
 use crate::types::{
     AssistantMessageBlock, ChatMessage, ChatRequest, LlmProvider, StreamChunk, UserContentPart,
 };
+
+const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// Google Gemini HTTP SSE client.
 #[derive(Debug, Clone)]
@@ -53,65 +55,107 @@ impl GeminiProvider {
 
 fn build_gemini_body(request: &ChatRequest) -> Value {
     let mut contents = Vec::new();
+    let mut pending_fn_responses: Vec<Value> = Vec::new();
+    let flush_fn_responses = |out: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            out.push(json!({ "role": "user", "parts": std::mem::take(pending) }));
+        }
+    };
+
     for msg in &request.messages {
         match msg {
+            ChatMessage::ToolResult {
+                tool_call_id,
+                name,
+                content,
+                is_error,
+            } => {
+                let mut resp_obj = json!({
+                    "name": name,
+                    "response": {
+                        "output": content,
+                        "is_error": is_error,
+                    }
+                });
+                if !tool_call_id.is_empty()
+                    && let Some(map) = resp_obj.as_object_mut()
+                {
+                    map.insert("id".to_owned(), Value::String(tool_call_id.clone()));
+                }
+                pending_fn_responses.push(json!({ "functionResponse": resp_obj }));
+            }
             ChatMessage::User(parts) => {
-                let gparts = parts
-                    .iter()
-                    .map(|p| match p {
-                        UserContentPart::Text(t) => json!({ "text": t }),
-                        UserContentPart::ImageBase64 { mime, data } => json!({
-                            "inlineData": { "mimeType": mime, "data": data }
-                        }),
-                    })
-                    .collect::<Vec<_>>();
+                let mut gparts = std::mem::take(&mut pending_fn_responses);
+                for p in parts {
+                    match p {
+                        UserContentPart::Text(t) => gparts.push(json!({ "text": t })),
+                        UserContentPart::ImageBase64 { mime, data }
+                        | UserContentPart::FileBase64 { mime, data, .. } => {
+                            gparts.push(json!({
+                                "inlineData": { "mimeType": mime, "data": data }
+                            }));
+                        }
+                    }
+                }
                 contents.push(json!({ "role": "user", "parts": gparts }));
             }
             ChatMessage::Assistant(blocks) => {
-                let gparts = blocks
-                    .iter()
-                    .filter_map(|block| match block {
+                flush_fn_responses(&mut contents, &mut pending_fn_responses);
+                let mut step_thought_sig: Option<String> = None;
+                let mut gparts = Vec::new();
+                for block in blocks {
+                    match block {
                         AssistantMessageBlock::Text(t) if !t.is_empty() => {
-                            Some(json!({ "text": t }))
+                            gparts.push(json!({ "text": t }));
                         }
-                        AssistantMessageBlock::Text(_) | AssistantMessageBlock::Reasoning(_) => {
-                            None
+                        AssistantMessageBlock::ReasoningNative { text, native } => {
+                            if let Some(sig) = native
+                                .get("thoughtSignature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                step_thought_sig = Some(sig.to_owned());
+                                if !text.is_empty() {
+                                    gparts.push(json!({
+                                        "thought": true,
+                                        "text": text,
+                                        "thoughtSignature": sig,
+                                    }));
+                                }
+                            }
                         }
+                        AssistantMessageBlock::Text(_) | AssistantMessageBlock::Reasoning(_) => {}
                         AssistantMessageBlock::ToolCall {
-                            name, arguments, ..
-                        } => Some(json!({
-                            "functionCall": {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            let mut fc = json!({
                                 "name": name,
                                 "args": arguments,
+                            });
+                            if !id.is_empty()
+                                && let Some(map) = fc.as_object_mut()
+                            {
+                                map.insert("id".to_owned(), Value::String(id.clone()));
                             }
-                        })),
-                    })
-                    .collect::<Vec<_>>();
+                            let sig = step_thought_sig
+                                .as_deref()
+                                .unwrap_or(SKIP_THOUGHT_SIGNATURE);
+                            gparts.push(json!({
+                                "functionCall": fc,
+                                "thoughtSignature": sig,
+                            }));
+                        }
+                    }
+                }
                 if !gparts.is_empty() {
                     contents.push(json!({ "role": "model", "parts": gparts }));
                 }
             }
-            ChatMessage::ToolResult {
-                name,
-                content,
-                is_error,
-                ..
-            } => {
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": name,
-                            "response": {
-                                "output": content,
-                                "is_error": is_error,
-                            }
-                        }
-                    }]
-                }));
-            }
         }
     }
+    flush_fn_responses(&mut contents, &mut pending_fn_responses);
 
     let mut body = serde_json::Map::new();
     body.insert("contents".to_owned(), Value::Array(contents));
@@ -137,6 +181,15 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
     if let Some(temp) = request.temperature {
         gen_cfg.insert("temperature".to_owned(), Value::from(temp));
     }
+    if let Some(variant) = request
+        .model
+        .variant
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+    {
+        apply_gemini_thinking_variant(&mut gen_cfg, &request.model.id, variant);
+    }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
     }
@@ -149,7 +202,7 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
                 json!({
                     "name": t.name,
                     "description": t.description,
-                    "parameters": t.parameters,
+                    "parametersJsonSchema": sanitize_tool_schema(&t.parameters, ProviderProtocol::Gemini),
                 })
             })
             .collect::<Vec<_>>();
@@ -160,6 +213,49 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
     }
 
     Value::Object(body)
+}
+
+fn apply_gemini_thinking_variant(
+    gen_cfg: &mut serde_json::Map<String, Value>,
+    model_id: &str,
+    variant: &str,
+) {
+    let lower = variant.to_ascii_lowercase();
+    if lower == "none" {
+        gen_cfg.insert(
+            "thinkingConfig".to_owned(),
+            json!({ "includeThoughts": false, "thinkingBudget": 0 }),
+        );
+        return;
+    }
+    if !matches!(
+        lower.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        return;
+    }
+    let lower_model = model_id.to_ascii_lowercase();
+    if lower_model.contains("2.5") || lower_model.contains("2-5") {
+        let budget: u32 = match lower.as_str() {
+            "minimal" | "low" => 2_048,
+            "medium" => 8_192,
+            _ => 24_576,
+        };
+        gen_cfg.insert(
+            "thinkingConfig".to_owned(),
+            json!({ "includeThoughts": true, "thinkingBudget": budget }),
+        );
+    } else {
+        let level = match lower.as_str() {
+            "minimal" | "low" => "LOW",
+            "medium" => "MEDIUM",
+            _ => "HIGH",
+        };
+        gen_cfg.insert(
+            "thinkingConfig".to_owned(),
+            json!({ "includeThoughts": true, "thinkingLevel": level }),
+        );
+    }
 }
 
 #[async_trait]
@@ -219,24 +315,26 @@ impl LlmProvider for GeminiProvider {
         {
             for frame in parser.push(&bytes) {
                 handle_gemini_frame(
+                    &self.provider_id,
                     &frame.data,
                     &mut tool_counter,
                     &mut emitted_tool,
                     &mut finish_reason,
                     &tx,
                 )
-                .await;
+                .await?;
             }
         }
         for frame in parser.finish() {
             handle_gemini_frame(
+                &self.provider_id,
                 &frame.data,
                 &mut tool_counter,
                 &mut emitted_tool,
                 &mut finish_reason,
                 &tx,
             )
-            .await;
+            .await?;
         }
 
         let reason = match finish_reason.as_deref() {
@@ -250,25 +348,65 @@ impl LlmProvider for GeminiProvider {
 }
 
 async fn handle_gemini_frame(
+    provider_id: &str,
     raw_data: &str,
     tool_counter: &mut usize,
     emitted_tool: &mut bool,
     finish_reason: &mut Option<String>,
     tx: &mpsc::Sender<ProviderResult<StreamChunk>>,
-) {
+) -> ProviderResult<()> {
     let trimmed = raw_data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return;
+        return Ok(());
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return;
+        return Ok(());
     };
 
+    if let Some(err_val) = val.get("error").filter(|e| !e.is_null()) {
+        let status = err_val
+            .get("code")
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&code| (400..=599).contains(&code))
+            .unwrap_or(502);
+        let msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err_val.to_string(), ToOwned::to_owned);
+        return Err(ProviderError::HttpStatus {
+            provider_id: provider_id.to_owned(),
+            status,
+            body: msg,
+            retry_after_ms: None,
+            should_retry: None,
+        });
+    }
+    if let Some(block_reason) = val
+        .get("promptFeedback")
+        .and_then(|f| f.get("blockReason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(ProviderError::HttpStatus {
+            provider_id: provider_id.to_owned(),
+            status: 400,
+            body: format!("Gemini blocked prompt: {block_reason}"),
+            retry_after_ms: None,
+            should_retry: Some(false),
+        });
+    }
+
     if let Some(usage) = val.get("usageMetadata").and_then(Value::as_object) {
-        let input = usage
+        let prompt_tokens = usage
             .get("promptTokenCount")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let tool_prompt_tokens = usage
+            .get("toolUsePromptTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let input = prompt_tokens.saturating_add(tool_prompt_tokens);
         let output = usage
             .get("candidatesTokenCount")
             .and_then(Value::as_u64)
@@ -299,10 +437,19 @@ async fn handle_gemini_frame(
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
     else {
-        return;
+        return Ok(());
     };
 
     if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+        if reason == "MALFORMED_FUNCTION_CALL" {
+            return Err(ProviderError::HttpStatus {
+                provider_id: provider_id.to_owned(),
+                status: 502,
+                body: "Gemini returned MALFORMED_FUNCTION_CALL".to_owned(),
+                retry_after_ms: None,
+                should_retry: Some(true),
+            });
+        }
         *finish_reason = Some(reason.to_owned());
     }
 
@@ -312,6 +459,17 @@ async fn handle_gemini_frame(
         .and_then(Value::as_array)
     {
         for part in parts {
+            if let Some(sig) = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = tx
+                    .send(Ok(StreamChunk::ReasoningMetadata(json!({
+                        "thoughtSignature": sig
+                    }))))
+                    .await;
+            }
             let is_thought = part
                 .get("thought")
                 .and_then(Value::as_bool)
@@ -334,7 +492,17 @@ async fn handle_gemini_frame(
                 let id = fc
                     .get("id")
                     .and_then(Value::as_str)
-                    .map_or_else(|| format!("gemini_call_{tool_counter}"), ToOwned::to_owned);
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || {
+                            format!(
+                                "gemini_call_{}_{}",
+                                uuid::Uuid::new_v4().simple(),
+                                tool_counter
+                            )
+                        },
+                        ToOwned::to_owned,
+                    );
                 *tool_counter += 1;
                 let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 let _ = tx
@@ -347,6 +515,7 @@ async fn handle_gemini_frame(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -418,11 +587,13 @@ mod tests {
         }
         assert!(chunks.contains(&StreamChunk::ReasoningDelta("reasoning".into())));
         assert!(chunks.contains(&StreamChunk::TextDelta("hello gemini".into())));
-        assert!(chunks.contains(&StreamChunk::ToolCall {
-            id: "gemini_call_0".into(),
-            name: "glob".into(),
-            arguments: json!({ "pattern": "*.rs" }),
-        }));
+        assert!(chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::ToolCall { id, name, arguments }
+                if id.starts_with("gemini_call_")
+                    && name == "glob"
+                    && arguments == &json!({ "pattern": "*.rs" })
+        )));
         assert!(chunks.contains(&StreamChunk::Usage(TokenUsage {
             input: 14,
             output: 7,

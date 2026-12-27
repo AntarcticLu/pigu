@@ -501,11 +501,43 @@ function deactivate() {}
 module.exports = { activate, deactivate };
 "#;
 
+/// Resolves the active user's home directory safely across Unix and Windows (`USERPROFILE` first
+/// on Windows so Git Bash / MSYS POSIX `HOME` values do not break native paths).
+pub(crate) fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(strip_windows_extended_prefix(
+                &profile.to_string_lossy(),
+            )));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(strip_windows_extended_prefix(
+                &combined.to_string_lossy(),
+            )));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() || !p.to_string_lossy().starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+}
+
 /// Returns `~/.pigu/vscode-web-server`.
 pub(crate) fn server_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".pigu").join("vscode-web-server")
 }
 

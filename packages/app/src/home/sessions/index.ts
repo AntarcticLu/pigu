@@ -45,7 +45,7 @@ export async function loadHomeSessionIndex(
     // page plus the retained subset, not the whole history.
     retained = retainHomeSessions([...retained, ...parseHomeSessionIndex(response.data)], HOME_SESSION_INDEX_LIMIT, now)
 
-    if (response.data.length < HOME_V2_SESSION_PAGE_LIMIT || !response.cursor.next) return retained
+    if (response.data.length === 0 || !response.cursor.next) return retained
     cursor = response.cursor.next
   }
 }

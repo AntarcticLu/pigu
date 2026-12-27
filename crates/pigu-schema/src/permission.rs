@@ -129,8 +129,10 @@ pub struct PermissionSaved {
 /// Request body for `PATCH /api/permission/saved/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSavedUpdateInput {
-    /// Updated action category.
-    pub action: String,
-    /// Updated resource pattern.
-    pub resource: String,
+    /// Optional updated action category.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Optional updated resource pattern.
+    #[serde(default)]
+    pub resource: Option<String>,
 }

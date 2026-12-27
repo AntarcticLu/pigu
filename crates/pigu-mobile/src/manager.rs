@@ -23,14 +23,15 @@ use pigu_schema::mobile::{
     SimulateInboundResponse, SimulatedFileMeta, UpdateMobileSettingsPayload, UpdateRobotPayload,
     WeixinQrBeginResponse, WeixinQrPollPayload, WeixinQrPollResponse,
 };
+use pigu_schema::permission::PermissionReplyDecision;
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    AssistantContent, InboxDelivery, SessionCompactInput, SessionCreateInput, SessionMessage,
-    SessionPromptInput, SessionUpdateInput,
+    AssistantContent, InboxDelivery, PromptFileAttachment, SessionCompactInput, SessionCreateInput,
+    SessionMessage, SessionPromptInput, SessionRevertStageInput, SessionUpdateInput,
 };
-use pigu_swarm::RemoteServerRegistry;
+use pigu_swarm::{RemoteServerRegistry, extract_remote_assistant_result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -59,14 +60,28 @@ struct LegacyMobileSettingsBlock {
     prevent_sleep: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedMobileStore {
     #[serde(default)]
     robots: Vec<MobileRobotConfig>,
-    #[serde(default, rename = "preventSleep")]
+    #[serde(default = "default_prevent_sleep", rename = "preventSleep")]
     prevent_sleep: bool,
     #[serde(default, skip_serializing)]
     settings: Option<LegacyMobileSettingsBlock>,
+}
+
+fn default_prevent_sleep() -> bool {
+    true
+}
+
+impl Default for PersistedMobileStore {
+    fn default() -> Self {
+        Self {
+            robots: Vec::new(),
+            prevent_sleep: true,
+            settings: None,
+        }
+    }
 }
 
 impl PersistedMobileStore {
@@ -81,11 +96,87 @@ impl PersistedMobileStore {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChatBinding {
     directory: String,
+    #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
     verbose: bool,
+    #[serde(default, rename = "serverKey", skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
+}
+
+struct MobileSleepGuard {
+    child: Option<std::process::Child>,
+}
+
+impl MobileSleepGuard {
+    fn new() -> Self {
+        Self { child: None }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if !active {
+            self.stop();
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(_)) | Err(_) => self.child = None,
+            }
+        }
+        self.child = spawn_mobile_sleep_inhibitor();
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for MobileSleepGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_mobile_sleep_inhibitor() -> Option<std::process::Child> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("systemd-inhibit")
+            .args([
+                "--what=idle",
+                "--who=PiguMobile",
+                "--why=Mobile remote bot active",
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Configuration for [`MobileManager`].
@@ -119,12 +210,15 @@ struct MobileManagerInner {
     store: RwLock<PersistedMobileStore>,
     connectors: Mutex<BTreeMap<String, RunningConnector>>,
     bindings: Mutex<BTreeMap<String, ChatBinding>>,
+    last_sinks: Mutex<BTreeMap<String, Arc<dyn OutboundSink>>>,
+    sleep_guard: std::sync::Mutex<MobileSleepGuard>,
     inbound_tx: InboundTx,
     dispatcher_cancel: CancellationToken,
 }
 
 impl MobileManager {
-    /// Constructs a new [`MobileManager`], loading persisted robots and spawning the inbound dispatcher.
+    /// Constructs a new [`MobileManager`], loading persisted robots and bindings, and spawning
+    /// the inbound dispatcher + permission-forwarding listener.
     #[must_use]
     pub fn new(
         config: MobileManagerConfig,
@@ -137,6 +231,7 @@ impl MobileManager {
             config.legacy_data_dir.as_deref(),
             config.legacy_config_dir.as_deref(),
         );
+        let initial_bindings = load_bindings(&config.data_dir);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(45))
             .build()
@@ -153,17 +248,20 @@ impl MobileManager {
                 http,
                 store: RwLock::new(initial_store),
                 connectors: Mutex::new(BTreeMap::new()),
-                bindings: Mutex::new(BTreeMap::new()),
+                bindings: Mutex::new(initial_bindings),
+                last_sinks: Mutex::new(BTreeMap::new()),
+                sleep_guard: std::sync::Mutex::new(MobileSleepGuard::new()),
                 inbound_tx,
                 dispatcher_cancel: dispatcher_cancel.clone(),
             }),
         };
 
         let mgr_task = mgr.clone();
+        let cancel_disp = dispatcher_cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    () = dispatcher_cancel.cancelled() => break,
+                    () = cancel_disp.cancelled() => break,
                     maybe_msg = inbound_rx.recv() => {
                         let Some(msg) = maybe_msg else {
                             break;
@@ -179,7 +277,62 @@ impl MobileManager {
             }
         });
 
+        // Forward interactive permission asks for sessions owned by a mobile chat.
+        let mgr_perm = mgr.clone();
+        let mut bus_rx = mgr.inner.engine.bus().subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = dispatcher_cancel.cancelled() => break,
+                    ev = bus_rx.recv() => {
+                        if let Ok(env) = ev
+                            && env.event_type == event_types::PERMISSION_ASKED
+                            && let Some(sid) = env.data.get("sessionID").and_then(Value::as_str)
+                        {
+                            let req_id = env.data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                            let action = env.data.get("action").and_then(Value::as_str).unwrap_or("tool").to_owned();
+                            let resources = env
+                                .data
+                                .get("resources")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                                .unwrap_or_default();
+                            if let Some(sink) = mgr_perm.find_sink_for_session(sid).await {
+                                let card = MobileCard::new(
+                                    format!("需要权限确认 · {action}"),
+                                    format!(
+                                        "- **操作**: `{action}`\n- **目标**: `{resources}`\n- **请求 ID**: `{req_id}`\n\n回复 `.allow`（允许一次）、`.always`（始终允许）或 `.deny`（拒绝）。"
+                                    ),
+                                );
+                                let _ = sink.send_card(&card).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         mgr
+    }
+
+    async fn find_sink_for_session(&self, session_id: &str) -> Option<Arc<dyn OutboundSink>> {
+        let key = {
+            let guard = self.inner.bindings.lock().await;
+            guard
+                .iter()
+                .find(|(_, b)| b.session_id.as_deref() == Some(session_id))
+                .map(|(k, _)| k.clone())
+        }?;
+        let sinks = self.inner.last_sinks.lock().await;
+        sinks.get(&key).cloned()
+    }
+
+    async fn reconcile_sleep_guard(&self) {
+        let prevent = self.inner.store.read().is_ok_and(|s| s.prevent_sleep);
+        let has_connectors = !self.inner.connectors.lock().await.is_empty();
+        if let Ok(mut guard) = self.inner.sleep_guard.lock() {
+            guard.set_active(prevent && has_connectors);
+        }
     }
 
     /// Enables live external IM connections and starts all currently enabled robots.
@@ -209,6 +362,10 @@ impl MobileManager {
             handle.stop();
         }
         guard.clear();
+        drop(guard);
+        if let Ok(mut sg) = self.inner.sleep_guard.lock() {
+            sg.stop();
+        }
     }
 
     /// Returns global mobile remote settings (`GET /api/experimental/mobile/settings`).
@@ -241,6 +398,7 @@ impl MobileManager {
                 guard.clone()
             };
             persist_store(&self.inner.config.data_dir, &snapshot)?;
+            self.reconcile_sleep_guard().await;
             self.emit_updated("settings");
         }
         Ok(self.get_settings().await)
@@ -300,6 +458,17 @@ impl MobileManager {
                 .store
                 .write()
                 .map_err(|_| MobileError::InvalidInput("mobile store lock poisoned".into()))?;
+            if let Some(dup) = guard
+                .robots
+                .iter()
+                .find(|existing| has_same_robot_credential(existing, &cfg))
+            {
+                return Err(MobileError::InvalidInput(format!(
+                    "robot `{}` already uses the same {} credentials",
+                    dup.name,
+                    cfg.platform.as_str()
+                )));
+            }
             guard.robots.push(cfg.clone());
             guard.clone()
         };
@@ -635,6 +804,12 @@ impl MobileManager {
             return Ok(());
         }
 
+        // Remember latest outbound sink for permission/event notifications in this chat.
+        {
+            let mut sinks = self.inner.last_sinks.lock().await;
+            sinks.insert(msg.session_key.clone(), Arc::clone(&msg.sink));
+        }
+
         let command = parse_mobile_input(&text);
         match command {
             MobileCommand::Help => {
@@ -643,10 +818,20 @@ impl MobileManager {
             MobileCommand::Status => {
                 let binding = self.get_or_init_binding(&msg.session_key).await;
                 let remotes = self.inner.remotes.list();
+                let host_label = binding
+                    .server_key
+                    .as_deref()
+                    .and_then(|k| {
+                        self.inner
+                            .remotes
+                            .resolve(k)
+                            .map(|r| format!("SSH: {}", r.name))
+                    })
+                    .unwrap_or_else(|| "本地".to_owned());
                 let card = MobileCard::new(
                     format!("Pigu 状态 · {}", robot.name),
                     format!(
-                        "- **平台**: `{}`\n- **工作目录**: `{}`\n- **当前会话**: `{}`\n- **已连 SSH 远程节点**: {}\n- **进度输出**: {}",
+                        "- **平台**: `{}`\n- **执行节点**: {host_label}\n- **工作目录**: `{}`\n- **当前会话**: `{}`\n- **已连 SSH 远程节点**: {}\n- **进度输出**: {}",
                         robot.platform.as_str(),
                         binding.directory,
                         binding.session_id.as_deref().unwrap_or("(未创建)"),
@@ -741,6 +926,16 @@ impl MobileManager {
             }
             MobileCommand::SendFile { path } => {
                 self.handle_send_file_command(&msg, &path).await?;
+            }
+            MobileCommand::Approve { decision, id } => {
+                self.handle_approve_command(&msg, &decision, &id).await?;
+            }
+            MobileCommand::Unknown { raw } => {
+                msg.sink
+                    .send_text(&format!(
+                        "未知指令 `.{raw}`。发送 `.help` 查看所有支持的远程指令。"
+                    ))
+                    .await?;
             }
             MobileCommand::Prompt { text } => {
                 self.handle_prompt(&msg, &text).await?;
@@ -877,14 +1072,98 @@ impl MobileManager {
                     }
                 }
                 if !remotes.is_empty() {
-                    lines.push("\n**已连接 SSH 远程主机**:".into());
+                    lines.push("\n**已连接 SSH 远程主机**（使用 `.p remote <名称>` 切换，`.p local` 切回本地）:".into());
                     for r in &remotes {
-                        lines.push(format!("- `{}` ({})", r.name, r.key));
+                        let mark = if binding.server_key.as_deref() == Some(r.key.as_str()) {
+                            " (当前)"
+                        } else {
+                            ""
+                        };
+                        lines.push(format!("- `{}` ({}){mark}", r.name, r.key));
                     }
                 }
                 msg.sink
                     .send_card(&MobileCard::new("项目列表", lines.join("\n")))
                     .await?;
+            }
+            "search" => {
+                let q = arg.trim().to_ascii_lowercase();
+                let matched: Vec<_> = projects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        q.is_empty()
+                            || p.canonical.to_ascii_lowercase().contains(&q)
+                            || p.name
+                                .as_deref()
+                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                    })
+                    .take(15)
+                    .collect();
+                if matched.is_empty() {
+                    msg.sink
+                        .send_text(&format!("未找到匹配 `{}` 的项目。", arg.trim()))
+                        .await?;
+                } else {
+                    let lines: Vec<String> = matched
+                        .into_iter()
+                        .map(|(idx, p)| {
+                            let name = p.name.as_deref().unwrap_or(&p.canonical);
+                            format!("{}. **{}** `{}`", idx + 1, name, p.canonical)
+                        })
+                        .collect();
+                    msg.sink
+                        .send_card(&MobileCard::new("搜索结果", lines.join("\n")))
+                        .await?;
+                }
+            }
+            "remote" => {
+                let target = arg.trim();
+                if target.is_empty() {
+                    msg.sink
+                        .send_text("用法：`.p remote <远程主机名或key>` 或 `.p local`")
+                        .await?;
+                    return Ok(());
+                }
+                let Some(remote) = self.inner.remotes.resolve(target) else {
+                    msg.sink
+                        .send_text(&format!("未找到已连接的 SSH 远程主机 `{target}`。"))
+                        .await?;
+                    return Ok(());
+                };
+                let remote_dir = self
+                    .inner
+                    .remotes
+                    .resolve_remote_directory(&remote, None)
+                    .await
+                    .unwrap_or_else(|| "~".to_owned());
+                self.update_binding(&msg.session_key, |b| {
+                    b.server_key = Some(remote.key.clone());
+                    b.directory.clone_from(&remote_dir);
+                    b.session_id = None;
+                })
+                .await;
+                msg.sink
+                    .send_card(&MobileCard::new(
+                        "已切换至 SSH 远程节点",
+                        format!(
+                            "- **主机**: `{}`\n- **工作目录**: `{remote_dir}`",
+                            remote.name
+                        ),
+                    ))
+                    .await?;
+            }
+            "local" => {
+                let default_dir = self.inner.config.default_directory.display().to_string();
+                self.update_binding(&msg.session_key, |b| {
+                    b.server_key = None;
+                    if b.directory == "~" || b.directory.is_empty() {
+                        b.directory.clone_from(&default_dir);
+                    }
+                    b.session_id = None;
+                })
+                .await;
+                msg.sink.send_text("已切回本地执行节点。").await?;
             }
             "switch" | "use" | "new" => {
                 let target = arg.trim();
@@ -909,19 +1188,11 @@ impl MobileManager {
                 } else {
                     target.to_owned()
                 };
-                {
-                    let mut guard = self.inner.bindings.lock().await;
-                    let entry =
-                        guard
-                            .entry(msg.session_key.clone())
-                            .or_insert_with(|| ChatBinding {
-                                directory: resolved_dir.clone(),
-                                session_id: None,
-                                verbose: false,
-                            });
-                    entry.directory.clone_from(&resolved_dir);
-                    entry.session_id = None;
-                }
+                self.update_binding(&msg.session_key, |b| {
+                    b.directory.clone_from(&resolved_dir);
+                    b.session_id = None;
+                })
+                .await;
                 msg.sink
                     .send_card(&MobileCard::new(
                         "已切换项目",
@@ -931,7 +1202,7 @@ impl MobileManager {
             }
             _ => {
                 msg.sink
-                    .send_text("用法：`.project list | switch <编号或路径>`")
+                    .send_text("用法：`.project list | switch <编号或路径> | ? <关键词> | remote <主机> | local`")
                     .await?;
             }
         }
@@ -969,6 +1240,7 @@ impl MobileManager {
             }
             "list" | "ls" => {
                 let (sessions, _) = self.inner.engine.list_sessions(&SessionListFilter {
+                    directory: (!binding.directory.is_empty()).then(|| binding.directory.clone()),
                     roots_only: true,
                     limit: 10,
                     ..SessionListFilter::default()
@@ -1009,6 +1281,7 @@ impl MobileManager {
                     return Ok(());
                 }
                 let (sessions, _) = self.inner.engine.list_sessions(&SessionListFilter {
+                    directory: (!binding.directory.is_empty()).then(|| binding.directory.clone()),
                     roots_only: true,
                     limit: 20,
                     ..SessionListFilter::default()
@@ -1113,8 +1386,34 @@ impl MobileManager {
                 msg.sink.send_text(&format!("已删除会话 `{sid}`。")).await?;
             }
             "undo" => {
+                let Some(sid) = binding.session_id else {
+                    msg.sink.send_text("当前还没有活跃会话。").await?;
+                    return Ok(());
+                };
+                let (messages, _) = self.inner.engine.list_messages(&sid, 20, 0, true)?;
+                let latest_user_id = messages.into_iter().find_map(|m| match m {
+                    SessionMessage::User { id, .. } => Some(id),
+                    _ => None,
+                });
+                let Some(uid) = latest_user_id else {
+                    msg.sink.send_text("当前会话没有可撤回的对话轮次。").await?;
+                    return Ok(());
+                };
+                self.inner
+                    .engine
+                    .revert_stage(
+                        &sid,
+                        SessionRevertStageInput {
+                            message_id: uid.clone(),
+                            files: Some(true),
+                        },
+                    )
+                    .await?;
+                self.inner.engine.revert_commit(&sid).await?;
                 msg.sink
-                    .send_text("当前版本请使用 `.chat new` 开启新分支或在桌面端执行撤销。")
+                    .send_text(&format!(
+                        "已撤回最近一轮对话（`{uid}`）并恢复对应文件变更。"
+                    ))
                     .await?;
             }
             _ => {
@@ -1136,10 +1435,17 @@ impl MobileManager {
             "list" | "ls" => {
                 let providers = self.inner.engine.providers().list_providers();
                 let mut lines = Vec::new();
-                for p in providers.iter().take(12) {
-                    let sample: Vec<&str> = p.models.keys().take(4).map(String::as_str).collect();
+                for (p_idx, p) in providers.iter().take(12).enumerate() {
+                    let sample: Vec<String> = p
+                        .models
+                        .keys()
+                        .take(5)
+                        .enumerate()
+                        .map(|(m_idx, mid)| format!("{}.{} `{mid}`", p_idx + 1, m_idx + 1))
+                        .collect();
                     lines.push(format!(
-                        "- **{}** (`{}`): {}",
+                        "{}. **{}** (`{}`): {}",
+                        p_idx + 1,
                         p.name,
                         p.id,
                         if sample.is_empty() {
@@ -1151,7 +1457,7 @@ impl MobileManager {
                 }
                 msg.sink
                     .send_card(&MobileCard::new(
-                        "可用模型厂商",
+                        "可用模型厂商（支持 `.m <序号.序号>` 或 `.m <provider/model>`）",
                         if lines.is_empty() {
                             "暂无已配置模型厂商。".into()
                         } else {
@@ -1162,9 +1468,28 @@ impl MobileManager {
             }
             "switch" | "use" | "set" => {
                 let spec = arg.trim();
-                let Some((provider_id, model_id)) = spec.split_once('/') else {
+                let resolved_pair: Option<(String, String)> = if let Some((provider_id, model_id)) =
+                    spec.split_once('/')
+                {
+                    Some((provider_id.trim().to_owned(), model_id.trim().to_owned()))
+                } else if let Some((p_str, m_str)) = spec.split_once('.')
+                    && let (Ok(p_idx), Ok(m_idx)) = (p_str.parse::<usize>(), m_str.parse::<usize>())
+                    && p_idx >= 1
+                    && m_idx >= 1
+                {
+                    let providers = self.inner.engine.providers().list_providers();
+                    providers.get(p_idx - 1).and_then(|p| {
+                        p.models
+                            .keys()
+                            .nth(m_idx - 1)
+                            .map(|mid| (p.id.clone(), mid.clone()))
+                    })
+                } else {
+                    None
+                };
+                let Some((provider_id, model_id)) = resolved_pair else {
                     msg.sink
-                        .send_text("用法：`.model switch <providerID>/<modelID>`")
+                        .send_text("用法：`.model switch <providerID>/<modelID>` 或 `.m 1.1`")
                         .await?;
                     return Ok(());
                 };
@@ -1172,17 +1497,13 @@ impl MobileManager {
                 self.inner.engine.switch_model(
                     &sid,
                     &ModelRef {
-                        provider_id: provider_id.trim().to_owned(),
-                        id: model_id.trim().to_owned(),
+                        provider_id: provider_id.clone(),
+                        id: model_id.clone(),
                         variant: None,
                     },
                 )?;
                 msg.sink
-                    .send_text(&format!(
-                        "已切换模型为 `{}/{}`。",
-                        provider_id.trim(),
-                        model_id.trim()
-                    ))
+                    .send_text(&format!("已切换模型为 `{provider_id}/{model_id}`。"))
                     .await?;
             }
             "effort" => {
@@ -1272,19 +1593,173 @@ impl MobileManager {
         Ok(())
     }
 
-    async fn handle_prompt(&self, msg: &InboundMessage, text: &str) -> MobileResult<()> {
-        let sid = self.ensure_session(&msg.session_key).await?;
-        let prompt_text = if msg.file_attachments.is_empty() {
-            text.to_owned()
+    async fn handle_approve_command(
+        &self,
+        msg: &InboundMessage,
+        decision: &str,
+        explicit_id: &str,
+    ) -> MobileResult<()> {
+        let binding = self.get_or_init_binding(&msg.session_key).await;
+        let pending = if let Some(ref sid) = binding.session_id {
+            self.inner.engine.permissions().list_for_session(sid).await
         } else {
-            let names: Vec<&str> = msg
-                .file_attachments
-                .iter()
-                .map(|f| f.file_name.as_str())
-                .collect();
-            format!("{text}\n\n[Attachments: {}]", names.join(", "))
+            self.inner.engine.permissions().list_all().await
+        };
+        let target = if explicit_id.trim().is_empty() {
+            pending.into_iter().next()
+        } else {
+            pending.into_iter().find(|r| r.id == explicit_id.trim())
+        };
+        let Some(req) = target else {
+            msg.sink.send_text("当前没有待确认的权限请求。").await?;
+            return Ok(());
+        };
+        let reply = match decision {
+            "always" => PermissionReplyDecision::Always,
+            "reject" => PermissionReplyDecision::Reject,
+            _ => PermissionReplyDecision::Once,
+        };
+        self.inner
+            .engine
+            .permissions()
+            .reply(&req.session_id, &req.id, reply, None)
+            .await?;
+        let label = match reply {
+            PermissionReplyDecision::Always => "始终允许",
+            PermissionReplyDecision::Reject => "已拒绝",
+            PermissionReplyDecision::Once => "已允许一次",
+        };
+        msg.sink
+            .send_text(&format!(
+                "权限请求 `{}`（`{}`）{label}。",
+                req.id, req.action
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_prompt(&self, msg: &InboundMessage, text: &str) -> MobileResult<()> {
+        let binding = self.get_or_init_binding(&msg.session_key).await;
+        let files: Vec<PromptFileAttachment> = msg
+            .file_attachments
+            .iter()
+            .map(|att| PromptFileAttachment {
+                uri: format!("data:{};base64,{}", att.mime_type, BASE64.encode(&att.data)),
+                data: None,
+                source: Some(json!({ "type": "inline" })),
+                name: Some(att.file_name.clone()),
+                description: None,
+                mime: Some(att.mime_type.clone()),
+                mention: None,
+                bytes: u64::try_from(att.data.len()).ok(),
+                width: None,
+                height: None,
+            })
+            .collect();
+        let prompt_text = if text.trim().is_empty() && !files.is_empty() {
+            "请查看并分析附件内容。".to_owned()
+        } else {
+            text.to_owned()
         };
 
+        // Route directly to synced remote SSH host when chat is bound to a remote server.
+        if let Some(ref server_key) = binding.server_key {
+            let Some(remote) = self.inner.remotes.resolve(server_key) else {
+                msg.sink
+                    .send_text(&format!(
+                        "远程 SSH 节点 `{server_key}` 已断开，可使用 `.p local` 切回本地。"
+                    ))
+                    .await?;
+                return Ok(());
+            };
+            let _ = msg
+                .sink
+                .send_progress(&format!("正在远程主机 `{}` 上思考...", remote.name))
+                .await;
+            let remote_sid = if let Some(existing) = binding.session_id {
+                existing
+            } else {
+                let created = self
+                    .inner
+                    .remotes
+                    .fetch_json(
+                        &remote,
+                        reqwest::Method::POST,
+                        "/api/session",
+                        Some(&json!({
+                            "title": "Mobile Remote Session",
+                            "location": { "directory": binding.directory },
+                        })),
+                        20_000,
+                    )
+                    .await
+                    .map_err(|e| MobileError::Transport(e.to_string()))?;
+                let sid = created
+                    .pointer("/data/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if sid.is_empty() {
+                    return Err(MobileError::Transport(
+                        "remote session creation returned no id".into(),
+                    ));
+                }
+                self.set_binding_session(&msg.session_key, Some(sid.clone()))
+                    .await;
+                sid
+            };
+            let mut body = json!({ "text": prompt_text });
+            if !files.is_empty()
+                && let Ok(files_val) = serde_json::to_value(&files)
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("files".to_owned(), files_val);
+            }
+            let _ = self
+                .inner
+                .remotes
+                .fetch_json(
+                    &remote,
+                    reqwest::Method::POST,
+                    &format!("/api/session/{remote_sid}/prompt"),
+                    Some(&body),
+                    30_000,
+                )
+                .await
+                .map_err(|e| MobileError::Transport(e.to_string()))?;
+            let _ = self
+                .inner
+                .remotes
+                .fetch_json(
+                    &remote,
+                    reqwest::Method::POST,
+                    &format!("/api/session/{remote_sid}/wait"),
+                    None,
+                    300_000,
+                )
+                .await
+                .map_err(|e| MobileError::Transport(e.to_string()))?;
+            let msgs = self
+                .inner
+                .remotes
+                .fetch_json(
+                    &remote,
+                    reqwest::Method::GET,
+                    &format!("/api/session/{remote_sid}/message?limit=20"),
+                    None,
+                    15_000,
+                )
+                .await
+                .map_err(|e| MobileError::Transport(e.to_string()))?;
+            let reply = extract_remote_assistant_result(&msgs)
+                .unwrap_or_else(|e| format!("远程执行失败：{e}"));
+            msg.sink
+                .send_card(&MobileCard::new(format!("Pigu · {}", remote.name), reply))
+                .await?;
+            return Ok(());
+        }
+
+        let sid = self.ensure_session(&msg.session_key).await?;
         let _ = msg.sink.send_progress("正在思考...").await;
         self.inner
             .engine
@@ -1292,6 +1767,7 @@ impl MobileManager {
                 &sid,
                 SessionPromptInput {
                     text: prompt_text,
+                    files,
                     resume: true,
                     ..SessionPromptInput::default()
                 },
@@ -1313,37 +1789,45 @@ impl MobileManager {
                 directory: self.inner.config.default_directory.display().to_string(),
                 session_id: None,
                 verbose: false,
+                server_key: None,
             })
             .clone()
     }
 
+    async fn update_binding(&self, session_key: &str, f: impl FnOnce(&mut ChatBinding)) {
+        let snapshot = {
+            let mut guard = self.inner.bindings.lock().await;
+            let entry = guard
+                .entry(session_key.to_owned())
+                .or_insert_with(|| ChatBinding {
+                    directory: self.inner.config.default_directory.display().to_string(),
+                    session_id: None,
+                    verbose: false,
+                    server_key: None,
+                });
+            f(entry);
+            guard.clone()
+        };
+        let _ = persist_bindings(&self.inner.config.data_dir, &snapshot);
+    }
+
     async fn set_binding_session(&self, session_key: &str, session_id: Option<String>) {
-        let mut guard = self.inner.bindings.lock().await;
-        let entry = guard
-            .entry(session_key.to_owned())
-            .or_insert_with(|| ChatBinding {
-                directory: self.inner.config.default_directory.display().to_string(),
-                session_id: None,
-                verbose: false,
-            });
-        entry.session_id = session_id;
+        self.update_binding(session_key, |b| b.session_id = session_id)
+            .await;
     }
 
     async fn toggle_verbose(&self, session_key: &str, arg: &str) -> bool {
-        let mut guard = self.inner.bindings.lock().await;
-        let entry = guard
-            .entry(session_key.to_owned())
-            .or_insert_with(|| ChatBinding {
-                directory: self.inner.config.default_directory.display().to_string(),
-                session_id: None,
-                verbose: false,
-            });
-        entry.verbose = match arg.trim().to_ascii_lowercase().as_str() {
-            "verbose" | "on" | "true" | "1" => true,
-            "quiet" | "normal" | "off" | "false" | "0" => false,
-            _ => !entry.verbose,
-        };
-        entry.verbose
+        let mut next = false;
+        self.update_binding(session_key, |entry| {
+            entry.verbose = match arg.trim().to_ascii_lowercase().as_str() {
+                "verbose" | "on" | "true" | "1" => true,
+                "quiet" | "normal" | "off" | "false" | "0" => false,
+                _ => !entry.verbose,
+            };
+            next = entry.verbose;
+        })
+        .await;
+        next
     }
 
     async fn ensure_session(&self, session_key: &str) -> MobileResult<String> {
@@ -1415,6 +1899,7 @@ impl MobileManager {
                     spawn_wecom_connector(
                         robot.id.clone(),
                         creds,
+                        http,
                         tx,
                         status.clone(),
                         cancel.clone(),
@@ -1436,15 +1921,21 @@ impl MobileManager {
         }
 
         info!(robot_id = %robot.id, platform = robot.platform.as_str(), "started pigu mobile connector");
-        let mut guard = self.inner.connectors.lock().await;
-        guard.insert(robot.id.clone(), RunningConnector { cancel, status });
+        {
+            let mut guard = self.inner.connectors.lock().await;
+            guard.insert(robot.id.clone(), RunningConnector { cancel, status });
+        }
+        self.reconcile_sleep_guard().await;
     }
 
     async fn stop_connector(&self, robot_id: &str) {
-        let mut guard = self.inner.connectors.lock().await;
-        if let Some(existing) = guard.remove(robot_id) {
-            existing.stop();
+        {
+            let mut guard = self.inner.connectors.lock().await;
+            if let Some(existing) = guard.remove(robot_id) {
+                existing.stop();
+            }
         }
+        self.reconcile_sleep_guard().await;
     }
 
     fn snapshot_robots(&self) -> Vec<MobileRobotConfig> {
@@ -1696,6 +2187,62 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn has_same_robot_credential(a: &MobileRobotConfig, b: &MobileRobotConfig) -> bool {
+    if a.platform != b.platform {
+        return false;
+    }
+    match a.platform {
+        MobilePlatformType::Feishu | MobilePlatformType::Lark => a
+            .feishu
+            .as_ref()
+            .zip(b.feishu.as_ref())
+            .is_some_and(|(x, y)| x.app_id.trim() == y.app_id.trim()),
+        MobilePlatformType::Weixin => a
+            .weixin
+            .as_ref()
+            .zip(b.weixin.as_ref())
+            .is_some_and(|(x, y)| x.token.trim() == y.token.trim()),
+        MobilePlatformType::Dingtalk => a
+            .dingtalk
+            .as_ref()
+            .zip(b.dingtalk.as_ref())
+            .is_some_and(|(x, y)| x.client_id.trim() == y.client_id.trim()),
+        MobilePlatformType::Wecom => a
+            .wecom
+            .as_ref()
+            .zip(b.wecom.as_ref())
+            .is_some_and(|(x, y)| x.bot_id.trim() == y.bot_id.trim()),
+        MobilePlatformType::Qqbot => a
+            .qqbot
+            .as_ref()
+            .zip(b.qqbot.as_ref())
+            .is_some_and(|(x, y)| x.app_id.trim() == y.app_id.trim()),
+    }
+}
+
+fn bindings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pigu-mobile-bindings.json")
+}
+
+fn load_bindings(data_dir: &Path) -> BTreeMap<String, ChatBinding> {
+    std::fs::read_to_string(bindings_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_bindings(data_dir: &Path, bindings: &BTreeMap<String, ChatBinding>) -> MobileResult<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = bindings_path(data_dir);
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
+    let encoded = serde_json::to_string_pretty(bindings).map_err(|e| {
+        MobileError::InvalidInput(format!("failed serializing mobile bindings: {e}"))
+    })?;
+    std::fs::write(&tmp, encoded)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join("pigu-mobile-robots.json")
 }
@@ -1779,7 +2326,8 @@ mod tests {
                 .find_map(|m| match m {
                     ChatMessage::User(parts) => parts.iter().find_map(|p| match p {
                         UserContentPart::Text(t) => Some(t.clone()),
-                        UserContentPart::ImageBase64 { .. } => None,
+                        UserContentPart::ImageBase64 { .. }
+                        | UserContentPart::FileBase64 { .. } => None,
                     }),
                     _ => None,
                 })
@@ -1817,6 +2365,8 @@ mod tests {
                 capabilities: ModelCapabilities::default(),
                 variants: Vec::new(),
                 status: "active".into(),
+                base_url: None,
+                modality: None,
             },
         );
         providers.register_override(

@@ -373,6 +373,14 @@ pub fn write_swarm(data_dir: &Path, swarm: &StoredSwarm) -> SwarmResult<()> {
     atomic_write_json(&swarm_file_path(data_dir, &swarm.swarm_id), swarm)
 }
 
+/// Removes a persisted Swarm state file from `<data_dir>/pigu-swarms/<swarm_id>.json`.
+pub fn delete_swarm(data_dir: &Path, swarm_id: &str) {
+    if swarm_id.trim().is_empty() {
+        return;
+    }
+    let _ = std::fs::remove_file(swarm_file_path(data_dir, swarm_id));
+}
+
 /// Reads `drafts.json` from `<data_dir>/pigu-swarms/drafts.json`.
 #[must_use]
 pub fn read_draft_store(data_dir: &Path) -> DraftStore {

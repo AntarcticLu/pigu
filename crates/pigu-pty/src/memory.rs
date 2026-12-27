@@ -39,6 +39,8 @@ struct FileFlags {
     pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,7 +236,14 @@ impl MemoryStore {
             .or_else(|| existing.as_ref().and_then(|e| e.pinned))
             .unwrap_or(false);
 
-        update_state_flags(&mut state_map, &dest_key, next_enabled, next_pinned, &tags);
+        update_state_flags(
+            &mut state_map,
+            &dest_key,
+            next_enabled,
+            next_pinned,
+            &tags,
+            directory.as_deref(),
+        );
         self.write_state_map(&state_map)?;
 
         let description = input
@@ -316,6 +325,7 @@ impl MemoryStore {
             next_enabled,
             next_pinned,
             &next_tags,
+            target.directory.as_deref().or(prev.directory.as_deref()),
         );
         self.write_state_map(&state_map)?;
 
@@ -548,10 +558,9 @@ impl MemoryStore {
             return None;
         };
         for entry in entries.flatten() {
-            let slug = entry.file_name().to_string_lossy().into_owned();
             let mem_dir = entry.path().join("memory");
             if let Some(found) =
-                read_memory_dir_items(&mem_dir, MemoryScope::Project, Some(&slug), state_map)
+                read_memory_dir_items(&mem_dir, MemoryScope::Project, None, state_map)
                     .into_iter()
                     .find(|item| item.id == id)
             {
@@ -571,7 +580,7 @@ impl MemoryStore {
 
         let mut push = |entry: Option<MemoryExternalFile>| {
             if let Some(item) = entry {
-                let canonical = std::fs::canonicalize(&item.path)
+                let canonical = crate::fs::canonicalize_clean(Path::new(&item.path))
                     .map_or_else(|_| item.path.clone(), |p| p.display().to_string());
                 if seen.insert(canonical) {
                     out.push(item);
@@ -668,14 +677,17 @@ fn update_state_flags(
     enabled: bool,
     pinned: bool,
     tags: &[String],
+    directory: Option<&str>,
 ) {
-    if !enabled || pinned || !tags.is_empty() {
+    let dir_opt = directory.map(normalize_dir).filter(|d| !d.is_empty());
+    if !enabled || pinned || !tags.is_empty() || dir_opt.is_some() {
         state_map.insert(
             key.to_owned(),
             FileFlags {
                 enabled: (!enabled).then_some(false),
                 pinned: pinned.then_some(true),
                 tags: (!tags.is_empty()).then(|| tags.to_vec()),
+                directory: dir_opt,
             },
         );
     } else {
@@ -841,9 +853,18 @@ fn parse_single_memory_file(
         id: make_memory_id_from_path(&abs_path),
         scope,
         directory: (scope == MemoryScope::Project)
-            .then(|| directory.map(normalize_dir))
-            .flatten()
-            .filter(|d| !d.is_empty()),
+            .then(|| {
+                directory
+                    .map(normalize_dir)
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| {
+                        flags
+                            .and_then(|f| f.directory.as_deref())
+                            .map(normalize_dir)
+                            .filter(|d| !d.is_empty())
+                    })
+            })
+            .flatten(),
         file_name: Some(file_name),
         file_path: Some(abs_path.display().to_string()),
         title,
@@ -1214,9 +1235,9 @@ fn same_or_child_dir(candidate: &str, base: &str) -> bool {
 }
 
 fn resolve_abs(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
+    crate::fs::canonicalize_clean(path).unwrap_or_else(|_| {
         if path.is_absolute() {
-            path.to_path_buf()
+            crate::fs::strip_windows_verbatim_path(path.to_path_buf())
         } else {
             std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
         }

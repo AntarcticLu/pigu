@@ -9,6 +9,15 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
+use pigu_providers::multimodal::{
+    detect_model_modality, detect_model_protocol, normalize_base_url, parse_protocol_str,
+    protocol_base_url, read_multimodal_overrides, read_protocol_overrides,
+    write_multimodal_setting, write_protocol_override,
+};
+use pigu_providers::{
+    DiscoveredModel, derive_provider_id, derive_provider_name, fallback_models_for_endpoint,
+    fetch_remote_models, refresh_agy_models_cache, refresh_local_cli_api_models_cache, strip_jsonc,
+};
 use pigu_pty::git::{DiffOptions, vcs_diff};
 use pigu_pty::skill::discover_skills;
 use pigu_schema::api::{ApiErrorBody, LocationResponse, RpcCallInput, RpcCallOutput};
@@ -56,25 +65,52 @@ fn resolve_dir(state: &PiguServerState, uri: &Uri, headers: &HeaderMap) -> Strin
 // 1. Config & Shells (`GET /api/config`, `GET /api/config/shell`, `PATCH /api/experimental/config`)
 // ============================================================================
 
-/// `GET /api/config`: returns loaded Pigu configuration documents.
-pub async fn config_get(State(state): State<PiguServerState>) -> HandlerResult<impl IntoResponse> {
-    let cfg_path = state.config().config_dir.join("pigu.json");
+/// `GET /api/config`: returns loaded Pigu configuration documents (global + project-scoped, JSONC-aware).
+pub async fn config_get(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let legacy_path = state
         .config()
         .home_dir
         .join(".config")
         .join("opencode")
         .join("opencode.json");
+    let compat_path = state.config().config_dir.join("opencode.json");
+    let cfg_path = state.config().config_dir.join("pigu.json");
+    let project_root = std::path::PathBuf::from(&dir);
+    let project_opencode = project_root.join("opencode.json");
+    let project_pigu = project_root.join("pigu.json");
 
+    let mut seen = std::collections::BTreeSet::new();
     let mut entries = Vec::new();
-    for path in [&legacy_path, &cfg_path] {
-        if let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(info) = serde_json::from_str::<Value>(&raw)
-            && info.is_object()
+    for path in [
+        legacy_path,
+        compat_path,
+        cfg_path,
+        project_opencode,
+        project_pigu,
+    ] {
+        let key = path.display().to_string();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(mut info) = serde_json::from_str::<Value>(&strip_jsonc(&raw))
+            && let Some(obj) = info.as_object_mut()
         {
+            // Expose v2 `providers` mirror when a legacy config only defines v1 `provider`.
+            if !obj.contains_key("providers")
+                && let Some(v1_prov) = obj.get("provider").cloned()
+                && v1_prov.is_object()
+            {
+                obj.insert("providers".to_owned(), v1_prov);
+            }
             entries.push(json!({
                 "type": "document",
-                "path": path.display().to_string(),
+                "path": key,
                 "info": info,
             }));
         }
@@ -114,15 +150,14 @@ pub async fn config_shells() -> HandlerResult<impl IntoResponse> {
 /// `PATCH /api/experimental/config`: patches the primary Pigu user configuration file (`pigu.json`).
 pub async fn config_update(
     State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(patch): Json<Value>,
 ) -> HandlerResult<StatusCode> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let cfg_dir = state.config().config_dir.clone();
     let cfg_path = cfg_dir.join("pigu.json");
-    let mut doc = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let mut doc = read_primary_pigu_config_doc(&state);
 
     if let (Some(target), Some(updates)) = (doc.as_object_mut(), patch.as_object()) {
         for (k, v) in updates {
@@ -138,15 +173,34 @@ pub async fn config_update(
         .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
     let serialized = serde_json::to_string_pretty(&doc)
         .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
-    std::fs::write(&cfg_path, serialized)
+    std::fs::write(&cfg_path, format!("{serialized}\n"))
         .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
 
-    if let Some(engine) = state.engine() {
-        engine
-            .bus()
-            .publish(event_types::CONFIG_UPDATED, None, json!({}));
-    }
+    state.reload_providers(Some(&dir));
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn read_primary_pigu_config_doc(state: &PiguServerState) -> Value {
+    let cfg_dir = &state.config().config_dir;
+    let candidates = [
+        cfg_dir.join("pigu.json"),
+        cfg_dir.join("opencode.json"),
+        state
+            .config()
+            .home_dir
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json"),
+    ];
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(doc) = serde_json::from_str::<Value>(&strip_jsonc(&raw))
+            && doc.is_object()
+        {
+            return doc;
+        }
+    }
+    json!({})
 }
 
 // ============================================================================
@@ -319,25 +373,417 @@ pub async fn reference_list(
     Ok(Json(LocationResponse::new(dir, Vec::<Value>::new())))
 }
 
-/// `GET /api/shell`: returns empty background shell list.
+struct ManagedShell {
+    id: String,
+    command: String,
+    directory: String,
+    status: String,
+    exit_code: Option<i32>,
+    created_at: i64,
+    completed_at: Option<i64>,
+    output: std::sync::Arc<RwLock<String>>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl ManagedShell {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "command": self.command,
+            "directory": self.directory,
+            "status": self.status,
+            "exit": self.exit_code,
+            "time": {
+                "created": self.created_at,
+                "completed": self.completed_at,
+            },
+        })
+    }
+}
+
+static BG_SHELLS: LazyLock<RwLock<BTreeMap<String, ManagedShell>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+
+/// Request body for `POST /api/shell`.
+#[derive(Debug, Deserialize)]
+pub struct BackgroundShellCreateInput {
+    /// Shell command to execute in the background.
+    pub command: String,
+}
+
+/// `GET /api/shell`: lists background shells scoped to the requested directory.
 pub async fn shell_list(
     State(state): State<PiguServerState>,
     headers: HeaderMap,
     uri: Uri,
 ) -> HandlerResult<impl IntoResponse> {
     let dir = resolve_dir(&state, &uri, &headers);
-    Ok(Json(LocationResponse::new(dir, Vec::<Value>::new())))
+    let items: Vec<Value> = BG_SHELLS
+        .read()
+        .map(|g| {
+            g.values()
+                .filter(|s| s.directory == dir)
+                .map(ManagedShell::to_json)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(LocationResponse::new(dir, items)))
 }
 
-/// `GET /api/experimental/media/{hash}`: returns 404 when blob is not present.
-pub async fn media_get(AxumPath(hash): AxumPath<String>) -> HandlerResult<StatusCode> {
-    Err(ApiError::new(
-        StatusCode::NOT_FOUND,
-        ApiErrorBody::FileNotFoundError {
-            message: format!("Media blob not found: {hash}"),
-            path: hash,
-        },
-    ))
+/// `POST /api/shell`: spawns a tracked background shell command in `dir`.
+pub async fn shell_create(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(input): Json<BackgroundShellCreateInput>,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    let command = input.command.trim().to_owned();
+    if command.is_empty() {
+        return Err(ApiError::invalid_request(
+            "command is required",
+            Some("command"),
+        ));
+    }
+    let id = format!("shl_{}", Uuid::new_v4().simple());
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(i64::MAX);
+    let output_buf = std::sync::Arc::new(RwLock::new(String::new()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let entry = ManagedShell {
+        id: id.clone(),
+        command: command.clone(),
+        directory: dir.clone(),
+        status: "running".to_owned(),
+        exit_code: None,
+        created_at: now,
+        completed_at: None,
+        output: std::sync::Arc::clone(&output_buf),
+        cancel: cancel.clone(),
+    };
+    let wire = entry.to_json();
+    if let Ok(mut guard) = BG_SHELLS.write() {
+        guard.insert(id.clone(), entry);
+    }
+
+    let id_task = id.clone();
+    let dir_task = dir.clone();
+    tokio::spawn(async move {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.args(["/C", &command]);
+            #[cfg(windows)]
+            c.creation_flags(0x0800_0000);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.args(["-lc", &command]);
+            c
+        };
+        cmd.current_dir(&dir_task)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (status_str, exit_code) = match cmd.spawn() {
+            Ok(mut child) => {
+                let mut stdout_opt = child.stdout.take();
+                let mut stderr_opt = child.stderr.take();
+                let out_clone_1 = std::sync::Arc::clone(&output_buf);
+                let out_clone_2 = std::sync::Arc::clone(&output_buf);
+                let t1 = tokio::spawn(async move {
+                    if let Some(mut reader) = stdout_opt.take() {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = reader.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if let Ok(mut dst) = out_clone_1.write()
+                                && dst.len() < 262_144
+                            {
+                                dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            }
+                        }
+                    }
+                });
+                let t2 = tokio::spawn(async move {
+                    if let Some(mut reader) = stderr_opt.take() {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = reader.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if let Ok(mut dst) = out_clone_2.write()
+                                && dst.len() < 262_144
+                            {
+                                dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            }
+                        }
+                    }
+                });
+                let wait_res = tokio::select! {
+                    () = cancel.cancelled() => {
+                        let _ = child.kill().await;
+                        ("cancelled".to_owned(), None)
+                    }
+                    res = child.wait() => match res {
+                        Ok(st) => {
+                            let code = st.code();
+                            (if st.success() { "completed" } else { "failed" }.to_owned(), code)
+                        }
+                        Err(_) => ("failed".to_owned(), None),
+                    }
+                };
+                let _ = t1.await;
+                let _ = t2.await;
+                wait_res
+            }
+            Err(err) => {
+                if let Ok(mut dst) = output_buf.write() {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut *dst,
+                        format_args!("failed to spawn command: {err}\n"),
+                    );
+                }
+                ("failed".to_owned(), None)
+            }
+        };
+        let done_at = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(i64::MAX);
+        if let Ok(mut guard) = BG_SHELLS.write()
+            && let Some(item) = guard.get_mut(&id_task)
+        {
+            item.status = status_str;
+            item.exit_code = exit_code;
+            item.completed_at = Some(done_at);
+        }
+    });
+
+    Ok(Json(LocationResponse::new(dir, wire)))
+}
+
+/// `GET /api/shell/{shell_id}`
+pub async fn shell_get(
+    State(state): State<PiguServerState>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    let found = BG_SHELLS
+        .read()
+        .ok()
+        .and_then(|g| g.get(&shell_id).map(ManagedShell::to_json))
+        .ok_or_else(|| ApiError::not_found(format!("Shell not found: {shell_id}")))?;
+    Ok(Json(LocationResponse::new(dir, found)))
+}
+
+/// `GET /api/shell/{shell_id}/output`
+pub async fn shell_output(
+    State(state): State<PiguServerState>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    let output = BG_SHELLS
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.get(&shell_id)
+                .and_then(|s| s.output.read().ok().map(|o| o.clone()))
+        })
+        .ok_or_else(|| ApiError::not_found(format!("Shell not found: {shell_id}")))?;
+    Ok(Json(LocationResponse::new(
+        dir,
+        json!({ "output": output }),
+    )))
+}
+
+/// `DELETE /api/shell/{shell_id}`
+pub async fn shell_remove(AxumPath(shell_id): AxumPath<String>) -> HandlerResult<StatusCode> {
+    let removed = BG_SHELLS.write().ok().and_then(|mut g| g.remove(&shell_id));
+    if let Some(shell) = removed {
+        shell.cancel.cancel();
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found(format!("Shell not found: {shell_id}")))
+    }
+}
+
+/// `GET /api/websearch/provider`: lists built-in web search providers.
+pub async fn websearch_providers(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    Ok(Json(LocationResponse::new(
+        dir,
+        vec![json!({
+            "id": "duckduckgo",
+            "name": "DuckDuckGo",
+            "available": true,
+        })],
+    )))
+}
+
+/// Request body for `POST /api/websearch`.
+#[derive(Debug, Deserialize)]
+pub struct WebSearchQueryInput {
+    /// Search query string.
+    pub query: String,
+    /// Optional maximum result count (default 8, max 15).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `POST /api/websearch`: performs a lightweight `DuckDuckGo` web search and returns structured results.
+pub async fn websearch_query(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(input): Json<WebSearchQueryInput>,
+) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    let query = input.query.trim();
+    if query.is_empty() {
+        return Err(ApiError::invalid_request(
+            "query is required",
+            Some("query"),
+        ));
+    }
+    let limit = input.limit.unwrap_or(8).clamp(1, 15);
+    let client = state
+        .engine()
+        .map(|e| e.providers().http_client().clone())
+        .ok_or_else(|| ApiError::unavailable("websearch", "HTTP client unavailable"))?;
+    let endpoint =
+        url::Url::parse_with_params("https://html.duckduckgo.com/html/", &[("q", query)])
+            .map_err(|e| ApiError::unavailable("websearch", e.to_string()))?;
+    let resp = client
+        .get(endpoint)
+        .timeout(std::time::Duration::from_secs(15))
+        .header("user-agent", "Mozilla/5.0 Pigu/1.2")
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::unavailable("websearch", format!("websearch request failed: {e}"))
+        })?;
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| ApiError::unavailable("websearch", e.to_string()))?;
+    let results = extract_ddg_results(&html, limit);
+    Ok(Json(LocationResponse::new(
+        dir,
+        json!({
+            "provider": "duckduckgo",
+            "query": query,
+            "results": results,
+        }),
+    )))
+}
+
+fn extract_ddg_results(html: &str, limit: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while out.len() < limit {
+        let Some(pos) = rest.find("class=\"result__a\"") else {
+            break;
+        };
+        let slice = &rest[pos..];
+        let Some(href_pos) = slice.find("href=\"") else {
+            rest = &slice[17..];
+            continue;
+        };
+        let after_href = &slice[href_pos + 6..];
+        let Some(href_end) = after_href.find('"') else {
+            break;
+        };
+        let url_str = &after_href[..href_end];
+        let Some(gt_pos) = after_href[href_end..].find('>') else {
+            break;
+        };
+        let after_gt = &after_href[href_end + gt_pos + 1..];
+        let Some(close_a) = after_gt.find("</a>") else {
+            break;
+        };
+        let raw_title = &after_gt[..close_a];
+        let title = strip_simple_html(raw_title);
+        if !title.is_empty() && !url_str.is_empty() {
+            out.push(json!({
+                "title": title,
+                "url": url_str,
+                "snippet": "",
+            }));
+        }
+        rest = &after_gt[close_a + 4..];
+    }
+    out
+}
+
+fn strip_simple_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `GET /api/experimental/media/{hash}`: serves stored content-addressed media blobs from SQLite `blob`.
+pub async fn media_get(
+    State(state): State<PiguServerState>,
+    AxumPath(hash): AxumPath<String>,
+) -> HandlerResult<axum::response::Response> {
+    let db = state
+        .db()
+        .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
+    let clean_hash = hash.trim().strip_prefix("media:").unwrap_or(hash.trim());
+    let Some((mime, bytes)) = db.get_blob(clean_hash)? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            ApiErrorBody::FileNotFoundError {
+                message: format!("Media blob not found: {hash}"),
+                path: hash,
+            },
+        ));
+    };
+    let content_type = axum::http::HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
+    let cache = axum::http::HeaderValue::from_static("public, max-age=31536000, immutable");
+    Ok((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, cache),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// `POST /api/pair`: returns loopback server pairing code payload.
@@ -360,15 +806,66 @@ pub async fn migration_v1_status() -> HandlerResult<impl IntoResponse> {
     Ok(Json(json!({ "status": "completed" })))
 }
 
-/// `POST /api/rpc/{pigu,opencode}.goal/{method}`: handles `/goal` GUI plugin status queries cleanly.
+/// `POST /api/rpc/{pigu,opencode}.goal/{method}`: persists per-session `/goal` state in SQLite KV
+/// and emits `rpc.opencode.goal.changed` on mutations.
 pub async fn goal_rpc(
+    State(state): State<PiguServerState>,
     AxumPath(method): AxumPath<String>,
-    Json(_payload): Json<RpcCallInput>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(payload): Json<RpcCallInput>,
 ) -> HandlerResult<Json<RpcCallOutput>> {
+    let dir = resolve_dir(&state, &uri, &headers);
+    let input = payload.input.unwrap_or_else(|| json!({}));
+    let session_id = input
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let kv_key = format!("pigu:goal:{session_id}");
     match method.as_str() {
-        "get" => Ok(Json(RpcCallOutput {
-            output: Some(Value::Null),
-        })),
+        "get" => {
+            let stored = state
+                .db()
+                .and_then(|db| db.kv_get(&kv_key).ok().flatten())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or(Value::Null);
+            Ok(Json(RpcCallOutput {
+                output: Some(stored),
+            }))
+        }
+        "set" | "start" | "upsert" | "update" => {
+            let goal_val = input.get("goal").cloned().unwrap_or_else(|| input.clone());
+            if let Some(db) = state.db()
+                && let Ok(encoded) = serde_json::to_string(&goal_val)
+            {
+                let _ = db.kv_set(&kv_key, &encoded);
+            }
+            if let Some(engine) = state.engine() {
+                engine.bus().publish(
+                    event_types::GOAL_CHANGED,
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "goal": goal_val }),
+                );
+            }
+            Ok(Json(RpcCallOutput {
+                output: Some(goal_val),
+            }))
+        }
+        "clear" | "stop" | "cancel" | "remove" => {
+            if let Some(db) = state.db() {
+                let _ = db.kv_set(&kv_key, "null");
+            }
+            if let Some(engine) = state.engine() {
+                engine.bus().publish(
+                    event_types::GOAL_CHANGED,
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "goal": Value::Null }),
+                );
+            }
+            Ok(Json(RpcCallOutput {
+                output: Some(Value::Null),
+            }))
+        }
         other => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             ApiErrorBody::RpcError {
@@ -383,11 +880,42 @@ pub async fn goal_rpc(
 static SANDBOX_STORE: LazyLock<RwLock<BTreeMap<String, Vec<Value>>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
-/// `POST /api/rpc/{pigu,opencode}.sandbox/{method}`: handles live HTML/JSX/TSX/SVG Sandbox items.
+fn load_sandbox_items(state: &PiguServerState, session_id: &str) -> Vec<Value> {
+    if let Ok(guard) = SANDBOX_STORE.read()
+        && let Some(items) = guard.get(session_id)
+    {
+        return items.clone();
+    }
+    if let Some(db) = state.db()
+        && let Ok(Some(raw)) = db.kv_get(&format!("pigu:sandbox:{session_id}"))
+        && let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw)
+    {
+        if let Ok(mut guard) = SANDBOX_STORE.write() {
+            guard.insert(session_id.to_owned(), items.clone());
+        }
+        return items;
+    }
+    Vec::new()
+}
+
+fn persist_sandbox_items(state: &PiguServerState, session_id: &str, items: &[Value]) {
+    if let Some(db) = state.db()
+        && let Ok(encoded) = serde_json::to_string(items)
+    {
+        let _ = db.kv_set(&format!("pigu:sandbox:{session_id}"), &encoded);
+    }
+}
+
+/// `POST /api/rpc/{pigu,opencode}.sandbox/{method}`: handles live HTML/JSX/TSX/SVG Sandbox items
+/// with SQLite KV persistence and real-time `rpc.opencode.sandbox.changed` events.
 pub async fn sandbox_rpc(
+    State(state): State<PiguServerState>,
     AxumPath(method): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(payload): Json<RpcCallInput>,
 ) -> HandlerResult<Json<RpcCallOutput>> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let input = payload.input.unwrap_or_else(|| json!({}));
     let session_id = input
         .get("sessionID")
@@ -397,27 +925,16 @@ pub async fn sandbox_rpc(
 
     match method.as_str() {
         "list" => {
-            let items = SANDBOX_STORE
-                .read()
-                .ok()
-                .and_then(|g| g.get(&session_id).cloned())
-                .unwrap_or_default();
+            let items = load_sandbox_items(&state, &session_id);
             Ok(Json(RpcCallOutput {
                 output: Some(Value::Array(items)),
             }))
         }
         "get" => {
             let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
-            let found = SANDBOX_STORE
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.get(&session_id).and_then(|list| {
-                        list.iter()
-                            .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
-                            .cloned()
-                    })
-                })
+            let found = load_sandbox_items(&state, &session_id)
+                .into_iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
                 .unwrap_or(Value::Null);
             Ok(Json(RpcCallOutput {
                 output: Some(found),
@@ -449,30 +966,47 @@ pub async fn sandbox_rpc(
                     }
                 }
             }
+            let mut list = load_sandbox_items(&state, &session_id);
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                *existing = item.clone();
+            } else {
+                list.push(item.clone());
+            }
             if let Ok(mut guard) = SANDBOX_STORE.write() {
-                let list = guard.entry(session_id).or_default();
-                if let Some(existing) = list
-                    .iter_mut()
-                    .find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
-                {
-                    *existing = item.clone();
-                } else {
-                    list.push(item.clone());
-                }
+                guard.insert(session_id.clone(), list.clone());
+            }
+            persist_sandbox_items(&state, &session_id, &list);
+            if let Some(engine) = state.engine() {
+                engine.bus().publish(
+                    event_types::SANDBOX_CHANGED,
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "id": id, "item": item }),
+                );
             }
             Ok(Json(RpcCallOutput { output: Some(item) }))
         }
         "remove" => {
             let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
-            let removed = SANDBOX_STORE.write().is_ok_and(|mut guard| {
-                if let Some(list) = guard.get_mut(&session_id) {
-                    let before = list.len();
-                    list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
-                    list.len() != before
-                } else {
-                    false
+            let mut list = load_sandbox_items(&state, &session_id);
+            let before = list.len();
+            list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
+            let removed = list.len() != before;
+            if let Ok(mut guard) = SANDBOX_STORE.write() {
+                guard.insert(session_id.clone(), list.clone());
+            }
+            if removed {
+                persist_sandbox_items(&state, &session_id, &list);
+                if let Some(engine) = state.engine() {
+                    engine.bus().publish(
+                        event_types::SANDBOX_CHANGED,
+                        Some(&dir),
+                        json!({ "sessionID": session_id, "id": id, "removed": true }),
+                    );
                 }
-            });
+            }
             Ok(Json(RpcCallOutput {
                 output: Some(Value::Bool(removed)),
             }))
@@ -610,14 +1144,23 @@ pub struct ConnectKeyPayload {
     /// Optional human-readable credential label.
     #[serde(default)]
     pub label: Option<String>,
+    /// Optional form answers (e.g. `{ baseURL }`).
+    #[serde(default)]
+    pub answer: Option<Value>,
+    /// Optional extra metadata.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 /// `POST /api/integration/{integration_id}/connect/key`
 pub async fn integration_connect_key(
     State(state): State<PiguServerState>,
     AxumPath(integration_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(payload): Json<ConnectKeyPayload>,
 ) -> HandlerResult<StatusCode> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let db = state
         .db()
         .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
@@ -635,17 +1178,42 @@ pub async fn integration_connect_key(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&integration_id);
-    let stored_val = json!({ "type": "key", "key": key }).to_string();
-    db.set_credential(&cred_id, label, &stored_val, Some(&integration_id))?;
+    let mut stored_obj = json!({ "type": "key", "key": key });
+    if let Some(meta) = payload.metadata.or(payload.answer)
+        && meta.is_object()
+        && let Some(obj) = stored_obj.as_object_mut()
+    {
+        obj.insert("metadata".to_owned(), meta);
+    }
+    db.set_credential(
+        &cred_id,
+        label,
+        &stored_obj.to_string(),
+        Some(&integration_id),
+    )?;
     db.activate_credential(&cred_id)?;
 
+    state.reload_providers(Some(&dir));
+    // Immediately probe `/models` for the connected cloud provider so users see all models
+    // available to their API key (not just the starter fallback list).
+    if let Some(engine) = state.engine()
+        && let Some(ep) = engine.providers().cloud_endpoint(&integration_id)
+    {
+        let discovered =
+            fetch_remote_models(engine.providers().http_client(), &ep.base_url, &ep.api_key).await;
+        let _ = engine.providers().merge_discovered_models(
+            &integration_id,
+            &state.config().config_dir,
+            &discovered,
+        );
+    }
     if let Some(engine) = state.engine() {
         engine
             .bus()
-            .publish(event_types::INTEGRATION_UPDATED, None, json!({}));
+            .publish(event_types::INTEGRATION_UPDATED, Some(&dir), json!({}));
         engine
             .bus()
-            .publish(event_types::CREDENTIAL_UPDATED, None, json!({}));
+            .publish(event_types::CREDENTIAL_UPDATED, Some(&dir), json!({}));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -697,8 +1265,45 @@ pub struct CredentialCreatePayload {
 /// `POST /api/credential`
 pub async fn credential_create(
     State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(payload): Json<CredentialCreatePayload>,
 ) -> HandlerResult<impl IntoResponse> {
+    let dir = resolve_dir(&state, &uri, &headers);
+
+    // Intercept Pigu custom provider management actions sent via Settings -> Providers / Protocol / Modality UI.
+    if payload.integration_id == "pigu"
+        && let Some(meta) = payload.value.get("metadata").and_then(Value::as_object)
+        && let Some(action) = meta.get("piguAction").and_then(Value::as_str)
+    {
+        let api_key = payload
+            .value
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        handle_pigu_provider_action(&state, &dir, action, api_key, meta).await?;
+        let id = payload
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("cred_{}", Uuid::new_v4().simple()));
+        let label = payload
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pigu")
+            .to_owned();
+        return Ok(Json(json!({
+            "data": {
+                "id": id,
+                "integrationID": payload.integration_id,
+                "label": label,
+                "active": true,
+                "value": payload.value,
+            }
+        })));
+    }
+
     let db = state
         .db()
         .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
@@ -722,10 +1327,25 @@ pub async fn credential_create(
     if payload.activate.unwrap_or(true) {
         db.activate_credential(&id)?;
     }
+    state.reload_providers(Some(&dir));
+    if let Some(engine) = state.engine()
+        && let Some(ep) = engine.providers().cloud_endpoint(&payload.integration_id)
+    {
+        let discovered =
+            fetch_remote_models(engine.providers().http_client(), &ep.base_url, &ep.api_key).await;
+        let _ = engine.providers().merge_discovered_models(
+            &payload.integration_id,
+            &state.config().config_dir,
+            &discovered,
+        );
+    }
     if let Some(engine) = state.engine() {
         engine
             .bus()
-            .publish(event_types::CREDENTIAL_UPDATED, None, json!({}));
+            .publish(event_types::INTEGRATION_UPDATED, Some(&dir), json!({}));
+        engine
+            .bus()
+            .publish(event_types::CREDENTIAL_UPDATED, Some(&dir), json!({}));
     }
     Ok(Json(json!({
         "data": {
@@ -736,6 +1356,492 @@ pub async fn credential_create(
             "value": payload.value,
         }
     })))
+}
+
+async fn handle_pigu_provider_action(
+    state: &PiguServerState,
+    dir: &str,
+    action: &str,
+    api_key_raw: &str,
+    meta: &serde_json::Map<String, Value>,
+) -> HandlerResult<()> {
+    let config_dir = state.config().config_dir.clone();
+    let cfg_path = config_dir.join("pigu.json");
+    let meta_str = |k: &str| {
+        meta.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    match action {
+        "set-model-protocol" => {
+            if let (Some(pid), Some(mid)) = (meta_str("providerID"), meta_str("modelID")) {
+                let key = format!("{pid}/{mid}");
+                let proto = meta_str("protocol")
+                    .or_else(|| Some(api_key_raw.trim().to_owned()))
+                    .and_then(|raw| parse_protocol_str(&raw));
+                let _ = write_protocol_override(&config_dir, &key, proto);
+                // Also mirror into pigu.json if the provider/model exists there.
+                let mut doc = read_primary_pigu_config_doc(state);
+                let root_key = if doc.get("providers").is_some_and(Value::is_object)
+                    && !doc.get("provider").is_some_and(Value::is_object)
+                {
+                    "providers"
+                } else {
+                    "provider"
+                };
+                if let Some(prov) = doc
+                    .get_mut(root_key)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|p| p.get_mut(&pid))
+                    .and_then(Value::as_object_mut)
+                {
+                    let base_url = prov
+                        .get("options")
+                        .or_else(|| prov.get("settings"))
+                        .and_then(|o| o.get("baseURL"))
+                        .and_then(Value::as_str)
+                        .map(normalize_base_url)
+                        .unwrap_or_default();
+                    if let Some(model_entry) = prov
+                        .get_mut("models")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|m| m.get_mut(&mid))
+                        .and_then(Value::as_object_mut)
+                    {
+                        let eff_proto = proto.unwrap_or_else(|| {
+                            detect_model_protocol(&mid, (!base_url.is_empty()).then_some(&base_url))
+                        });
+                        let target_url = protocol_base_url(&base_url, eff_proto);
+                        let settings = model_entry
+                            .entry("settings".to_owned())
+                            .or_insert_with(|| json!({}));
+                        if let Some(s) = settings.as_object_mut() {
+                            s.insert(
+                                "piguProtocol".to_owned(),
+                                Value::String(eff_proto.as_str().to_owned()),
+                            );
+                            if !target_url.is_empty() {
+                                s.insert("baseURL".to_owned(), Value::String(target_url));
+                            }
+                        }
+                        write_pigu_config_doc(&config_dir, &cfg_path, &doc)?;
+                    }
+                }
+            }
+            state.reload_providers(Some(dir));
+            if let Some(engine) = state.engine() {
+                engine
+                    .bus()
+                    .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+            }
+            return Ok(());
+        }
+        "set-model-modality" => {
+            if let (Some(pid), Some(mid)) = (meta_str("providerID"), meta_str("modelID")) {
+                let key = format!("{pid}/{mid}");
+                let val = meta_str("modality")
+                    .or_else(|| Some(api_key_raw.trim().to_owned()))
+                    .filter(|s| {
+                        !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")
+                    });
+                let _ = write_multimodal_setting(
+                    &config_dir,
+                    "set-model-modality",
+                    &key,
+                    val.as_deref(),
+                );
+            }
+            state.reload_providers(Some(dir));
+            if let Some(engine) = state.engine() {
+                engine
+                    .bus()
+                    .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+            }
+            return Ok(());
+        }
+        "set-modality-default" => {
+            if let Some(modality) = meta_str("modality") {
+                let val = match (meta_str("providerID"), meta_str("modelID")) {
+                    (Some(pid), Some(mid)) => Some(format!("{pid}/{mid}")),
+                    _ => None,
+                };
+                let _ = write_multimodal_setting(
+                    &config_dir,
+                    "set-modality-default",
+                    &modality,
+                    val.as_deref(),
+                );
+            }
+            state.reload_providers(Some(dir));
+            if let Some(engine) = state.engine() {
+                engine
+                    .bus()
+                    .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+            }
+            return Ok(());
+        }
+        "toggle-dsh-plugin" => {
+            let plugin_name = meta_str("providerID").or_else(|| meta_str("name"));
+            if let Some(name) = plugin_name {
+                let enabled = api_key_raw.trim() != "disabled";
+                let dsh_cfg = state
+                    .config()
+                    .home_dir
+                    .join(".deepseek-harness")
+                    .join("plugins.json");
+                let mut doc = std::fs::read_to_string(&dsh_cfg)
+                    .ok()
+                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(name, Value::Bool(enabled));
+                }
+                if let Some(parent) = dsh_cfg.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(s) = serde_json::to_string_pretty(&doc) {
+                    let _ = std::fs::write(&dsh_cfg, format!("{s}\n"));
+                }
+            }
+            state.reload_providers(Some(dir));
+            return Ok(());
+        }
+        "delete" => {
+            if let Some(target_id) = meta_str("providerID") {
+                if let Some(db) = state.db()
+                    && let Ok(creds) = db.list_credentials()
+                {
+                    for (c, _) in creds {
+                        if c.integration_id.as_deref() == Some(target_id.as_str()) {
+                            let _ = db.delete_credential(&c.id);
+                        }
+                    }
+                }
+                let mut doc = read_primary_pigu_config_doc(state);
+                if let Some(root) = doc.as_object_mut() {
+                    for section in ["provider", "providers"] {
+                        if let Some(map) = root.get_mut(section).and_then(Value::as_object_mut) {
+                            map.remove(&target_id);
+                        }
+                    }
+                    if root
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.starts_with(&format!("{target_id}/")))
+                    {
+                        root.remove("model");
+                    }
+                }
+                write_pigu_config_doc(&config_dir, &cfg_path, &doc)?;
+                // Remove per-model protocol overrides for the deleted provider.
+                for key in read_protocol_overrides(&config_dir).into_keys() {
+                    if key.starts_with(&format!("{target_id}/")) {
+                        let _ = write_protocol_override(&config_dir, &key, None);
+                    }
+                }
+                for key in read_multimodal_overrides(&config_dir).into_keys() {
+                    if key.starts_with(&format!("{target_id}/")) {
+                        let _ =
+                            write_multimodal_setting(&config_dir, "set-model-modality", &key, None);
+                    }
+                }
+            }
+            state.reload_providers(Some(dir));
+            if let Some(engine) = state.engine() {
+                engine
+                    .bus()
+                    .publish(event_types::INTEGRATION_UPDATED, Some(dir), json!({}));
+                engine
+                    .bus()
+                    .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+            }
+            return Ok(());
+        }
+        "refresh" => {
+            let pid = meta_str("providerID");
+            if pid.is_none()
+                || pid.as_deref() == Some("local")
+                || pid.as_deref().is_some_and(|s| s.starts_with("local:"))
+            {
+                if matches!(
+                    pid.as_deref(),
+                    None | Some("local" | "local:agy" | "local:antigravity")
+                ) {
+                    let _ = refresh_agy_models_cache(&state.config().home_dir).await;
+                }
+                if let Some(engine) = state.engine() {
+                    let _ = refresh_local_cli_api_models_cache(
+                        engine.providers().http_client(),
+                        &state.config().home_dir,
+                        pid.as_deref(),
+                    )
+                    .await;
+                }
+                state.reload_providers(Some(dir));
+                if let Some(engine) = state.engine() {
+                    engine
+                        .bus()
+                        .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+                }
+                return Ok(());
+            }
+            // Fall through to upsert/refresh discovery flow below.
+        }
+        "upsert" => {}
+        _ => {
+            state.reload_providers(Some(dir));
+            return Ok(());
+        }
+    }
+
+    // Shared `upsert` & cloud `refresh` flow: discover `/models`, write `pigu.json`, reload registry.
+    let mut doc = read_primary_pigu_config_doc(state);
+    let root_key = if doc.get("providers").is_some_and(Value::is_object)
+        && !doc.get("provider").is_some_and(Value::is_object)
+    {
+        "providers"
+    } else {
+        "provider"
+    };
+
+    let initial_pid = meta_str("providerID");
+    let existing_entry = initial_pid.as_deref().and_then(|pid| {
+        doc.get("provider")
+            .and_then(|p| p.get(pid))
+            .or_else(|| doc.get("providers").and_then(|p| p.get(pid)))
+            .cloned()
+    });
+    let existing_opts = existing_entry.as_ref().and_then(|e| {
+        e.get("options")
+            .or_else(|| e.get("settings"))
+            .and_then(Value::as_object)
+    });
+    let registry_endpoint = initial_pid
+        .as_deref()
+        .and_then(|pid| state.engine()?.providers().cloud_endpoint(pid));
+    let saved_base_url = existing_opts
+        .and_then(|o| o.get("baseURL").or_else(|| o.get("baseUrl")))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| registry_endpoint.as_ref().map(|ep| ep.base_url.clone()));
+    let saved_key = existing_opts
+        .and_then(|o| o.get("apiKey"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            registry_endpoint
+                .as_ref()
+                .map(|ep| ep.api_key.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let saved_name = existing_entry
+        .as_ref()
+        .and_then(|e| e.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let raw_base = meta_str("baseURL")
+        .or(saved_base_url)
+        .or_else(|| {
+            initial_pid
+                .as_deref()
+                .and_then(|pid| state.engine()?.providers().get_provider(pid)?.base_url)
+        })
+        .unwrap_or_default();
+    let base_url = normalize_base_url(&raw_base);
+    if base_url.is_empty() {
+        state.reload_providers(Some(dir));
+        return Ok(());
+    }
+
+    let name = meta_str("name")
+        .or(saved_name)
+        .unwrap_or_else(|| derive_provider_name(&base_url));
+    let target_id = initial_pid.unwrap_or_else(|| {
+        let slug = derive_provider_id(&name, &base_url);
+        let reserved = [
+            "openai",
+            "anthropic",
+            "google",
+            "deepseek",
+            "openrouter",
+            "ollama",
+            "pigu",
+            "local",
+            "native-cli",
+        ];
+        let exists_in_doc = doc
+            .get(root_key)
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(&slug));
+        if reserved.contains(&slug.as_str()) && !exists_in_doc {
+            format!("{slug}-api")
+        } else {
+            slug
+        }
+    });
+    let effective_key = if !api_key_raw.trim().is_empty() && api_key_raw.trim() != "__delete__" {
+        api_key_raw.trim().to_owned()
+    } else {
+        saved_key
+    };
+    let multimodal_only = meta
+        .get("multimodalOnly")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+        .unwrap_or(false)
+        || existing_opts
+            .and_then(|o| o.get("piguMultimodalOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let discovered = if let Some(engine) = state.engine() {
+        fetch_remote_models(engine.providers().http_client(), &base_url, &effective_key).await
+    } else {
+        Vec::new()
+    };
+
+    let explicit_ids: Vec<String> = meta_str("customModels")
+        .unwrap_or_default()
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let mut merged: Vec<DiscoveredModel> = discovered;
+    for extra in explicit_ids {
+        if !merged.iter().any(|m| m.id == extra) {
+            merged.push(DiscoveredModel {
+                id: extra.clone(),
+                name: extra,
+                context: None,
+                output: None,
+            });
+        }
+    }
+
+    let existing_models = existing_entry
+        .as_ref()
+        .and_then(|e| e.get("models"))
+        .and_then(Value::as_object);
+    let final_models: Vec<DiscoveredModel> = if !merged.is_empty() {
+        merged
+    } else if let Some(em) = existing_models
+        && !em.is_empty()
+    {
+        em.iter()
+            .map(|(mid, val)| DiscoveredModel {
+                id: mid.clone(),
+                name: val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(mid)
+                    .to_owned(),
+                context: val
+                    .get("limit")
+                    .and_then(|l| l.get("context"))
+                    .and_then(Value::as_u64),
+                output: val
+                    .get("limit")
+                    .and_then(|l| l.get("output"))
+                    .and_then(Value::as_u64),
+            })
+            .collect()
+    } else {
+        fallback_models_for_endpoint(&base_url)
+    };
+
+    let overrides = read_protocol_overrides(&config_dir);
+    let mut models_map = serde_json::Map::new();
+    for item in final_models {
+        let proto = overrides
+            .get(&format!("{target_id}/{}", item.id))
+            .copied()
+            .unwrap_or_else(|| detect_model_protocol(&item.id, Some(&base_url)));
+        let target_url = protocol_base_url(&base_url, proto);
+        let modality = detect_model_modality(&item.id);
+        let mut entry = json!({
+            "name": item.name,
+            "settings": {
+                "baseURL": target_url,
+                "piguProtocol": proto.as_str(),
+                "piguModality": modality,
+            },
+        });
+        if (item.context.is_some() || item.output.is_some())
+            && let Some(obj) = entry.as_object_mut()
+        {
+            let ctx = item.context.unwrap_or(200_000);
+            let out = item.output.unwrap_or_else(|| ctx.min(32_000));
+            obj.insert("limit".to_owned(), json!({ "context": ctx, "output": out }));
+        }
+        models_map.insert(item.id, entry);
+    }
+
+    let mut opts = json!({ "baseURL": base_url });
+    if let Some(o) = opts.as_object_mut() {
+        if !effective_key.is_empty() {
+            o.insert("apiKey".to_owned(), Value::String(effective_key));
+        }
+        if multimodal_only {
+            o.insert("piguMultimodalOnly".to_owned(), Value::Bool(true));
+        }
+    }
+
+    let provider_entry = if root_key == "providers" {
+        json!({
+            "package": "@opencode/ai/providers/openai-compatible",
+            "name": name,
+            "settings": opts,
+            "models": Value::Object(models_map),
+        })
+    } else {
+        json!({
+            "npm": "@ai-sdk/openai-compatible",
+            "name": name,
+            "options": opts,
+            "models": Value::Object(models_map),
+        })
+    };
+
+    if let Some(root) = doc.as_object_mut() {
+        let container = root.entry(root_key.to_owned()).or_insert_with(|| json!({}));
+        if let Some(map) = container.as_object_mut() {
+            map.insert(target_id, provider_entry);
+        }
+    }
+
+    write_pigu_config_doc(&config_dir, &cfg_path, &doc)?;
+    state.reload_providers(Some(dir));
+    if let Some(engine) = state.engine() {
+        engine
+            .bus()
+            .publish(event_types::INTEGRATION_UPDATED, Some(dir), json!({}));
+        engine
+            .bus()
+            .publish(event_types::CREDENTIAL_UPDATED, Some(dir), json!({}));
+    }
+    Ok(())
+}
+
+fn write_pigu_config_doc(
+    cfg_dir: &std::path::Path,
+    cfg_path: &std::path::Path,
+    doc: &Value,
+) -> HandlerResult<()> {
+    std::fs::create_dir_all(cfg_dir)
+        .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
+    let serialized = serde_json::to_string_pretty(doc)
+        .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
+    std::fs::write(cfg_path, format!("{serialized}\n"))
+        .map_err(|e| ApiError::unavailable("pigu-config", e.to_string()))?;
+    Ok(())
 }
 
 /// Request body for `PATCH /api/credential/{id}`.
@@ -762,11 +1868,20 @@ pub async fn credential_update(
 pub async fn credential_activate(
     State(state): State<PiguServerState>,
     AxumPath(credential_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
 ) -> HandlerResult<StatusCode> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let db = state
         .db()
         .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
     db.activate_credential(&credential_id)?;
+    state.reload_providers(Some(&dir));
+    if let Some(engine) = state.engine() {
+        engine
+            .bus()
+            .publish(event_types::CREDENTIAL_UPDATED, Some(&dir), json!({}));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -774,15 +1889,22 @@ pub async fn credential_activate(
 pub async fn credential_remove(
     State(state): State<PiguServerState>,
     AxumPath(credential_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
 ) -> HandlerResult<StatusCode> {
+    let dir = resolve_dir(&state, &uri, &headers);
     let db = state
         .db()
         .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
     db.delete_credential(&credential_id)?;
+    state.reload_providers(Some(&dir));
     if let Some(engine) = state.engine() {
         engine
             .bus()
-            .publish(event_types::CREDENTIAL_UPDATED, None, json!({}));
+            .publish(event_types::INTEGRATION_UPDATED, Some(&dir), json!({}));
+        engine
+            .bus()
+            .publish(event_types::CREDENTIAL_UPDATED, Some(&dir), json!({}));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1089,7 +2211,7 @@ pub async fn session_skill(
         format!("Use skill `{}`.", payload.name.trim())
     };
 
-    let id = engine
+    let _ = engine
         .prompt(
             &session_id,
             SessionPromptInput {
@@ -1100,33 +2222,52 @@ pub async fn session_skill(
             },
         )
         .await?;
-    Ok(Json(json!({ "data": { "id": id } })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Request body for `POST /api/session/{session_id}/move`.
+///
+/// Accepts both the canonical Protocol payload `{ directory, delivery? }` and legacy `{ location: { directory } }`.
 #[derive(Debug, Deserialize)]
 pub struct SessionMovePayload {
-    /// Target location containing `directory`.
-    pub location: pigu_schema::api::LocationRef,
+    /// Target workspace directory (canonical Protocol shape).
+    #[serde(default)]
+    pub directory: Option<String>,
+    /// Optional legacy wrapped location object.
+    #[serde(default)]
+    pub location: Option<pigu_schema::api::LocationRef>,
+    /// Optional delivery mode.
+    #[serde(default)]
+    pub delivery: Option<InboxDelivery>,
 }
 
-/// `POST /api/session/{session_id}/move`: moves the session to a new directory.
+/// `POST /api/session/{session_id}/move`: moves the session to a new directory, persists a
+/// `location-switched` message, and emits `session.moved`.
 pub async fn session_move(
     State(state): State<PiguServerState>,
     AxumPath(session_id): AxumPath<String>,
     Json(payload): Json<SessionMovePayload>,
 ) -> HandlerResult<StatusCode> {
-    let db = state
-        .db()
-        .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
-    let target = payload.location.directory.trim();
+    let target = payload
+        .directory
+        .as_deref()
+        .or_else(|| payload.location.as_ref().map(|l| l.directory.as_str()))
+        .map(str::trim)
+        .unwrap_or_default();
     if target.is_empty() {
         return Err(ApiError::invalid_request(
-            "location.directory is required",
-            Some("location.directory"),
+            "directory is required",
+            Some("directory"),
         ));
     }
-    let _ = db.move_session_directory(&session_id, target)?;
+    if let Some(engine) = state.engine() {
+        let _ = engine.move_session(&session_id, target)?;
+    } else {
+        let db = state
+            .db()
+            .ok_or_else(|| ApiError::unavailable("pigu-db", "Database not available"))?;
+        let _ = db.move_session_directory(&session_id, target)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

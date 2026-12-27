@@ -98,6 +98,7 @@ impl SubagentManager {
         let roles = build_role_catalog(&dir, &store, &self.inner.config_dir, &self.inner.home_dir);
 
         let mut runs = Vec::new();
+        let mut seen_run_ids = std::collections::HashSet::new();
         if let Ok(guard) = self.inner.runs.read() {
             for run in guard.values() {
                 if let Some(parent_sid) = input.session_id.as_deref()
@@ -105,7 +106,61 @@ impl SubagentManager {
                 {
                     continue;
                 }
+                seen_run_ids.insert(run.session_id.clone());
                 runs.push(run.clone());
+            }
+        }
+        // Hydrate persisted local child SubAgent sessions from SQLite when not in memory (e.g. after restart).
+        if let Some(parent_sid) = input.session_id.as_deref()
+            && let Ok((children, _)) =
+                self.inner
+                    .engine
+                    .list_sessions(&pigu_db::SessionListFilter {
+                        parent_id: Some(parent_sid.to_owned()),
+                        limit: 50,
+                        ..pigu_db::SessionListFilter::default()
+                    })
+        {
+            for child in children {
+                if !seen_run_ids.insert(child.id.clone()) {
+                    continue;
+                }
+                let is_swarm_worker = child
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("swarmRole"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                if is_swarm_worker {
+                    continue;
+                }
+                let agent_id = child
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("subagentID"))
+                    .and_then(Value::as_str)
+                    .or(child.agent.as_deref())
+                    .unwrap_or("general")
+                    .to_owned();
+                let description = child
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("SubAgent {agent_id}"));
+                let model = child.model.as_ref().map(format_model_ref);
+                runs.push(SubagentRun {
+                    session_id: child.id,
+                    parent_session_id: parent_sid.to_owned(),
+                    title: description,
+                    agent: agent_id,
+                    model,
+                    server_key: None,
+                    server_name: None,
+                    directory: Some(child.location.directory),
+                    status: SubagentRunStatus::Completed,
+                    created_at: child.time.created,
+                    updated_at: child.time.updated,
+                });
             }
         }
         runs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
@@ -216,6 +271,21 @@ impl SubagentManager {
         }
         let mut store = read_subagent_store(&self.inner.config_dir, &self.inner.home_dir);
         let server_key = input.server_key.as_deref().unwrap_or("").trim();
+        let old_host = store
+            .project_targets
+            .get(&dir)
+            .and_then(|m| m.get(agent_id))
+            .map(|t| t.server_key.clone());
+        let new_host = (!server_key.is_empty()).then(|| server_key.to_owned());
+        if old_host != new_host
+            && let Some(proj_models) = store.projects.get_mut(&dir)
+        {
+            // Clear host-specific model override when switching execution host.
+            proj_models.remove(agent_id);
+            if proj_models.is_empty() {
+                store.projects.remove(&dir);
+            }
+        }
         let entry = store.project_targets.entry(dir.clone()).or_default();
         if server_key.is_empty() {
             entry.remove(agent_id);
@@ -1051,6 +1121,7 @@ fn build_role_catalog(
             let project_model = project_models.and_then(|m| m.get(stem)).cloned();
             let effective_model = project_model.clone().or_else(|| global_model.clone());
             let enabled = !disabled_custom.is_some_and(|list| list.iter().any(|x| x == stem));
+            let body = strip_frontmatter(&content);
             roles.push(SubagentRole {
                 id: stem.to_owned(),
                 name: display_name,
@@ -1058,7 +1129,7 @@ fn build_role_catalog(
                 builtin: false,
                 enabled,
                 read_only,
-                system: Some(content),
+                system: (!body.is_empty()).then_some(body),
                 steps: Some(30),
                 permissions: if read_only {
                     vec![
@@ -1136,6 +1207,23 @@ fn extract_frontmatter_field(md: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn strip_frontmatter(md: &str) -> String {
+    let Some(rest) = md
+        .strip_prefix("---\n")
+        .or_else(|| md.strip_prefix("---\r\n"))
+    else {
+        return md.trim().to_owned();
+    };
+    if let Some((_, tail)) = rest.split_once("\n---") {
+        let after = tail
+            .strip_prefix("\r\n")
+            .or_else(|| tail.strip_prefix('\n'))
+            .unwrap_or(tail);
+        return after.trim().to_owned();
+    }
+    md.trim().to_owned()
 }
 
 /// Built-in `subagent` tool registered into `ToolRegistry`.

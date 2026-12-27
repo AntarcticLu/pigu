@@ -45,6 +45,29 @@ fn require_engine(state: &PiguServerState) -> Result<&SessionEngine, ApiError> {
     })
 }
 
+fn percent_decode_header_dir(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+            && let (Ok(hb), Ok(lb)) = (u8::try_from(h), u8::try_from(l))
+        {
+            out.push((hb << 4) | lb);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn resolve_location_directory(
     state: &PiguServerState,
     raw_query: Option<&str>,
@@ -62,7 +85,7 @@ fn resolve_location_directory(
                     .map(|(_, val)| val.into_owned())
                     .unwrap_or_default();
                 if !decoded.trim().is_empty() {
-                    return decoded;
+                    return pigu_pty::fs::strip_windows_verbatim_str(decoded.trim());
                 }
             }
         }
@@ -73,9 +96,12 @@ fn resolve_location_directory(
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.trim().is_empty())
     {
-        return hdr.trim().to_owned();
+        let decoded = percent_decode_header_dir(hdr.trim());
+        return pigu_pty::fs::strip_windows_verbatim_str(decoded.trim());
     }
-    state.config().default_directory.display().to_string()
+    pigu_pty::fs::strip_windows_verbatim_str(
+        &state.config().default_directory.display().to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -198,20 +224,42 @@ fn to_wire_provider(p: &pigu_schema::provider::ProviderInfo) -> Value {
     let package = if p.source == "native-cli" {
         "pigu-native-cli"
     } else {
-        "pigu-cloud"
+        "@opencode/ai/providers/openai-compatible"
     };
+    let mut settings = serde_json::Map::new();
+    if let Some(url) = p.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        settings.insert("baseURL".to_owned(), Value::String(url.to_owned()));
+    }
     json!({
         "id": p.id,
         "name": p.name,
         "integrationID": p.id,
         "activation": activation,
         "package": package,
-        "settings": {},
+        "settings": Value::Object(settings),
         "headers": {},
         "body": {},
         "available": p.available,
         "source": p.source,
     })
+}
+
+fn protocol_wire_package(
+    protocol: Option<pigu_schema::provider::ProviderProtocol>,
+) -> &'static str {
+    match protocol {
+        Some(pigu_schema::provider::ProviderProtocol::Anthropic) => {
+            "@opencode/ai/providers/anthropic-compatible"
+        }
+        Some(pigu_schema::provider::ProviderProtocol::Gemini) => "@opencode/ai/providers/google",
+        Some(pigu_schema::provider::ProviderProtocol::OpenAiResponses) => {
+            "@opencode/ai/providers/openai-compatible-responses"
+        }
+        Some(pigu_schema::provider::ProviderProtocol::NativeCli) => "pigu-native-cli",
+        Some(pigu_schema::provider::ProviderProtocol::OpenAiChat) | None => {
+            "@opencode/ai/providers/openai-compatible"
+        }
+    }
 }
 
 fn to_wire_model(m: &pigu_schema::provider::ModelInfo) -> Value {
@@ -220,14 +268,44 @@ fn to_wire_model(m: &pigu_schema::provider::ModelInfo) -> Value {
         "alpha" | "beta" | "deprecated" | "active" => m.status.as_str(),
         _ => "active",
     };
-    json!({
+    let mut settings = serde_json::Map::new();
+    if let Some(proto) = m.protocol
+        && proto != pigu_schema::provider::ProviderProtocol::NativeCli
+    {
+        settings.insert(
+            "piguProtocol".to_owned(),
+            Value::String(proto.as_str().to_owned()),
+        );
+    }
+    if let Some(modality) = m.modality
+        && let Ok(val) = serde_json::to_value(modality)
+    {
+        settings.insert("piguModality".to_owned(), val);
+    }
+    if let Some(url) = m.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        settings.insert("baseURL".to_owned(), Value::String(url.to_owned()));
+    }
+
+    let mut limit = json!({
+        "context": m.limit.context,
+        "output": m.limit.output,
+    });
+    if let (Some(input_limit), Some(obj)) = (m.limit.input, limit.as_object_mut()) {
+        obj.insert("input".to_owned(), Value::from(input_limit));
+    }
+
+    let mut model_obj = json!({
         "id": m.id,
         "modelID": m.id,
         "providerID": m.provider_id,
         "name": m.name,
         "type": if m.model_type.is_empty() { "chat" } else { m.model_type.as_str() },
+        "package": protocol_wire_package(m.protocol),
+        "settings": Value::Object(settings),
         "capabilities": {
             "tools": m.capabilities.toolcall,
+            "reasoning": m.capabilities.reasoning,
+            "attachment": m.capabilities.attachment,
             "input": m.capabilities.input,
             "output": m.capabilities.output,
         },
@@ -243,11 +321,21 @@ fn to_wire_model(m: &pigu_schema::provider::ModelInfo) -> Value {
         }],
         "status": status,
         "enabled": true,
-        "limit": {
-            "context": m.limit.context,
-            "output": m.limit.output,
-        }
-    })
+        "limit": limit,
+    });
+    if m.protocol == Some(pigu_schema::provider::ProviderProtocol::OpenAiChat)
+        && pigu_providers::multimodal::model_needs_reasoning_content(&m.id)
+        && let Some(obj) = model_obj.as_object_mut()
+    {
+        obj.insert(
+            "compatibility".to_owned(),
+            json!({
+                "reasoningField": "reasoning_content",
+                "requireReasoning": true,
+            }),
+        );
+    }
+    model_obj
 }
 
 fn to_wire_agent(a: &pigu_schema::provider::AgentInfo) -> Value {
@@ -272,6 +360,7 @@ fn to_wire_agent(a: &pigu_schema::provider::AgentInfo) -> Value {
         "name": a.name,
         "request": { "settings": {}, "headers": {}, "body": {} },
         "mode": a.mode,
+        "native": a.native,
         "hidden": a.hidden,
         "permissions": permissions,
     });
@@ -283,6 +372,7 @@ fn to_wire_agent(a: &pigu_schema::provider::AgentInfo) -> Value {
         }
         if let Some(sys) = &a.prompt {
             map.insert("system".to_owned(), Value::String(sys.clone()));
+            map.insert("prompt".to_owned(), Value::String(sys.clone()));
         }
         if let Some(desc) = &a.description {
             map.insert("description".to_owned(), Value::String(desc.clone()));
@@ -433,6 +523,9 @@ pub struct SessionListQuery {
     /// Optional project filter.
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional exact workspace directory filter.
+    #[serde(default)]
+    pub directory: Option<String>,
     /// Optional parent session filter (`"null"` means roots only).
     #[serde(rename = "parentID", default)]
     pub parent_id: Option<String>,
@@ -445,6 +538,9 @@ pub struct SessionListQuery {
     /// Include archived sessions.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Sort order (`"asc"` or `"desc"`, default `"desc"`).
+    #[serde(default)]
+    pub order: Option<String>,
     /// Page size.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -459,24 +555,31 @@ pub async fn session_list(
     Query(query): Query<SessionListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
+    state.maybe_trigger_background_external_sync();
     let offset = query
         .cursor
         .as_deref()
         .and_then(|c| c.parse::<usize>().ok())
         .unwrap_or(0);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let limit = query.limit.unwrap_or(100).clamp(1, 5_000);
     let (parent_id, roots_only) = match query.parent_id.as_deref() {
         Some("null") => (None, true),
         Some(other) if !other.is_empty() => (Some(other.to_owned()), false),
         _ => (None, query.roots.unwrap_or(false)),
     };
+    let ascending = query
+        .order
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("asc"));
 
     let (items, has_more) = engine.list_sessions(&SessionListFilter {
         project_id: query.project,
+        directory: query.directory,
         parent_id,
         roots_only,
         search: query.search,
         include_archived: query.archived.unwrap_or(false),
+        ascending,
         limit,
         offset,
     })?;
@@ -638,14 +741,111 @@ pub async fn session_compact(
     Ok(Json(json!({ "data": item })))
 }
 
+/// Query params for `POST /api/session/{session_id}/interrupt`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionInterruptQuery {
+    /// When `true`, resume pending steering/control inbox items once interrupted.
+    #[serde(default)]
+    pub resume: Option<bool>,
+}
+
 /// `POST /api/session/{session_id}/interrupt`
 pub async fn session_interrupt(
     State(state): State<PiguServerState>,
     Path(session_id): Path<String>,
+    Query(query): Query<SessionInterruptQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let interrupted = engine
+        .interrupt_with_resume(&session_id, query.resume.unwrap_or(false))
+        .await?;
+    Ok(Json(json!({ "interrupted": interrupted })))
+}
+
+/// `POST /api/location/reload`: cancels pending permissions/forms, reloads providers, and emits `location.shutdown`.
+pub async fn location_reload(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.interrupt(&session_id).await?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    engine.permissions().cancel_all_pending().await;
+    engine.forms().cancel_all_pending().await;
+    state.reload_providers(Some(&dir));
+    engine.bus().publish(
+        event_types::LOCATION_SHUTDOWN,
+        Some(&dir),
+        json!({ "directory": dir }),
+    );
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/session/{session_id}/background`: detaches caller wait while keeping session active.
+pub async fn session_background(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    let _ = engine.get_session(&session_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for `POST /api/session/{session_id}/generate` (transient one-shot reply / `/btw`).
+#[derive(Debug, Deserialize)]
+pub struct SessionGenerateInput {
+    /// Prompt text to answer transiently without mutating session history.
+    #[serde(alias = "text")]
+    pub prompt: String,
+    /// Optional additional system prompt.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Optional model override.
+    #[serde(default)]
+    pub model: Option<ModelRef>,
+}
+
+/// `POST /api/session/{session_id}/generate`: transient one-shot generation against current session context.
+pub async fn session_generate(
+    State(state): State<PiguServerState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<SessionGenerateInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let text = engine
+        .generate_transient(
+            &session_id,
+            &input.prompt,
+            input.system.as_deref(),
+            input.model,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+    Ok(Json(json!({ "data": { "text": text } })))
+}
+
+/// Request body for `POST /api/experimental/session/import`.
+#[derive(Debug, Deserialize)]
+pub struct SessionImportInput {
+    /// Imported session metadata.
+    pub info: pigu_schema::session::SessionInfo,
+    /// Imported ordered message list.
+    #[serde(default)]
+    pub messages: Vec<pigu_schema::session::SessionMessage>,
+    /// Optional target workspace override.
+    #[serde(default)]
+    pub location: Option<pigu_schema::api::LocationRef>,
+}
+
+/// `POST /api/experimental/session/import`: imports a session + messages into SQLite.
+pub async fn session_import(
+    State(state): State<PiguServerState>,
+    Json(input): Json<SessionImportInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let dir_override = input.location.as_ref().map(|l| l.directory.as_str());
+    let imported = engine.import_session(&input.info, &input.messages, dir_override)?;
+    Ok(Json(json!({ "data": imported })))
 }
 
 /// `POST /api/session/{session_id}/wait`
@@ -730,6 +930,9 @@ pub async fn session_context(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
+    if session_id.starts_with("ses_ext_") {
+        state.refresh_external_session_on_demand(&session_id).await;
+    }
     let ctx = engine.load_context(&session_id)?;
     Ok(Json(json!({ "data": ctx })))
 }
@@ -812,6 +1015,9 @@ pub async fn session_message_list(
     Query(query): Query<MessageListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
+    if session_id.starts_with("ses_ext_") {
+        state.refresh_external_session_on_demand(&session_id).await;
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
 
     // Match `@opencode/server` `MessageHandler`:
@@ -931,7 +1137,17 @@ pub async fn session_permission_create(
         .permissions()
         .create_request(&session_id, input)
         .await?;
-    Ok(Json(json!({ "data": req })))
+    Ok(Json(json!({
+        "data": {
+            "id": req.id,
+            "effect": "ask",
+            "sessionID": req.session_id,
+            "action": req.action,
+            "resources": req.resources,
+            "save": req.save,
+            "metadata": req.metadata,
+        }
+    })))
 }
 
 /// `GET /api/session/{session_id}/permission/{request_id}`
@@ -979,6 +1195,21 @@ pub struct SavedPermissionQuery {
     pub project_id: Option<String>,
 }
 
+fn to_wire_permission_saved(row: &pigu_schema::permission::PermissionSaved) -> Value {
+    json!({
+        "id": row.id,
+        "projectID": row.project_id,
+        "action": row.action,
+        "resource": row.resource,
+        "time": {
+            "created": row.time_created,
+            "updated": row.time_updated,
+        },
+        "timeCreated": row.time_created,
+        "timeUpdated": row.time_updated,
+    })
+}
+
 /// `GET /api/permission/saved`
 pub async fn permission_saved_list(
     State(state): State<PiguServerState>,
@@ -997,7 +1228,12 @@ pub async fn permission_saved_list(
             .map(|p| p.id)
             .unwrap_or_default()
     };
-    let rows = engine.db().list_saved_permissions(&project_id)?;
+    let rows: Vec<Value> = engine
+        .db()
+        .list_saved_permissions(&project_id)?
+        .iter()
+        .map(to_wire_permission_saved)
+        .collect();
     Ok(Json(json!({ "data": rows })))
 }
 
@@ -1008,10 +1244,12 @@ pub async fn permission_saved_update(
     Json(body): Json<PermissionSavedUpdateInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let updated = engine
-        .db()
-        .update_saved_permission(&id, &body.action, &body.resource)?;
-    Ok(Json(json!({ "data": updated })))
+    let updated = engine.db().update_saved_permission(
+        &id,
+        body.action.as_deref(),
+        body.resource.as_deref(),
+    )?;
+    Ok(Json(json!({ "data": to_wire_permission_saved(&updated) })))
 }
 
 /// `DELETE /api/permission/saved/{id}`
@@ -1036,6 +1274,22 @@ pub async fn form_list(
     Ok(Json(LocationResponse::new(dir, forms)))
 }
 
+fn to_wire_form_detail(info: &pigu_schema::form::FormInfo) -> Value {
+    let state = match info.status {
+        pigu_schema::form::FormStatus::Pending => json!({ "status": "pending" }),
+        pigu_schema::form::FormStatus::Replied => json!({
+            "status": "answered",
+            "answer": info.answers.clone().unwrap_or_else(|| json!({})),
+        }),
+        pigu_schema::form::FormStatus::Cancelled => json!({ "status": "cancelled" }),
+    };
+    let mut val = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("state".to_owned(), state);
+    }
+    val
+}
+
 /// `GET /api/session/{session_id}/form`
 pub async fn session_form_list(
     State(state): State<PiguServerState>,
@@ -1043,7 +1297,7 @@ pub async fn session_form_list(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let _ = engine.get_session(&session_id)?;
-    let forms = engine.forms().list_for_session(&session_id).await;
+    let forms = engine.forms().list_pending_for_session(&session_id).await;
     Ok(Json(json!({ "data": forms })))
 }
 
@@ -1065,7 +1319,7 @@ pub async fn session_form_get(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let info = engine.forms().get(&session_id, &form_id).await?;
-    Ok(Json(json!({ "data": info })))
+    Ok(Json(json!({ "data": to_wire_form_detail(&info) })))
 }
 
 /// `POST /api/session/{session_id}/form/{form_id}/reply`
@@ -1108,68 +1362,118 @@ pub async fn mcp_list(
     Ok(Json(LocationResponse::new(dir, servers)))
 }
 
-/// `PUT /api/mcp/{server}`
+/// `PUT /api/mcp/{server}` and `PUT /api/experimental/mcp/{server}`
 pub async fn mcp_add(
     State(state): State<PiguServerState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
     Json(input): Json<McpAddInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
+    persist_mcp_config_change(&state, &server, Some(&input.config));
     engine
         .mcp()
         .add_server(server.clone(), input.config)
         .await?;
-    engine.bus().publish(
-        event_types::MCP_UPDATED,
-        None,
-        json!({ "server": server, "action": "added" }),
-    );
+    emit_mcp_changed(engine, &dir, &server, "added");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /api/mcp/{server}`
+/// `DELETE /api/mcp/{server}` and `DELETE /api/experimental/mcp/{server}`
 pub async fn mcp_remove(
     State(state): State<PiguServerState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
     engine.mcp().remove_server(&server).await?;
-    engine.bus().publish(
-        event_types::MCP_UPDATED,
-        None,
-        json!({ "server": server, "action": "removed" }),
-    );
+    persist_mcp_config_change(&state, &server, None);
+    emit_mcp_changed(engine, &dir, &server, "removed");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/mcp/{server}/connect`
+fn persist_mcp_config_change(
+    state: &PiguServerState,
+    server: &str,
+    config: Option<&pigu_schema::mcp::McpServerConfig>,
+) {
+    let cfg_dir = &state.config().config_dir;
+    let cfg_path = cfg_dir.join("pigu.json");
+    let mut doc = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&pigu_providers::strip_jsonc(&raw)).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(root) = doc.as_object_mut() {
+        match config {
+            Some(cfg) => {
+                if let Ok(val) = serde_json::to_value(cfg) {
+                    let entry = root.entry("mcp".to_owned()).or_insert_with(|| json!({}));
+                    if let Some(map) = entry.as_object_mut() {
+                        map.insert(server.to_owned(), val);
+                    }
+                }
+            }
+            None => {
+                for key in ["mcp", "mcpServers"] {
+                    if let Some(map) = root.get_mut(key).and_then(Value::as_object_mut) {
+                        map.remove(server);
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(cfg_dir);
+    if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+        let _ = std::fs::write(&cfg_path, format!("{serialized}\n"));
+    }
+}
+
+/// `POST /api/mcp/{server}/connect` and `POST /api/experimental/mcp/{server}/connect`
 pub async fn mcp_connect(
     State(state): State<PiguServerState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
     engine.mcp().connect(&server).await?;
-    engine.bus().publish(
-        event_types::MCP_UPDATED,
-        None,
-        json!({ "server": server, "action": "connected" }),
-    );
+    emit_mcp_changed(engine, &dir, &server, "connected");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/mcp/{server}/disconnect`
+/// `POST /api/mcp/{server}/disconnect` and `POST /api/experimental/mcp/{server}/disconnect`
 pub async fn mcp_disconnect(
     State(state): State<PiguServerState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    raw_uri: axum::http::Uri,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
+    let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
     engine.mcp().disconnect(&server).await?;
-    engine.bus().publish(
-        event_types::MCP_UPDATED,
-        None,
-        json!({ "server": server, "action": "disconnected" }),
-    );
+    emit_mcp_changed(engine, &dir, &server, "disconnected");
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn emit_mcp_changed(engine: &SessionEngine, dir: &str, server: &str, action: &str) {
+    let payload = json!({ "server": server, "name": server, "action": action });
+    engine
+        .bus()
+        .publish(event_types::MCP_STATUS_CHANGED, Some(dir), payload.clone());
+    engine.bus().publish(
+        event_types::MCP_RESOURCES_CHANGED,
+        Some(dir),
+        payload.clone(),
+    );
+    engine
+        .bus()
+        .publish(event_types::MCP_UPDATED, Some(dir), payload);
 }
 
 /// `GET /api/mcp/resource`
@@ -1180,8 +1484,53 @@ pub async fn mcp_resource_catalog(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
-    let catalog = engine.mcp().resource_catalog().await;
-    Ok(Json(LocationResponse::new(dir, catalog)))
+    let entries = engine.mcp().resource_catalog().await;
+    let template_entries = engine.mcp().resource_template_catalog().await;
+    let resources: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| {
+            let mut obj = json!({
+                "server": entry.server,
+                "name": entry.resource.name,
+                "uri": entry.resource.uri,
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(desc) = entry.resource.description {
+                    map.insert("description".to_owned(), Value::String(desc));
+                }
+                if let Some(mime) = entry.resource.mime_type {
+                    map.insert("mimeType".to_owned(), Value::String(mime));
+                }
+            }
+            obj
+        })
+        .collect();
+    let templates: Vec<Value> = template_entries
+        .into_iter()
+        .map(|entry| {
+            let mut obj = json!({
+                "server": entry.server,
+                "name": entry.template.name,
+                "uriTemplate": entry.template.uri_template,
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(desc) = entry.template.description {
+                    map.insert("description".to_owned(), Value::String(desc));
+                }
+                if let Some(mime) = entry.template.mime_type {
+                    map.insert("mimeType".to_owned(), Value::String(mime));
+                }
+            }
+            obj
+        })
+        .collect();
+    Ok(Json(LocationResponse::new(
+        dir,
+        json!({
+            "resources": resources,
+            "templates": templates,
+        }),
+    )))
 }
 
 /// `GET /api/experimental/voice/models`
@@ -1189,8 +1538,27 @@ pub async fn voice_models(
     State(state): State<PiguServerState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let models = engine.providers().voice_models();
-    Ok(Json(json!({ "data": models })))
+    let raw = engine.providers().voice_models();
+    let default_model = raw.first().map(|m| m.id.clone());
+    let models: Vec<Value> = raw
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "model": m.id,
+                "provider": m.provider_id,
+                "providerID": m.provider_id,
+                "name": m.name,
+                "transports": ["websocket"],
+                "available": true,
+            })
+        })
+        .collect();
+    let mut data = json!({ "models": models });
+    if let (Some(def), Some(obj)) = (default_model, data.as_object_mut()) {
+        obj.insert("default".to_owned(), Value::String(def));
+    }
+    Ok(Json(json!({ "data": data })))
 }
 
 /// `POST /api/experimental/voice/session`

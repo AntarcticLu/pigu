@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::multimodal::protocol_base_url;
+use crate::multimodal::{protocol_base_url, sanitize_tool_schema};
 use crate::sse::{
     SseParser, next_stream_chunk, parse_retry_after_ms, parse_should_retry, stream_idle_timeout,
 };
@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const DEFAULT_MAX_TOKENS: u32 = 8_192;
+const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 /// Anthropic Messages HTTP SSE client.
 #[derive(Debug, Clone)]
@@ -60,7 +60,7 @@ struct PendingToolBlock {
     input_json: String,
 }
 
-fn build_anthropic_body(request: &ChatRequest) -> Value {
+fn build_anthropic_body(request: &ChatRequest) -> (Value, bool) {
     let mut messages = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
 
@@ -105,6 +105,23 @@ fn build_anthropic_body(request: &ChatRequest) -> Value {
                                 }
                             }));
                         }
+                        UserContentPart::FileBase64 { mime, data, .. } => {
+                            if mime == "application/pdf" {
+                                blocks.push(json!({
+                                    "type": "document",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime,
+                                        "data": data,
+                                    }
+                                }));
+                            } else {
+                                blocks.push(json!({
+                                    "type": "text",
+                                    "text": format!("[Attached binary file: {mime}]")
+                                }));
+                            }
+                        }
                     }
                 }
                 messages.push(json!({ "role": "user", "content": blocks }));
@@ -116,6 +133,30 @@ fn build_anthropic_body(request: &ChatRequest) -> Value {
                     .filter_map(|block| match block {
                         AssistantMessageBlock::Text(t) if !t.is_empty() => {
                             Some(json!({ "type": "text", "text": t }))
+                        }
+                        AssistantMessageBlock::ReasoningNative { text, native } => {
+                            if let Some(redacted) = native
+                                .get("redactedData")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(json!({
+                                    "type": "redacted_thinking",
+                                    "data": redacted,
+                                }));
+                            }
+                            if let Some(sig) = native
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(json!({
+                                    "type": "thinking",
+                                    "thinking": text,
+                                    "signature": sig,
+                                }));
+                            }
+                            None
                         }
                         AssistantMessageBlock::Text(_) | AssistantMessageBlock::Reasoning(_) => {
                             None
@@ -140,14 +181,29 @@ fn build_anthropic_body(request: &ChatRequest) -> Value {
     }
     flush_tool_results(&mut messages, &mut pending_tool_results);
 
+    let mut max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let mut thinking_enabled = false;
+
     let mut body = serde_json::Map::new();
     body.insert("model".to_owned(), Value::String(request.model.id.clone()));
-    body.insert(
-        "max_tokens".to_owned(),
-        Value::from(request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-    );
     body.insert("messages".to_owned(), Value::Array(messages));
     body.insert("stream".to_owned(), Value::Bool(true));
+
+    if let Some(variant) = request
+        .model
+        .variant
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+    {
+        thinking_enabled = apply_anthropic_thinking_variant(
+            &mut body,
+            &request.model.id,
+            variant,
+            &mut max_tokens,
+        );
+    }
+    body.insert("max_tokens".to_owned(), Value::from(max_tokens));
 
     let system = request
         .system
@@ -157,26 +213,97 @@ fn build_anthropic_body(request: &ChatRequest) -> Value {
         .collect::<Vec<_>>()
         .join("\n\n");
     if !system.is_empty() {
-        body.insert("system".to_owned(), Value::String(system));
+        body.insert(
+            "system".to_owned(),
+            json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": { "type": "ephemeral" }
+            }]),
+        );
     }
-    if let Some(temp) = request.temperature {
+    // Anthropic rejects explicit `temperature` when extended/adaptive thinking is enabled.
+    if !thinking_enabled && let Some(temp) = request.temperature {
         body.insert("temperature".to_owned(), Value::from(temp));
     }
     if !request.tools.is_empty() {
+        let last_idx = request.tools.len().saturating_sub(1);
         let tools = request
             .tools
             .iter()
-            .map(|t| {
-                json!({
+            .enumerate()
+            .map(|(idx, t)| {
+                let mut tool_obj = json!({
                     "name": t.name,
                     "description": t.description,
-                    "input_schema": t.parameters,
-                })
+                    "input_schema": sanitize_tool_schema(&t.parameters, ProviderProtocol::Anthropic),
+                });
+                if idx == last_idx
+                    && let Some(map) = tool_obj.as_object_mut()
+                {
+                    map.insert(
+                        "cache_control".to_owned(),
+                        json!({ "type": "ephemeral" }),
+                    );
+                }
+                tool_obj
             })
             .collect::<Vec<_>>();
         body.insert("tools".to_owned(), Value::Array(tools));
     }
-    Value::Object(body)
+    (Value::Object(body), thinking_enabled)
+}
+
+fn is_manual_thinking_claude(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("3-7")
+        || lower.contains("3.7")
+        || lower.contains("-4-0")
+        || lower.contains("-4.0")
+        || lower.contains("-4-1")
+        || lower.contains("-4.1")
+        || lower.contains("-4-2")
+        || lower.contains("-4.2")
+        || lower.contains("-4-5")
+        || lower.contains("-4.5")
+}
+
+fn apply_anthropic_thinking_variant(
+    body: &mut serde_json::Map<String, Value>,
+    model_id: &str,
+    variant: &str,
+    max_tokens: &mut u32,
+) -> bool {
+    let lower = variant.to_ascii_lowercase();
+    if lower == "none" {
+        body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+        return false;
+    }
+    if !matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+        return false;
+    }
+    if is_manual_thinking_claude(model_id) {
+        let budget: u32 = match lower.as_str() {
+            "low" => 2_048,
+            "medium" => 6_144,
+            "high" => 10_240,
+            _ => 16_000,
+        };
+        if *max_tokens <= budget {
+            *max_tokens = budget.saturating_add(8_192);
+        }
+        body.insert(
+            "thinking".to_owned(),
+            json!({ "type": "enabled", "budget_tokens": budget }),
+        );
+        return true;
+    }
+    body.insert(
+        "thinking".to_owned(),
+        json!({ "type": "adaptive", "display": "summarized" }),
+    );
+    body.insert("output_config".to_owned(), json!({ "effort": lower }));
+    true
 }
 
 #[async_trait]
@@ -188,13 +315,16 @@ impl LlmProvider for AnthropicProvider {
         cancel: CancellationToken,
     ) -> ProviderResult<()> {
         let url = format!("{}/messages", self.base_url);
-        let body = build_anthropic_body(&request);
+        let (body, thinking_enabled) = build_anthropic_body(&request);
 
         let mut builder = self
             .client
             .post(&url)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
+        if thinking_enabled {
+            builder = builder.header("anthropic-beta", "interleaved-thinking-2025-05-14");
+        }
         if !self.api_key.trim().is_empty() {
             builder = builder.header("x-api-key", self.api_key.trim());
         }
@@ -221,10 +351,7 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let mut parser = SseParser::new();
-        let mut active_tools: BTreeMap<usize, PendingToolBlock> = BTreeMap::new();
-        let mut usage = TokenUsage::default();
-        let mut stop_reason: Option<String> = None;
-        let mut emitted_tool = false;
+        let mut frame_state = AnthropicFrameState::default();
         let mut byte_stream = resp.bytes_stream();
         let idle_timeout = stream_idle_timeout();
 
@@ -233,37 +360,33 @@ impl LlmProvider for AnthropicProvider {
         {
             for frame in parser.push(&bytes) {
                 handle_anthropic_frame(
+                    &self.provider_id,
                     frame.event.as_deref(),
                     &frame.data,
-                    &mut active_tools,
-                    &mut usage,
-                    &mut stop_reason,
-                    &mut emitted_tool,
+                    &mut frame_state,
                     &tx,
                 )
-                .await;
+                .await?;
             }
         }
         for frame in parser.finish() {
             handle_anthropic_frame(
+                &self.provider_id,
                 frame.event.as_deref(),
                 &frame.data,
-                &mut active_tools,
-                &mut usage,
-                &mut stop_reason,
-                &mut emitted_tool,
+                &mut frame_state,
                 &tx,
             )
-            .await;
+            .await?;
         }
 
-        if usage.total() > 0 {
-            let _ = tx.send(Ok(StreamChunk::Usage(usage))).await;
+        if frame_state.usage.total() > 0 {
+            let _ = tx.send(Ok(StreamChunk::Usage(frame_state.usage))).await;
         }
-        let reason = match stop_reason.as_deref() {
+        let reason = match frame_state.stop_reason.as_deref() {
             Some("tool_use") => "tool-calls".to_owned(),
             Some("max_tokens") => "length".to_owned(),
-            _ if emitted_tool => "tool-calls".to_owned(),
+            _ if frame_state.emitted_tool => "tool-calls".to_owned(),
             _ => "stop".to_owned(),
         };
         let _ = tx.send(Ok(StreamChunk::Finish { reason })).await;
@@ -271,21 +394,27 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+#[derive(Default)]
+struct AnthropicFrameState {
+    active_tools: BTreeMap<usize, PendingToolBlock>,
+    usage: TokenUsage,
+    stop_reason: Option<String>,
+    emitted_tool: bool,
+}
+
 async fn handle_anthropic_frame(
+    provider_id: &str,
     event_name: Option<&str>,
     raw_data: &str,
-    active_tools: &mut BTreeMap<usize, PendingToolBlock>,
-    usage: &mut TokenUsage,
-    stop_reason: &mut Option<String>,
-    emitted_tool: &mut bool,
+    state: &mut AnthropicFrameState,
     tx: &mpsc::Sender<ProviderResult<StreamChunk>>,
-) {
+) -> ProviderResult<()> {
     let trimmed = raw_data.trim();
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return;
+        return Ok(());
     };
     let kind = val
         .get("type")
@@ -294,14 +423,36 @@ async fn handle_anthropic_frame(
         .unwrap_or_default();
 
     match kind {
+        "error" => {
+            let err_obj = val.get("error").unwrap_or(&val);
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err_obj.to_string(), ToOwned::to_owned);
+            let status = if err_obj.get("type").and_then(Value::as_str) == Some("overloaded_error")
+            {
+                529
+            } else if err_obj.get("type").and_then(Value::as_str) == Some("rate_limit_error") {
+                429
+            } else {
+                502
+            };
+            return Err(ProviderError::HttpStatus {
+                provider_id: provider_id.to_owned(),
+                status,
+                body: msg,
+                retry_after_ms: None,
+                should_retry: None,
+            });
+        }
         "message_start" => {
             if let Some(u) = val
                 .get("message")
                 .and_then(|m| m.get("usage"))
                 .and_then(Value::as_object)
             {
-                usage.input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                usage.cache = TokenCacheUsage {
+                state.usage.input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                state.usage.cache = TokenCacheUsage {
                     read: u
                         .get("cache_read_input_tokens")
                         .and_then(Value::as_u64)
@@ -316,27 +467,43 @@ async fn handle_anthropic_frame(
         "content_block_start" => {
             let index =
                 usize::try_from(val.get("index").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
-            if let Some(block) = val.get("content_block")
-                && block.get("type").and_then(Value::as_str) == Some("tool_use")
-            {
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                active_tools.insert(
-                    index,
-                    PendingToolBlock {
-                        id,
-                        name,
-                        input_json: String::new(),
-                    },
-                );
+            if let Some(block) = val.get("content_block") {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        state.active_tools.insert(
+                            index,
+                            PendingToolBlock {
+                                id,
+                                name,
+                                input_json: String::new(),
+                            },
+                        );
+                    }
+                    Some("redacted_thinking") => {
+                        if let Some(data) = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = tx
+                                .send(Ok(StreamChunk::ReasoningMetadata(json!({
+                                    "redactedData": data
+                                }))))
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         "content_block_delta" => {
@@ -360,9 +527,20 @@ async fn handle_anthropic_frame(
                                 .await;
                         }
                     }
+                    Some("signature_delta") => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && !sig.is_empty()
+                        {
+                            let _ = tx
+                                .send(Ok(StreamChunk::ReasoningMetadata(json!({
+                                    "signatureDelta": sig
+                                }))))
+                                .await;
+                        }
+                    }
                     Some("input_json_delta") => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
-                            && let Some(tool) = active_tools.get_mut(&index)
+                            && let Some(tool) = state.active_tools.get_mut(&index)
                         {
                             tool.input_json.push_str(partial);
                         }
@@ -374,8 +552,8 @@ async fn handle_anthropic_frame(
         "content_block_stop" => {
             let index =
                 usize::try_from(val.get("index").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
-            if let Some(tool) = active_tools.remove(&index) {
-                *emitted_tool = true;
+            if let Some(tool) = state.active_tools.remove(&index) {
+                state.emitted_tool = true;
                 let arguments = if tool.input_json.trim().is_empty() {
                     json!({})
                 } else {
@@ -397,18 +575,27 @@ async fn handle_anthropic_frame(
                 .and_then(|d| d.get("stop_reason"))
                 .and_then(Value::as_str)
             {
-                *stop_reason = Some(reason.to_owned());
+                state.stop_reason = Some(reason.to_owned());
             }
             if let Some(output) = val
                 .get("usage")
                 .and_then(|u| u.get("output_tokens"))
                 .and_then(Value::as_u64)
             {
-                usage.output = output;
+                state.usage.output = output;
+            }
+            if let Some(thinking_tokens) = val
+                .get("usage")
+                .and_then(|u| u.get("output_tokens_details"))
+                .and_then(|d| d.get("thinking_tokens"))
+                .and_then(Value::as_u64)
+            {
+                state.usage.reasoning = thinking_tokens;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]

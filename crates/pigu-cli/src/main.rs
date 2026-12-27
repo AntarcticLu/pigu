@@ -1,8 +1,9 @@
 //! Pure Pigu standalone Rust CLI (`pigu`).
 
+mod rpc;
 mod service;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -55,6 +56,21 @@ enum Commands {
         /// Override Pigu data directory.
         #[arg(long, env = "PIGU_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Automatically approve all tool permission prompts (headless SDK / automation mode).
+        #[arg(long, env = "PIGU_AUTO_APPROVE")]
+        auto_approve: bool,
+    },
+    /// Start a full-duplex stdio JSON-RPC 2.0 session server for cross-language SDKs (no TCP port).
+    Rpc {
+        /// Workspace directory (defaults to current working directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Override Pigu data directory.
+        #[arg(long, env = "PIGU_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Automatically approve all tool permission prompts.
+        #[arg(short = 'y', long, env = "PIGU_AUTO_APPROVE")]
+        auto_approve: bool,
     },
     /// Manage the background Pigu daemon (`status`, `start`, `stop`, `restart`, `get`).
     Service {
@@ -63,17 +79,29 @@ enum Commands {
     },
     /// Run a single prompt directly through the pure-Rust Pigu agent runtime.
     Run {
-        /// Prompt text to send to the agent.
-        prompt: String,
+        /// Prompt text to send to the agent (omit or pass `-` to read from stdin).
+        prompt: Option<String>,
         /// Optional `provider/model` override (e.g. `pigutoken/claude-sonnet-4-6`, `codex/default`).
         #[arg(short, long)]
         model: Option<String>,
-        /// Optional agent override (`pigu`, `build`, `plan`, `explore`).
+        /// Optional agent override (`pigu`, `build`, `plan`, `explore`, or custom agent ID).
         #[arg(short, long)]
         agent: Option<String>,
+        /// Existing session ID to continue instead of creating a new session.
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Optional custom system prompt addendum injected into the session.
+        #[arg(long)]
+        system: Option<String>,
         /// Workspace directory (defaults to current directory).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Override Pigu data directory.
+        #[arg(long, env = "PIGU_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Emit machine-readable NDJSON event stream to stdout (logs routed to stderr).
+        #[arg(long)]
+        json: bool,
         /// Automatically approve tool permission prompts in headless mode.
         #[arg(short = 'y', long)]
         yes: bool,
@@ -196,11 +224,17 @@ enum ExternalCommands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let machine_stdout = matches!(
+        cli.command,
+        Commands::Rpc { .. } | Commands::McpBridge | Commands::Run { json: true, .. }
+    );
+    let default_level = if machine_stdout { "warn" } else { "info" };
     let filter = match cli.log_level.as_deref().map(str::trim) {
         Some(level) if !level.is_empty() => EnvFilter::new(level.to_ascii_lowercase()),
-        _ => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        _ => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level)),
     };
     let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(true)
         .try_init();
@@ -211,15 +245,38 @@ async fn main() -> Result<()> {
             port,
             password,
             data_dir,
-        } => run_serve(hostname, port, password, data_dir).await,
+            auto_approve,
+        } => run_serve(hostname, port, password, data_dir, auto_approve).await,
+        Commands::Rpc {
+            dir,
+            data_dir,
+            auto_approve,
+        } => rpc::run_rpc(dir, data_dir, auto_approve).await,
         Commands::Service { action } => run_service(action).await,
         Commands::Run {
             prompt,
             model,
             agent,
+            session,
+            system,
             dir,
+            data_dir,
+            json,
             yes,
-        } => run_prompt(prompt, model, agent, dir, yes).await,
+        } => {
+            run_prompt(RunPromptArgs {
+                prompt,
+                model,
+                agent,
+                session,
+                system,
+                dir,
+                data_dir,
+                json,
+                yes,
+            })
+            .await
+        }
         Commands::Providers { json } => run_providers(json),
         Commands::Db { action } => run_db(action),
         Commands::External { action } => run_external(action),
@@ -234,11 +291,13 @@ async fn run_serve(
     port: u16,
     password: Option<String>,
     data_dir: Option<PathBuf>,
+    auto_approve: bool,
 ) -> Result<()> {
     let mut paths = PiguPaths::resolve();
     if let Some(custom_data) = data_dir {
         paths.data_dir.clone_from(&custom_data);
         paths.db_path = custom_data.join("pigu.db");
+        paths.legacy_db_path = None;
     }
 
     let db = PiguDb::open(&OpenOptions::with_legacy_migration(
@@ -261,22 +320,45 @@ async fn run_serve(
     config.advertised_urls = vec![listen_url.clone()];
     config.password = resolved_password;
 
-    let state = PiguServerState::with_db(config, db);
+    let state = PiguServerState::with_db_options(config, db, auto_approve);
     println!("pigu server listening on {listen_url}");
 
     pigu_server::serve(listener, state, shutdown_signal()).await?;
     Ok(())
 }
 
-async fn run_prompt(
-    prompt: String,
-    model_arg: Option<String>,
-    agent_arg: Option<String>,
+struct RunPromptArgs {
+    prompt: Option<String>,
+    model: Option<String>,
+    agent: Option<String>,
+    session: Option<String>,
+    system: Option<String>,
     dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
     yes: bool,
-) -> Result<()> {
-    let paths = PiguPaths::resolve();
-    let workspace = match dir {
+}
+
+async fn run_prompt(args: RunPromptArgs) -> Result<()> {
+    let prompt_text = match args.prompt.as_deref() {
+        Some("-") | None => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+        Some(text) => text.to_owned(),
+    };
+    if prompt_text.trim().is_empty() {
+        bail!("prompt text is empty");
+    }
+
+    let mut paths = PiguPaths::resolve();
+    if let Some(custom_data) = args.data_dir {
+        paths.data_dir.clone_from(&custom_data);
+        paths.db_path = custom_data.join("pigu.db");
+        paths.legacy_db_path = None;
+    }
+    let workspace = match args.dir {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
@@ -291,7 +373,7 @@ async fn run_prompt(
             home_dir: paths.home_dir.clone(),
             config_dir: paths.config_dir.clone(),
             memory_data_dir: paths.data_dir.clone(),
-            auto_approve_permissions: yes,
+            auto_approve_permissions: args.yes,
         },
         db,
         providers,
@@ -312,7 +394,7 @@ async fn run_prompt(
         engine.tools().register_tool(tool);
     }
 
-    let model = model_arg.and_then(|raw| {
+    let model = args.model.and_then(|raw| {
         let (pid, mid) = raw.split_once('/')?;
         Some(ModelRef {
             id: mid.to_owned(),
@@ -322,24 +404,79 @@ async fn run_prompt(
     });
 
     let session = engine.create_session(&SessionCreateInput {
+        id: args.session,
         location: Some(LocationRef {
             directory: workspace.display().to_string(),
         }),
-        agent: agent_arg,
+        agent: args.agent,
         model,
+        system: args.system,
         ..SessionCreateInput::default()
     })?;
 
     let mut events = engine.bus().subscribe();
     let sid_filter = session.id.clone();
+    let json_mode = args.json;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "session.ready",
+                "sessionID": session.id,
+                "directory": session.location.directory,
+                "agent": session.agent,
+                "model": session.model,
+            })
+        );
+    }
+
     let printer = tokio::spawn(async move {
         let mut printed_any = false;
+        let mut accumulated_text = String::new();
+        let mut outcome = "succeeded";
+        let mut failure_message: Option<String> = None;
+
         while let Ok(ev) = events.recv().await {
             if ev.data.get("sessionID").and_then(serde_json::Value::as_str)
                 != Some(sid_filter.as_str())
             {
                 continue;
             }
+            if ev.event_type == event_types::SESSION_TEXT_DELTA
+                && let Some(delta) = ev.data.get("delta").and_then(serde_json::Value::as_str)
+            {
+                accumulated_text.push_str(delta);
+            }
+
+            if json_mode {
+                if let Ok(serialized) = serde_json::to_string(&ev) {
+                    println!("{serialized}");
+                    let _ = std::io::stdout().flush();
+                }
+                match ev.event_type.as_str() {
+                    event_types::SESSION_EXECUTION_FAILED => {
+                        outcome = "failed";
+                        failure_message = ev
+                            .data
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned);
+                        break;
+                    }
+                    event_types::SESSION_EXECUTION_INTERRUPTED => {
+                        outcome = "interrupted";
+                        break;
+                    }
+                    event_types::SESSION_EXECUTION_SUCCEEDED => {
+                        outcome = "succeeded";
+                        break;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match ev.event_type.as_str() {
                 event_types::SESSION_TEXT_DELTA => {
                     if let Some(delta) = ev.data.get("delta").and_then(serde_json::Value::as_str) {
@@ -354,12 +491,14 @@ async fn run_prompt(
                     }
                 }
                 event_types::SESSION_EXECUTION_FAILED => {
+                    outcome = "failed";
                     if let Some(msg) = ev
                         .data
                         .get("error")
                         .and_then(|e| e.get("message"))
                         .and_then(serde_json::Value::as_str)
                     {
+                        failure_message = Some(msg.to_owned());
                         eprintln!("\n[pigu error] {msg}");
                     }
                     break;
@@ -374,20 +513,42 @@ async fn run_prompt(
                 _ => {}
             }
         }
+        (accumulated_text, outcome.to_owned(), failure_message)
     });
 
     engine
         .prompt(
             &session.id,
             SessionPromptInput {
-                text: prompt,
+                text: prompt_text,
                 ..SessionPromptInput::default()
             },
         )
         .await?;
     engine.wait(&session.id).await?;
-    let _ = printer.await;
+    let (final_text, outcome, failure_message) = printer.await.unwrap_or_default();
+    if json_mode {
+        let latest = engine.get_session(&session.id).ok();
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "run.completed",
+                "sessionID": session.id,
+                "outcome": outcome,
+                "text": final_text,
+                "error": failure_message,
+                "tokens": latest.as_ref().map(|s| &s.tokens),
+                "cost": latest.as_ref().map(|s| s.cost),
+            })
+        );
+    }
     engine.shutdown().await;
+    if outcome == "failed" {
+        bail!(
+            "{}",
+            failure_message.unwrap_or_else(|| "session execution failed".to_owned())
+        );
+    }
     Ok(())
 }
 

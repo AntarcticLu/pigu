@@ -40,6 +40,12 @@ pub enum CoreError {
     /// Unknown form ID.
     #[error("form not found: {0}")]
     FormNotFound(String),
+    /// Unknown SDK callback tool name.
+    #[error("sdk tool not found: {0}")]
+    SdkToolNotFound(String),
+    /// Unknown or already-settled SDK callback tool call ID.
+    #[error("sdk tool call not found: {0}")]
+    SdkToolCallNotFound(String),
     /// Conflict error (e.g. duplicate inbox ID or already-settled form).
     #[error("conflict ({resource}): {message}")]
     Conflict {

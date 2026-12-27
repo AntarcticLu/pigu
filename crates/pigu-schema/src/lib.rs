@@ -11,6 +11,7 @@ pub mod permission;
 pub mod project;
 pub mod provider;
 pub mod pty;
+pub mod sdk;
 pub mod session;
 pub mod skill;
 pub mod swarm;

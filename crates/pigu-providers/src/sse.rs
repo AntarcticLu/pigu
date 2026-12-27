@@ -83,9 +83,11 @@ pub struct SseFrame {
     pub data: String,
 }
 
-/// Stateful incremental SSE byte-stream parser handling arbitrary TCP chunk splits and `\r\n` / `\n`.
+/// Stateful incremental SSE byte-stream parser handling arbitrary TCP chunk splits,
+/// multi-byte UTF-8 boundaries, and `\r\n` / `\n`.
 #[derive(Debug, Default)]
 pub struct SseParser {
+    pending_bytes: Vec<u8>,
     buffer: String,
     current_event: Option<String>,
     data_lines: Vec<String>,
@@ -99,10 +101,67 @@ impl SseParser {
     }
 
     /// Appends UTF-8 bytes from the network stream and returns all complete [`SseFrame`]s decoded so far.
+    ///
+    /// Buffers incomplete trailing multi-byte UTF-8 sequences across TCP chunk boundaries so
+    /// CJK characters and emoji are never corrupted into `U+FFFD`.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
-        let text = String::from_utf8_lossy(chunk);
-        self.buffer.push_str(&text);
+        self.pending_bytes.extend_from_slice(chunk);
+        self.decode_valid_utf8_prefix();
+        self.drain_complete_lines()
+    }
 
+    /// Flushes any trailing buffered frame when the underlying HTTP body reaches EOF.
+    pub fn finish(&mut self) -> Vec<SseFrame> {
+        if !self.pending_bytes.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending_bytes);
+            self.buffer.push_str(&lossy);
+            self.pending_bytes.clear();
+        }
+        let mut frames = self.drain_complete_lines();
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            let trimmed = line.trim_end_matches('\r');
+            if let Some(frame) = self.process_line(trimmed) {
+                frames.push(frame);
+            }
+        }
+        if let Some(frame) = self.flush_frame() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn decode_valid_utf8_prefix(&mut self) {
+        while !self.pending_bytes.is_empty() {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(valid) => {
+                    self.buffer.push_str(valid);
+                    self.pending_bytes.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.pending_bytes[..valid_up_to]) {
+                            self.buffer.push_str(valid);
+                        }
+                        self.pending_bytes.drain(..valid_up_to);
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        // Permanently invalid byte sequence: replace and advance.
+                        self.buffer.push('\u{FFFD}');
+                        self.pending_bytes
+                            .drain(..bad_len.min(self.pending_bytes.len()));
+                    } else {
+                        // Incomplete multi-byte sequence at end of chunk: wait for next bytes.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_complete_lines(&mut self) -> Vec<SseFrame> {
         let mut frames = Vec::new();
         while let Some(pos) = self.buffer.find('\n') {
             let mut line = self.buffer[..pos].to_owned();
@@ -113,22 +172,6 @@ impl SseParser {
             if let Some(frame) = self.process_line(&line) {
                 frames.push(frame);
             }
-        }
-        frames
-    }
-
-    /// Flushes any trailing buffered frame when the underlying HTTP body reaches EOF.
-    pub fn finish(&mut self) -> Vec<SseFrame> {
-        let mut frames = Vec::new();
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            let trimmed = line.trim_end_matches('\r');
-            if let Some(frame) = self.process_line(trimmed) {
-                frames.push(frame);
-            }
-        }
-        if let Some(frame) = self.flush_frame() {
-            frames.push(frame);
         }
         frames
     }

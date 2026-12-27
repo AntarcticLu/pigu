@@ -16,7 +16,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use pigu_db::PiguPaths;
+use pigu_db::{PiguPaths, ProjectUpsert};
 use pigu_pty::fs::{
     find_entries, list_directory, resolve_confined_file, resolve_location_root, write_file,
 };
@@ -30,6 +30,7 @@ use pigu_schema::api::{
     ApiErrorBody, HealthResponse, LocationResponse, RpcCallInput, RpcCallOutput,
     ServerCapabilities, ServerInfo, ServerPaths,
 };
+use pigu_schema::event::event_types;
 use pigu_schema::fs::{FsEntryType, FsFindInput};
 use pigu_schema::memory::{
     MemoryImportExternalInput, MemoryRemoveInput, MemorySaveExternalInput, MemorySnapshotInput,
@@ -74,14 +75,14 @@ fn resolve_request_directory(state: &PiguServerState, uri: &Uri, headers: &Heade
         .get("location[directory]")
         .filter(|d| !d.trim().is_empty())
     {
-        return PathBuf::from(dir);
+        return PathBuf::from(pigu_pty::fs::strip_windows_verbatim_str(dir.trim()));
     }
     for header_name in ["x-pigu-directory", "x-opencode-directory"] {
         if let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok())
             && !raw.trim().is_empty()
         {
-            let decoded = percent_decode_lossy(raw);
-            return PathBuf::from(decoded);
+            let decoded = percent_decode_lossy(raw.trim());
+            return PathBuf::from(pigu_pty::fs::strip_windows_verbatim_str(&decoded));
         }
     }
     state.config().default_directory.clone()
@@ -620,9 +621,47 @@ pub async fn vcs_init_handler(
             Some("provider"),
         ));
     }
-    tokio::task::spawn_blocking(move || init_repo(&dir))
+    let dir_clone = dir.clone();
+    tokio::task::spawn_blocking(move || init_repo(&dir_clone))
         .await
         .map_err(|e| ApiError::unavailable("git", e.to_string()))??;
+    let dir_str = dir.display().to_string();
+    if let Some(db) = state.db().cloned() {
+        let canonical = pigu_pty::fs::canonicalize_clean(&dir)
+            .unwrap_or(dir)
+            .display()
+            .to_string();
+        let dir_for_db = canonical.clone();
+        if let Ok(Ok(project)) = tokio::task::spawn_blocking(move || {
+            let root = find_git_root(std::path::Path::new(&dir_for_db))
+                .map_or_else(|| dir_for_db.clone(), |p| p.display().to_string());
+            let name = std::path::Path::new(&root)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned);
+            db.upsert_project(&ProjectUpsert {
+                id: root.clone(),
+                canonical: root,
+                vcs: Some("git".to_owned()),
+                name,
+            })
+        })
+        .await
+            && let Some(engine) = state.engine()
+        {
+            engine.bus().publish(
+                event_types::PROJECT_UPDATED,
+                Some(&canonical),
+                json!({ "project": project }),
+            );
+        }
+    } else if let Some(engine) = state.engine() {
+        engine.bus().publish(
+            event_types::PROJECT_UPDATED,
+            Some(&dir_str),
+            json!({ "directory": dir_str }),
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -661,6 +700,8 @@ pub async fn memory_rpc(
 ) -> HandlerResult<Json<RpcCallOutput>> {
     let dir = resolve_request_directory(&state, &uri, &headers);
     let location_dir = dir.display().to_string();
+    let loc_for_event = location_dir.clone();
+    let method_for_event = method.clone();
     let store = state.memory().clone();
     let input_val = payload.input.unwrap_or_else(|| json!({}));
 
@@ -709,6 +750,18 @@ pub async fn memory_rpc(
     })
     .await
     .map_err(|e| ApiError::unavailable("memory", e.to_string()))??;
+
+    if matches!(
+        method_for_event.as_str(),
+        "upsert" | "toggle" | "remove" | "saveExternalFile" | "importExternal"
+    ) && let Some(engine) = state.engine()
+    {
+        engine.bus().publish(
+            event_types::MEMORY_CHANGED,
+            Some(&loc_for_event),
+            json!({ "directory": loc_for_event, "method": method_for_event }),
+        );
+    }
 
     Ok(Json(RpcCallOutput {
         output: Some(output),
@@ -772,6 +825,13 @@ pub async fn project_update(
     let Some(project) = updated else {
         return Err(ApiError::project_not_found(project_id));
     };
+    if let Some(engine) = state.engine() {
+        engine.bus().publish(
+            event_types::PROJECT_UPDATED,
+            Some(&project.canonical),
+            json!({ "project": project }),
+        );
+    }
     Ok(Json(project))
 }
 
@@ -867,6 +927,13 @@ pub async fn worktree_create_handler(
     .await
     .map_err(|e| ApiError::unavailable("worktree", e.to_string()))??;
 
+    if let Some(engine) = state.engine() {
+        engine.bus().publish(
+            event_types::PROJECT_UPDATED,
+            Some(&created.directory),
+            json!({ "directory": created.directory }),
+        );
+    }
     Ok(Json(created))
 }
 
@@ -876,18 +943,26 @@ pub async fn worktree_remove_handler(
     Json(input): Json<WorktreeRemoveInput>,
 ) -> HandlerResult<StatusCode> {
     let db = require_db(&state)?;
+    let dir_for_event = input.directory.clone();
     tokio::task::spawn_blocking(move || -> HandlerResult<()> {
         if db.get_project(&input.project_id)?.is_none() {
             return Err(ApiError::project_not_found(input.project_id));
         }
-        let target = PathBuf::from(&input.directory);
-        let canonical = std::fs::canonicalize(&target).unwrap_or(target);
+        let target = PathBuf::from(pigu_pty::fs::strip_windows_verbatim_str(&input.directory));
+        let canonical = pigu_pty::fs::canonicalize_clean(&target).unwrap_or(target);
         worktree_remove(&canonical, input.force)?;
         let _ = db.remove_worktree(&input.project_id, &canonical.display().to_string())?;
         Ok(())
     })
     .await
     .map_err(|e| ApiError::unavailable("worktree", e.to_string()))??;
+    if let Some(engine) = state.engine() {
+        engine.bus().publish(
+            event_types::PROJECT_UPDATED,
+            Some(&dir_for_event),
+            json!({ "directory": dir_for_event }),
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -897,7 +972,8 @@ pub async fn worktree_refresh_handler(
     Json(input): Json<WorktreeRefreshInput>,
 ) -> HandlerResult<StatusCode> {
     let db = require_db(&state)?;
-    tokio::task::spawn_blocking(move || -> HandlerResult<()> {
+    let project_id_for_event = input.project_id.clone();
+    let canonical_dir = tokio::task::spawn_blocking(move || -> HandlerResult<String> {
         let project = db
             .get_project(&input.project_id)?
             .ok_or_else(|| ApiError::project_not_found(input.project_id.clone()))?;
@@ -920,10 +996,17 @@ pub async fn worktree_refresh_handler(
                 let _ = db.remove_worktree(&input.project_id, &saved.directory)?;
             }
         }
-        Ok(())
+        Ok(project.canonical)
     })
     .await
     .map_err(|e| ApiError::unavailable("worktree", e.to_string()))??;
+    if let Some(engine) = state.engine() {
+        engine.bus().publish(
+            event_types::PROJECT_UPDATED,
+            Some(&canonical_dir),
+            json!({ "projectID": project_id_for_event, "directory": canonical_dir }),
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

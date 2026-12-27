@@ -9,9 +9,14 @@ pub mod store;
 
 pub use error::{DbError, DbResult};
 pub use migrate::{MigrationOutcome, OpenOptions};
-pub use paths::PiguPaths;
+pub use paths::{
+    PiguPaths, resolve_user_home_dir, strip_windows_verbatim_path, strip_windows_verbatim_prefix,
+};
 pub use session_store::{
     CommitRevertResult, EnqueueInboxOutcome, SessionListFilter, StoredCredential,
     TurnSnapshotRange, generate_ascending_message_id,
 };
-pub use store::{DbStats, ExternalRepairReport, ExternalSessionUpsert, PiguDb, ProjectUpsert};
+pub use store::{
+    DbStats, EXTERNAL_PARSER_VERSION, ExternalRefreshTarget, ExternalRepairReport,
+    ExternalSessionUpsert, PiguDb, ProjectUpsert,
+};

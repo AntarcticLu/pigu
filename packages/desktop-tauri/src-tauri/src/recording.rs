@@ -1,8 +1,9 @@
 //! Generic sandboxed local recording bundle writer for desktop plugins.
 //!
 //! Allows GUI plugins to stream audio/video chunks, save keyframe snapshots and segmented files,
-//! write structured manifests/timelines, and list saved bundles strictly within a sanitized
-//! subdirectory under the user's home directory (e.g. `~/PiguMeet/Recordings`).
+//! write/edit structured manifests and notes, and list saved bundles under either a relative
+//! subdirectory of the user's home directory (e.g. `~/PiguMeet/Recordings`) or a user-configured
+//! local directory.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -87,6 +88,22 @@ struct BundleFileInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct WriteBundleFileInput {
+    root_dir: Option<String>,
+    bundle_id: String,
+    relative_path: String,
+    data_base64: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveRootDirInput {
+    root_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DeleteBundleInput {
     root_dir: Option<String>,
     bundle_id: String,
@@ -135,6 +152,10 @@ impl RecordingHost {
                 let req: BundleFileInput = serde_json::from_value(input)?;
                 Self::read_bundle_file(&req)
             }
+            "writeBundleFile" => {
+                let req: WriteBundleFileInput = serde_json::from_value(input)?;
+                self.write_bundle_file(&req)
+            }
             "openBundleFile" => {
                 let req: BundleFileInput = serde_json::from_value(input)?;
                 Self::open_bundle_file(app, &req)
@@ -142,6 +163,14 @@ impl RecordingHost {
             "deleteBundle" => {
                 let req: DeleteBundleInput = serde_json::from_value(input)?;
                 self.delete_bundle(&req)
+            }
+            "resolveRootDir" => {
+                let req: ResolveRootDirInput = if input.is_null() {
+                    ResolveRootDirInput { root_dir: None }
+                } else {
+                    serde_json::from_value(input)?
+                };
+                Self::resolve_root_dir_info(&req)
             }
             other => Err(DesktopError::Plugin {
                 code: "unknown_method".into(),
@@ -256,20 +285,7 @@ impl RecordingHost {
     }
 
     fn write_file(&self, req: &WriteFileInput) -> DesktopResult<Value> {
-        let bytes = if let Some(b64) = &req.data_base64 {
-            decode_payload_base64(b64)?
-        } else if let Some(text) = &req.text {
-            if text.len() > MAX_SINGLE_WRITE_BYTES {
-                return Err(DesktopError::InvalidArgument(
-                    "recording text payload exceeds size limit".into(),
-                ));
-            }
-            text.as_bytes().to_vec()
-        } else {
-            return Err(DesktopError::InvalidArgument(
-                "writeFile requires `dataBase64` or `text`".into(),
-            ));
-        };
+        let bytes = decode_write_payload(req.data_base64.as_deref(), req.text.as_deref())?;
 
         let bundle_dir = {
             let guard = self
@@ -383,6 +399,35 @@ impl RecordingHost {
     fn read_bundle_file(req: &BundleFileInput) -> DesktopResult<Value> {
         let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
         read_bundle_file_under(&root_dir, &req.bundle_id, &req.relative_path)
+    }
+
+    fn write_bundle_file(&self, req: &WriteBundleFileInput) -> DesktopResult<Value> {
+        let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
+        let safe_id = validate_single_segment(&req.bundle_id)?;
+        let bundle_dir = root_dir.join(&safe_id);
+
+        let is_active = self
+            .sessions
+            .lock()
+            .map_err(|_| DesktopError::Sidecar("recording host lock poisoned".into()))?
+            .values()
+            .any(|s| s.bundle_dir == bundle_dir && !s.finalized);
+        if is_active {
+            return Err(DesktopError::InvalidArgument(
+                "cannot modify a recording bundle while recording is active".into(),
+            ));
+        }
+
+        let bytes = decode_write_payload(req.data_base64.as_deref(), req.text.as_deref())?;
+        write_bundle_file_under(&root_dir, &safe_id, &req.relative_path, &bytes)
+    }
+
+    fn resolve_root_dir_info(req: &ResolveRootDirInput) -> DesktopResult<Value> {
+        let root_dir = resolve_safe_root_dir(req.root_dir.as_deref())?;
+        Ok(json!({
+            "rootDir": root_dir.to_string_lossy().into_owned(),
+            "exists": root_dir.is_dir(),
+        }))
     }
 
     fn open_bundle_file(app: &AppHandle, req: &BundleFileInput) -> DesktopResult<Value> {
@@ -499,6 +544,62 @@ fn read_bundle_file_under(
     }))
 }
 
+fn decode_write_payload(data_base64: Option<&str>, text: Option<&str>) -> DesktopResult<Vec<u8>> {
+    if let Some(b64) = data_base64 {
+        return decode_payload_base64(b64);
+    }
+    if let Some(text) = text {
+        if text.len() > MAX_SINGLE_WRITE_BYTES {
+            return Err(DesktopError::InvalidArgument(
+                "recording text payload exceeds size limit".into(),
+            ));
+        }
+        return Ok(text.as_bytes().to_vec());
+    }
+    Err(DesktopError::InvalidArgument(
+        "writeFile requires `dataBase64` or `text`".into(),
+    ))
+}
+
+fn write_bundle_file_under(
+    root_dir: &Path,
+    safe_bundle_id: &str,
+    relative_path: &str,
+    bytes: &[u8],
+) -> DesktopResult<Value> {
+    let bundle_dir = root_dir.join(safe_bundle_id);
+    let dir_meta = fs::symlink_metadata(&bundle_dir).map_err(|_| {
+        DesktopError::InvalidArgument(format!("recording bundle `{safe_bundle_id}` not found"))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "recording bundle `{safe_bundle_id}` is not a regular directory"
+        )));
+    }
+    if !bundle_dir.join("manifest.json").is_file() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "directory `{safe_bundle_id}` is not a valid bundle (missing manifest.json)"
+        )));
+    }
+    let target = resolve_bundle_relative_path(&bundle_dir, relative_path)?;
+    if let Ok(existing) = fs::symlink_metadata(&target)
+        && (existing.file_type().is_symlink() || !existing.is_file())
+    {
+        return Err(DesktopError::InvalidArgument(format!(
+            "bundle target `{relative_path}` is not a regular file"
+        )));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, bytes)?;
+    let written_len = u64::try_from(bytes.len()).unwrap_or(0);
+    Ok(json!({
+        "relativePath": normalize_relative_slash(relative_path),
+        "bytes": written_len,
+    }))
+}
+
 fn delete_bundle_under(root_dir: &Path, safe_bundle_id: &str) -> DesktopResult<Value> {
     let bundle_dir = root_dir.join(safe_bundle_id);
     let Ok(meta) = fs::symlink_metadata(&bundle_dir) else {
@@ -507,6 +608,11 @@ fn delete_bundle_under(root_dir: &Path, safe_bundle_id: &str) -> DesktopResult<V
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(DesktopError::InvalidArgument(format!(
             "recording bundle `{safe_bundle_id}` is not a regular directory"
+        )));
+    }
+    if !bundle_dir.join("manifest.json").is_file() {
+        return Err(DesktopError::InvalidArgument(format!(
+            "directory `{safe_bundle_id}` is not a valid bundle (missing manifest.json)"
         )));
     }
     fs::remove_dir_all(&bundle_dir)?;
@@ -520,20 +626,9 @@ fn flush_and_close_writers(session: &mut RecordingSession) {
 }
 
 fn resolve_home_dir() -> DesktopResult<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-    #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return Ok(PathBuf::from(profile));
-    }
-    Err(DesktopError::Sidecar(
-        "could not resolve user home directory for recording storage".into(),
-    ))
+    crate::vscode_bridge::resolve_user_home_dir().ok_or_else(|| {
+        DesktopError::Sidecar("could not resolve user home directory for recording storage".into())
+    })
 }
 
 fn resolve_safe_root_dir(requested: Option<&str>) -> DesktopResult<PathBuf> {
@@ -543,21 +638,141 @@ fn resolve_safe_root_dir(requested: Option<&str>) -> DesktopResult<PathBuf> {
 
 fn resolve_safe_root_under(home: &Path, requested: Option<&str>) -> DesktopResult<PathBuf> {
     let raw = requested.map(str::trim).filter(|s| !s.is_empty());
-    let Some(rel) = raw else {
+    let Some(raw) = raw else {
         return Ok(home.join(DEFAULT_ROOT_DIR));
     };
-    let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() || segments.len() > 3 {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
         return Err(DesktopError::InvalidArgument(
-            "rootDir must contain 1 to 3 relative path segments".into(),
+            "rootDir must not contain control characters".into(),
+        ));
+    }
+
+    if raw == "~" || raw == "~/" || raw == "~\\" {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir must be a subdirectory, not the bare home directory".into(),
+        ));
+    }
+
+    if let Some(after_tilde) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return resolve_relative_root_under(home, after_tilde);
+    }
+
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return resolve_absolute_root(home, path);
+    }
+
+    resolve_relative_root_under(home, raw)
+}
+
+fn resolve_relative_root_under(home: &Path, rel: &str) -> DesktopResult<PathBuf> {
+    let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() || segments.len() > 12 {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir must contain 1 to 12 path segments".into(),
         ));
     }
     let mut out = home.to_path_buf();
     for seg in segments {
-        let safe = validate_single_segment(seg)?;
+        let safe = validate_root_segment(seg)?;
         out.push(safe);
     }
+    if out == home {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir must be a subdirectory, not the bare home directory".into(),
+        ));
+    }
     Ok(out)
+}
+
+fn resolve_absolute_root(home: &Path, path: &Path) -> DesktopResult<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut normal_segments: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(DesktopError::InvalidArgument(
+                    "rootDir must not contain `..` path traversal".into(),
+                ));
+            }
+            Component::Normal(os) => {
+                let s = os.to_str().ok_or_else(|| {
+                    DesktopError::InvalidArgument("non-UTF8 rootDir path segment".into())
+                })?;
+                let safe = validate_root_segment(s)?;
+                normal_segments.push(safe.clone());
+                out.push(safe);
+            }
+        }
+    }
+
+    if normal_segments.is_empty() || normal_segments.len() > 16 {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir must target a valid local directory (not a filesystem root)".into(),
+        ));
+    }
+    if out == home {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir must be a subdirectory, not the bare home directory".into(),
+        ));
+    }
+
+    let first_lower = normal_segments[0].to_ascii_lowercase();
+    let second_lower = normal_segments
+        .get(1)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        first_lower.as_str(),
+        "etc"
+            | "system"
+            | "usr"
+            | "bin"
+            | "sbin"
+            | "dev"
+            | "proc"
+            | "sys"
+            | "library"
+            | "boot"
+            | "root"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "system volume information"
+            | "$recycle.bin"
+    ) || (first_lower == "private" && second_lower == "etc")
+    {
+        return Err(DesktopError::InvalidArgument(
+            "rootDir cannot point inside a protected system directory".into(),
+        ));
+    }
+
+    Ok(out)
+}
+
+fn validate_root_segment(raw: &str) -> DesktopResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(DesktopError::InvalidArgument(format!(
+            "invalid directory segment `{raw}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn validate_single_segment(raw: &str) -> DesktopResult<String> {
@@ -679,10 +894,24 @@ mod tests {
     fn rejects_path_traversal_and_unsafe_segments() {
         let fake_home = PathBuf::from("/tmp/pigu-rec-home");
         assert!(resolve_safe_root_under(&fake_home, Some("../etc")).is_err());
-        assert!(resolve_safe_root_under(&fake_home, Some("a/b/c/d")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("~/.hidden")).is_err());
         assert!(resolve_safe_root_under(&fake_home, Some(".hidden")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("~")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("/")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("/etc/pigu")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("/tmp/pigu-rec-home")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("/tmp/../etc")).is_err());
+        assert!(resolve_safe_root_under(&fake_home, Some("a/b/c/d/e/f/g/h/i/j/k/l/m")).is_err());
+
         let ok = resolve_safe_root_under(&fake_home, Some("PiguMeet/Recordings")).unwrap();
         assert_eq!(ok, fake_home.join("PiguMeet").join("Recordings"));
+
+        let tilde_cn = resolve_safe_root_under(&fake_home, Some("~/Documents/会议纪要")).unwrap();
+        assert_eq!(tilde_cn, fake_home.join("Documents").join("会议纪要"));
+
+        let abs_ok =
+            resolve_safe_root_under(&fake_home, Some("/Volumes/Work/Meeting Notes/2026")).unwrap();
+        assert_eq!(abs_ok, PathBuf::from("/Volumes/Work/Meeting Notes/2026"));
 
         let bundle = fake_home.join("bundle");
         assert!(resolve_bundle_relative_path(&bundle, "../escape.txt").is_err());
@@ -706,7 +935,9 @@ mod tests {
         assert_eq!(decoded, b"hello");
 
         fs::write(dir1.join("manifest.json"), "{}").unwrap();
-        fs::write(dir1.join("minutes.md"), "# Meeting Minutes\nDone").unwrap();
+        let written =
+            write_bundle_file_under(&temp, &id1, "minutes.md", b"# Meeting Minutes\nDone").unwrap();
+        assert_eq!(written["relativePath"], "minutes.md");
         assert_eq!(
             list_top_level_files(&dir1),
             vec!["manifest.json".to_owned(), "minutes.md".to_owned()]
@@ -715,6 +946,10 @@ mod tests {
         let read_ok = read_bundle_file_under(&temp, &id1, "minutes.md").unwrap();
         assert_eq!(read_ok["exists"], true);
         assert_eq!(read_ok["content"], "# Meeting Minutes\nDone");
+
+        // Reject writing or deleting directories without manifest.json.
+        assert!(write_bundle_file_under(&temp, &id2, "minutes.md", b"nope").is_err());
+        assert!(delete_bundle_under(&temp, &id2).is_err());
 
         let read_missing = read_bundle_file_under(&temp, &id1, "actions.json").unwrap();
         assert_eq!(read_missing["exists"], false);

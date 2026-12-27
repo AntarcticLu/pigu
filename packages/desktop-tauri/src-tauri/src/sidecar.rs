@@ -296,9 +296,7 @@ fn resolve_cli_command(resource_dir: Option<&Path>) -> DesktopResult<CliCommand>
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let user_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
+    let user_home = crate::vscode_bridge::resolve_user_home_dir();
     if let Some(home) = user_home {
         if cfg!(windows) {
             candidates.push(home.join(".opencode").join("bin").join("pigu.exe"));

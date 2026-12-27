@@ -16,6 +16,7 @@ use tauri::AppHandle;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::audio::AudioRecorder;
 use crate::embeds::{EmbedLayout, EmbedManager, EmbedOptions};
 use crate::error::{DesktopError, DesktopResult};
 use crate::native_hub::{BridgeKind, NativeHub};
@@ -61,6 +62,19 @@ struct CloseSurfaceRequest {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartAudioOutputRequest {
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushAudioOutputRequest {
+    pcm16_base64: String,
+}
+
 struct ActiveSurface {
     embed_id: String,
     has_bridge: bool,
@@ -87,11 +101,46 @@ impl MediaHost {
         &self,
         app: &AppHandle,
         embeds: &EmbedManager,
+        audio: &Arc<AudioRecorder>,
         method: &str,
         input: Value,
     ) -> DesktopResult<Value> {
         match method {
             "capabilities" => Ok(media_capabilities_json()),
+            "listAudioDevices" => {
+                let recorder = Arc::clone(audio);
+                let list = tokio::task::spawn_blocking(move || recorder.list_audio_devices())
+                    .await
+                    .map_err(|err| {
+                        DesktopError::Sidecar(format!("listAudioDevices task failed: {err}"))
+                    })?;
+                Ok(serde_json::to_value(list)?)
+            }
+            "startAudioOutput" => {
+                let req: StartAudioOutputRequest = if input.is_null() {
+                    StartAudioOutputRequest { device_id: None }
+                } else {
+                    serde_json::from_value(input)?
+                };
+                let recorder = Arc::clone(audio);
+                let info =
+                    tokio::task::spawn_blocking(move || recorder.start_output(req.device_id))
+                        .await
+                        .map_err(|err| {
+                            DesktopError::Sidecar(format!("startAudioOutput task failed: {err}"))
+                        })??;
+                Ok(serde_json::to_value(info)?)
+            }
+            "pushAudioOutput" => {
+                let req: PushAudioOutputRequest = serde_json::from_value(input)?;
+                audio.push_output_pcm(&req.pcm16_base64)?;
+                Ok(Value::Null)
+            }
+            "stopAudioOutput" => {
+                let recorder = Arc::clone(audio);
+                let _ = tokio::task::spawn_blocking(move || recorder.stop_output()).await;
+                Ok(Value::Null)
+            }
             "openSurface" => {
                 let req: OpenSurfaceRequest = serde_json::from_value(input)?;
                 self.open_surface(app, embeds, req).await

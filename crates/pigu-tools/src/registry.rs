@@ -12,11 +12,19 @@ use crate::mcp::McpManager;
 use crate::traits::{Tool, ToolContext, ToolOutput};
 use crate::vscode::{all_vscode_tools, default_bridge_config_path, read_bridge_config};
 
+#[derive(Clone)]
+struct SdkRegisteredTool {
+    tool: Arc<dyn Tool>,
+    session_id: Option<String>,
+    owner_id: Option<String>,
+}
+
 /// Central tool catalog resolved per session step.
 #[derive(Clone)]
 pub struct ToolRegistry {
     builtins: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
     vscode_tools: Arc<BTreeMap<String, Arc<dyn Tool>>>,
+    sdk_tools: Arc<RwLock<BTreeMap<String, SdkRegisteredTool>>>,
     mcp: McpManager,
 }
 
@@ -35,6 +43,7 @@ impl ToolRegistry {
         Self {
             builtins: Arc::new(RwLock::new(builtins)),
             vscode_tools: Arc::new(vscode_tools),
+            sdk_tools: Arc::new(RwLock::new(BTreeMap::new())),
             mcp,
         }
     }
@@ -44,6 +53,69 @@ impl ToolRegistry {
         if let Ok(mut guard) = self.builtins.write() {
             guard.insert(tool.name().to_owned(), tool);
         }
+    }
+
+    /// Returns `true` if `name` is already registered as a built-in or VS Code bridge tool.
+    #[must_use]
+    pub fn has_builtin(&self, name: &str) -> bool {
+        if self.vscode_tools.contains_key(name) {
+            return true;
+        }
+        self.builtins
+            .read()
+            .is_ok_and(|guard| guard.contains_key(name))
+    }
+
+    /// Registers or replaces an externally driven SDK callback tool (optionally scoped to one session/owner).
+    pub fn register_sdk_tool(
+        &self,
+        tool: Arc<dyn Tool>,
+        session_id: Option<String>,
+        owner_id: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.sdk_tools.write() {
+            guard.insert(
+                tool.name().to_owned(),
+                SdkRegisteredTool {
+                    tool,
+                    session_id,
+                    owner_id,
+                },
+            );
+        }
+    }
+
+    /// Removes a previously registered SDK callback tool by name.
+    #[must_use]
+    pub fn unregister_sdk_tool(&self, name: &str) -> bool {
+        self.sdk_tools
+            .write()
+            .is_ok_and(|mut guard| guard.remove(name).is_some())
+    }
+
+    /// Removes all SDK callback tools registered under `owner_id`, returning removed tool names.
+    #[must_use]
+    pub fn unregister_sdk_tools_by_owner(&self, owner_id: &str) -> Vec<String> {
+        let Ok(mut guard) = self.sdk_tools.write() else {
+            return Vec::new();
+        };
+        let to_remove: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| entry.owner_id.as_deref() == Some(owner_id))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &to_remove {
+            guard.remove(name);
+        }
+        to_remove
+    }
+
+    /// Returns `true` if `name` is an active SDK-registered callback tool.
+    #[must_use]
+    pub fn is_sdk_tool(&self, name: &str) -> bool {
+        self.sdk_tools
+            .read()
+            .is_ok_and(|guard| guard.contains_key(name))
     }
 
     /// Reference to the managed MCP client pool.
@@ -69,28 +141,49 @@ impl ToolRegistry {
             defs.extend(self.vscode_tools.values().map(|t| t.definition()));
         }
 
+        if let Ok(guard) = self.sdk_tools.read() {
+            for entry in guard.values() {
+                if entry.session_id.is_none()
+                    || entry.session_id.as_deref() == Some(ctx.session_id.as_str())
+                {
+                    defs.push(entry.tool.definition());
+                }
+            }
+        }
+
         for mcp_tool in self.mcp.export_tools().await {
             defs.push(mcp_tool.definition());
         }
         defs
     }
 
-    /// Resolves and executes one tool call by name.
+    /// Resolves and executes one tool call by name (accepting `"todo"` as an alias for `"todowrite"`).
     pub async fn execute(
         &self,
         name: &str,
         input: Value,
         ctx: &ToolContext,
     ) -> ToolResult<ToolOutput> {
+        let lookup_name = if name == "todo" { "todowrite" } else { name };
         let builtin = self
             .builtins
             .read()
             .ok()
-            .and_then(|guard| guard.get(name).cloned());
+            .and_then(|guard| guard.get(lookup_name).cloned());
         if let Some(tool) = builtin {
             return tool.execute(input, ctx).await;
         }
         if let Some(tool) = self.vscode_tools.get(name) {
+            return tool.execute(input, ctx).await;
+        }
+        let sdk_tool = self.sdk_tools.read().ok().and_then(|guard| {
+            guard.get(name).and_then(|entry| {
+                (entry.session_id.is_none()
+                    || entry.session_id.as_deref() == Some(ctx.session_id.as_str()))
+                .then(|| Arc::clone(&entry.tool))
+            })
+        });
+        if let Some(tool) = sdk_tool {
             return tool.execute(input, ctx).await;
         }
         for mcp_tool in self.mcp.export_tools().await {

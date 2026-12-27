@@ -354,8 +354,8 @@ impl SnapshotStore {
         let Some(worktree) = find_git_root(directory) else {
             return Ok(None);
         };
-        let canonical_dir =
-            std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        let canonical_dir = crate::fs::canonicalize_clean(directory)
+            .unwrap_or_else(|_| crate::fs::strip_windows_verbatim_path(directory.to_path_buf()));
         let scope = canonical_dir
             .strip_prefix(&worktree)
             .ok()

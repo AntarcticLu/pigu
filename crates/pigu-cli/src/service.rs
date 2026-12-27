@@ -34,9 +34,7 @@ pub(crate) fn state_dir() -> PathBuf {
     {
         return PathBuf::from(xdg.trim()).join("pigu");
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = pigu_db::resolve_user_home_dir();
     home.join(".local").join("state").join("pigu")
 }
 
@@ -47,9 +45,7 @@ fn legacy_opencode_state_dir() -> PathBuf {
     {
         return PathBuf::from(xdg.trim()).join("opencode");
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = pigu_db::resolve_user_home_dir();
     home.join(".local").join("state").join("opencode")
 }
 

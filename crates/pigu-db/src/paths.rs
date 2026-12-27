@@ -23,15 +23,18 @@ impl PiguPaths {
     /// Resolves standard Pigu directories from environment variables and OS defaults.
     #[must_use]
     pub fn resolve() -> Self {
-        let home_dir = resolve_home_dir();
+        let home_dir = resolve_user_home_dir();
         let data_dir = resolve_data_dir(&home_dir);
         let config_dir = resolve_config_dir(&home_dir);
         let db_path = std::env::var_os("PIGU_DB_PATH")
             .filter(|v| !v.is_empty())
             .map_or_else(|| data_dir.join("pigu.db"), PathBuf::from);
-        let legacy_data = resolve_legacy_data_dir(&home_dir);
-        let legacy_db_path = Some(resolve_legacy_db_path(&legacy_data));
-        let legacy_data_dir = Some(legacy_data);
+        let legacy_dirs = resolve_legacy_data_dirs(&home_dir);
+        let legacy_db_path = resolve_legacy_db_path(&legacy_dirs);
+        let legacy_data_dir = legacy_db_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| legacy_dirs.into_iter().next());
 
         Self {
             home_dir,
@@ -61,70 +64,150 @@ impl PiguPaths {
     }
 }
 
-fn resolve_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from)
+/// Resolves the active user's home directory safely across macOS, Linux, and Windows.
+///
+/// On Windows, prefers `USERPROFILE` (and `HOMEDRIVE` + `HOMEPATH`) over `HOME` so Git Bash /
+/// MSYS POSIX paths (`/c/Users/...`) or empty `HOME` strings never redirect Pigu to `%TEMP%`.
+#[must_use]
+pub fn resolve_user_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return strip_windows_verbatim_path(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return strip_windows_verbatim_path(PathBuf::from(combined));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let candidate = PathBuf::from(home);
+            if candidate.is_dir() || !candidate.to_string_lossy().starts_with('/') {
+                return strip_windows_verbatim_path(candidate);
+            }
+        }
+        std::env::temp_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+    }
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `\\?\UNC\`, `//?/`, `//?/UNC/`).
+#[must_use]
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    }
+    if let Some(unc) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        return format!("//{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("//?/") {
+        return rest.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Strips Windows extended-length verbatim prefixes from a [`PathBuf`].
+#[must_use]
+pub fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
+        PathBuf::from(strip_windows_verbatim_prefix(&raw))
+    } else {
+        path
+    }
 }
 
 fn resolve_data_dir(home: &Path) -> PathBuf {
     if let Some(explicit) = std::env::var_os("PIGU_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
+        return strip_windows_verbatim_path(PathBuf::from(explicit));
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("pigu");
+        return strip_windows_verbatim_path(PathBuf::from(xdg)).join("pigu");
     }
     home.join(".local").join("share").join("pigu")
 }
 
 fn resolve_config_dir(home: &Path) -> PathBuf {
     if let Some(explicit) = std::env::var_os("PIGU_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
+        return strip_windows_verbatim_path(PathBuf::from(explicit));
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("pigu");
+        return strip_windows_verbatim_path(PathBuf::from(xdg)).join("pigu");
     }
     home.join(".config").join("pigu")
 }
 
-fn resolve_legacy_data_dir(home: &Path) -> PathBuf {
+fn resolve_legacy_data_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("opencode")
-    } else {
-        home.join(".local").join("share").join("opencode")
+        push_unique(strip_windows_verbatim_path(PathBuf::from(xdg)).join("opencode"));
     }
+    push_unique(home.join(".local").join("share").join("opencode"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        push_unique(strip_windows_verbatim_path(PathBuf::from(local)).join("opencode"));
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        push_unique(strip_windows_verbatim_path(PathBuf::from(roaming)).join("opencode"));
+    }
+    push_unique(home.join("AppData").join("Local").join("opencode"));
+    push_unique(home.join("AppData").join("Roaming").join("opencode"));
+    dirs
 }
 
 /// Resolves the legacy `OpenCode` `SQLite` source path, honoring `OPENCODE_DB` (for example
-/// `opencode-local.db` on Linux SSH servers) and falling back between `opencode-local.db`
-/// and `opencode.db` by choosing whichever existing database holds the larger history.
-fn resolve_legacy_db_path(legacy_data: &Path) -> PathBuf {
+/// `opencode-local.db` on Linux SSH servers) and falling back across `.local/share/opencode`,
+/// `%LOCALAPPDATA%\opencode`, and `%APPDATA%\opencode` by choosing whichever existing database
+/// holds the largest history.
+fn resolve_legacy_db_path(legacy_dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(env_db) = std::env::var_os("OPENCODE_DB").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(&env_db);
-        let candidate = if p.is_absolute() {
-            p
-        } else {
-            legacy_data.join(p)
-        };
-        if candidate.is_file() {
-            return candidate;
+        let p = strip_windows_verbatim_path(PathBuf::from(&env_db));
+        if p.is_absolute() && p.is_file() {
+            return Some(p);
+        }
+        for dir in legacy_dirs {
+            let candidate = dir.join(&p);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 
-    let primary = legacy_data.join("opencode.db");
-    let local = legacy_data.join("opencode-local.db");
-    match (primary.is_file(), local.is_file()) {
-        (true, true) => {
-            let primary_sz = std::fs::metadata(&primary).map_or(0, |m| m.len());
-            let local_sz = std::fs::metadata(&local).map_or(0, |m| m.len());
-            if local_sz > primary_sz {
-                local
-            } else {
-                primary
+    let mut best: Option<(u64, PathBuf)> = None;
+    for dir in legacy_dirs {
+        for name in ["opencode.db", "opencode-local.db"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                let sz = std::fs::metadata(&candidate).map_or(0, |m| m.len());
+                if best.as_ref().is_none_or(|(best_sz, _)| sz > *best_sz) {
+                    best = Some((sz, candidate));
+                }
             }
         }
-        (false, true) => local,
-        (true | false, false) => primary,
     }
+
+    best.map(|(_, p)| p)
+        .or_else(|| legacy_dirs.first().map(|d| d.join("opencode.db")))
 }

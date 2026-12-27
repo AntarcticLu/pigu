@@ -943,7 +943,7 @@ async fn stage_linux_update(
     app.restart();
 }
 
-async fn detect_system_http_proxy() -> Option<String> {
+pub(crate) async fn detect_system_http_proxy() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -1000,7 +1000,10 @@ async fn detect_system_http_proxy() -> Option<String> {
     None
 }
 
-fn build_http_client(proxy_url: Option<&str>, timeout: Duration) -> Option<reqwest::Client> {
+pub(crate) fn build_http_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Option<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -1059,15 +1062,15 @@ async fn probe_github_release(current_version: &str, asset_name: &str) -> ProbeO
     };
 
     let latest_url = format!("{REPO_BASE}/releases/latest");
-    let latest_res = match client.head(&latest_url).send().await {
-        Ok(res) if res.status().is_success() => res,
+    let (active_client, latest_res) = match client.head(&latest_url).send().await {
+        Ok(res) if res.status().is_success() => (client, res),
         _ => {
             if proxy.is_some()
                 && let Some(direct) = build_http_client(None, PROBE_TIMEOUT)
                 && let Ok(res) = direct.head(&latest_url).send().await
                 && res.status().is_success()
             {
-                res
+                (direct, res)
             } else {
                 return offline(None, None);
             }
@@ -1091,19 +1094,29 @@ async fn probe_github_release(current_version: &str, asset_name: &str) -> ProbeO
     }
 
     let asset_url = format!("{REPO_BASE}/releases/download/{raw_tag}/{asset_name}");
-    let Ok(asset_res) = client
+    let asset_res = match active_client
         .get(&asset_url)
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await
-    else {
-        return offline(Some(latest_version), Some(raw_tag));
+    {
+        Ok(res) if matches!(res.status().as_u16(), 200 | 206) => res,
+        _ => {
+            if proxy.is_some()
+                && let Some(direct) = build_http_client(None, PROBE_TIMEOUT)
+                && let Ok(res) = direct
+                    .get(&asset_url)
+                    .header(reqwest::header::RANGE, "bytes=0-0")
+                    .send()
+                    .await
+                && matches!(res.status().as_u16(), 200 | 206)
+            {
+                res
+            } else {
+                return offline(Some(latest_version), Some(raw_tag));
+            }
+        }
     };
-
-    let code = asset_res.status().as_u16();
-    if code != 200 && code != 206 {
-        return offline(Some(latest_version), Some(raw_tag));
-    }
     let total_bytes = parse_total_bytes(asset_res.headers());
 
     ProbeOutcome {

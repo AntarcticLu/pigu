@@ -3,6 +3,7 @@
 //! 2. Remote Streamable HTTP / SSE endpoints (JSON-RPC 2.0 + `mcp-session-id` + SSE frame decoding)
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pigu_schema::mcp::{
-    McpResourceCatalogEntry, McpResourceInfo, McpServerConfig, McpServerInfo, McpStatus,
-    McpToolInfo,
+    McpResourceCatalogEntry, McpResourceInfo, McpResourceTemplateCatalogEntry,
+    McpResourceTemplateInfo, McpServerConfig, McpServerInfo, McpStatus, McpToolInfo,
 };
 use pigu_schema::session::ToolOutputContent;
 use serde_json::{Value, json};
@@ -374,6 +375,7 @@ struct ManagedServer {
     transport: Option<McpTransport>,
     tools: Vec<McpToolInfo>,
     resources: Vec<McpResourceInfo>,
+    resource_templates: Vec<McpResourceTemplateInfo>,
 }
 
 /// Manages all configured local (stdio) and remote (HTTP/SSE) MCP servers and exports their tools.
@@ -399,6 +401,97 @@ impl McpManager {
         }
     }
 
+    /// Registers an MCP server config without immediately connecting (used for non-blocking startup hydration).
+    pub async fn register_only(&self, name: String, config: McpServerConfig) {
+        let mut guard = self.servers.lock().await;
+        guard.insert(
+            name,
+            ManagedServer {
+                config,
+                status: McpStatus::Disabled,
+                transport: None,
+                tools: Vec::new(),
+                resources: Vec::new(),
+                resource_templates: Vec::new(),
+            },
+        );
+    }
+
+    /// Loads MCP server definitions from global/project `pigu.json`, `opencode.json`, `.mcp.json`,
+    /// and external P3 plugin manifests (`plugins/*/plugin.json`) into this manager and returns
+    /// the names of enabled servers that should be connected in the background.
+    pub async fn load_from_config_dirs(
+        &self,
+        home_dir: &Path,
+        config_dir: &Path,
+        project_dir: Option<&Path>,
+    ) -> Vec<String> {
+        let mut discovered: BTreeMap<String, McpServerConfig> = BTreeMap::new();
+        let mut files = vec![
+            home_dir
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json"),
+            config_dir.join("opencode.json"),
+            config_dir.join("pigu.json"),
+        ];
+        if let Some(proj) = project_dir {
+            files.push(proj.join(".mcp.json"));
+            files.push(proj.join("opencode.json"));
+            files.push(proj.join("pigu.json"));
+        }
+        for path in files {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(doc) = serde_json::from_str::<Value>(&pigu_providers::strip_jsonc(&raw))
+            {
+                collect_mcp_entries_from_doc(&doc, &mut discovered);
+            }
+        }
+
+        // Also load any MCP servers declared inside installed P3 external plugin manifests.
+        let mut plugin_roots = Vec::new();
+        if let Some(override_dir) = std::env::var_os("PIGU_PLUGINS_DIR")
+            && !override_dir.is_empty()
+        {
+            plugin_roots.push(std::path::PathBuf::from(override_dir));
+        }
+        plugin_roots.push(config_dir.join("plugins"));
+        plugin_roots.push(home_dir.join(".config").join("opencode").join("plugins"));
+        for root in plugin_roots {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let Some(manifest) = ["plugin.json", "manifest.json"]
+                    .into_iter()
+                    .map(|n| dir.join(n))
+                    .find(|p| p.is_file())
+                else {
+                    continue;
+                };
+                if let Ok(raw) = std::fs::read_to_string(&manifest)
+                    && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+                {
+                    collect_mcp_entries_from_doc(&doc, &mut discovered);
+                }
+            }
+        }
+
+        let mut to_connect = Vec::new();
+        for (name, cfg) in discovered {
+            let enabled = cfg.is_enabled();
+            self.register_only(name.clone(), cfg).await;
+            if enabled {
+                to_connect.push(name);
+            }
+        }
+        to_connect
+    }
+
     /// Registers or replaces an MCP server config and connects immediately when `config.is_enabled()`.
     pub async fn add_server(&self, name: String, config: McpServerConfig) -> ToolResult<()> {
         let auto_connect = config.is_enabled();
@@ -412,6 +505,7 @@ impl McpManager {
                     transport: None,
                     tools: Vec::new(),
                     resources: Vec::new(),
+                    resource_templates: Vec::new(),
                 },
             )
         };
@@ -513,6 +607,13 @@ impl McpManager {
             Ok(val) => parse_mcp_resources(&val),
             Err(_) => Vec::new(),
         };
+        let resource_templates = match transport
+            .request("resources/templates/list", json!({}), timeout_ms)
+            .await
+        {
+            Ok(val) => parse_mcp_resource_templates(&val),
+            Err(_) => Vec::new(),
+        };
 
         let old_transport = {
             let mut guard = self.servers.lock().await;
@@ -520,6 +621,7 @@ impl McpManager {
                 entry.status = McpStatus::Connected;
                 entry.tools = tools;
                 entry.resources = resources;
+                entry.resource_templates = resource_templates;
                 entry.transport.replace(transport)
             } else {
                 Some(transport)
@@ -541,6 +643,7 @@ impl McpManager {
             entry.status = McpStatus::Disabled;
             entry.tools.clear();
             entry.resources.clear();
+            entry.resource_templates.clear();
             entry.transport.take()
         };
         if let Some(t) = old {
@@ -573,6 +676,21 @@ impl McpManager {
                 out.push(McpResourceCatalogEntry {
                     server: server.clone(),
                     resource: res.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns a flat catalog of URI resource templates across all connected MCP servers.
+    pub async fn resource_template_catalog(&self) -> Vec<McpResourceTemplateCatalogEntry> {
+        let guard = self.servers.lock().await;
+        let mut out = Vec::new();
+        for (server, entry) in guard.iter() {
+            for tpl in &entry.resource_templates {
+                out.push(McpResourceTemplateCatalogEntry {
+                    server: server.clone(),
+                    template: tpl.clone(),
                 });
             }
         }
@@ -625,12 +743,73 @@ impl McpManager {
         let mut content_blocks = Vec::new();
         if let Some(arr) = result.get("content").and_then(Value::as_array) {
             for item in arr {
-                if item.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = item.get("text").and_then(Value::as_str)
-                {
-                    content_blocks.push(ToolOutputContent::Text {
-                        text: text.to_owned(),
-                    });
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            content_blocks.push(ToolOutputContent::Text {
+                                text: text.to_owned(),
+                            });
+                        }
+                    }
+                    Some("image") => {
+                        if let Some(data) = item.get("data").and_then(Value::as_str) {
+                            let mime = item
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png")
+                                .to_owned();
+                            content_blocks.push(ToolOutputContent::Image {
+                                mime,
+                                data: data.to_owned(),
+                            });
+                        }
+                    }
+                    Some("audio") => {
+                        if let Some(data) = item.get("data").and_then(Value::as_str) {
+                            let mime = item
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("audio/mpeg")
+                                .to_owned();
+                            content_blocks.push(ToolOutputContent::File {
+                                uri: format!("data:{mime};base64,{data}"),
+                                mime,
+                                name: None,
+                            });
+                        }
+                    }
+                    Some("resource") => {
+                        if let Some(res) = item.get("resource") {
+                            let uri = res
+                                .get("uri")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let mime = res
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream")
+                                .to_owned();
+                            if let Some(text) = res.get("text").and_then(Value::as_str) {
+                                content_blocks.push(ToolOutputContent::Text {
+                                    text: text.to_owned(),
+                                });
+                            } else if let Some(blob) = res.get("blob").and_then(Value::as_str) {
+                                content_blocks.push(ToolOutputContent::File {
+                                    uri: format!("data:{mime};base64,{blob}"),
+                                    mime,
+                                    name: (!uri.is_empty()).then_some(uri),
+                                });
+                            } else if !uri.is_empty() {
+                                content_blocks.push(ToolOutputContent::File {
+                                    uri,
+                                    mime,
+                                    name: None,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -712,6 +891,7 @@ impl McpManager {
             entry.transport = None;
             entry.tools.clear();
             entry.resources.clear();
+            entry.resource_templates.clear();
         }
     }
 }
@@ -807,6 +987,129 @@ fn parse_mcp_resources(val: &Value) -> Vec<McpResourceInfo> {
         .unwrap_or_default()
 }
 
+fn parse_mcp_resource_templates(val: &Value) -> Vec<McpResourceTemplateInfo> {
+    val.get("resourceTemplates")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(McpResourceTemplateInfo {
+                        uri_template: item.get("uriTemplate")?.as_str()?.to_owned(),
+                        name: item.get("name")?.as_str()?.to_owned(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        mime_type: item
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn collect_mcp_entries_from_doc(doc: &Value, out: &mut BTreeMap<String, McpServerConfig>) {
+    for section in ["mcp", "mcpServers"] {
+        let Some(map) = doc.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, val) in map {
+            if let Some(cfg) = parse_mcp_server_config_entry(val) {
+                out.insert(name.clone(), cfg);
+            }
+        }
+    }
+}
+
+fn parse_mcp_server_config_entry(val: &Value) -> Option<McpServerConfig> {
+    if let Ok(direct) = serde_json::from_value::<McpServerConfig>(val.clone()) {
+        return Some(direct);
+    }
+    let obj = val.as_object()?;
+    let disabled = obj.get("disabled").and_then(Value::as_bool);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let timeout = obj.get("timeout").and_then(|t| {
+        t.as_u64().or_else(|| {
+            t.as_object().and_then(|m| {
+                ["execution", "catalog", "startup"]
+                    .iter()
+                    .filter_map(|k| m.get(*k).and_then(Value::as_u64))
+                    .max()
+            })
+        })
+    });
+    if let Some(url) = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let headers = obj
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(McpServerConfig::Remote {
+            url: url.to_owned(),
+            headers,
+            enabled,
+            disabled,
+            timeout,
+        });
+    }
+    let mut command: Vec<String> = if let Some(arr) = obj.get("command").and_then(Value::as_array) {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    } else {
+        let cmd = obj
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())?;
+        vec![cmd.to_owned()]
+    };
+    if let Some(args) = obj.get("args").and_then(Value::as_array) {
+        for arg in args.iter().filter_map(Value::as_str) {
+            command.push(arg.to_owned());
+        }
+    }
+    if command.is_empty() {
+        return None;
+    }
+    let environment = obj
+        .get("environment")
+        .or_else(|| obj.get("env"))
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(McpServerConfig::Local {
+        command,
+        environment,
+        cwd,
+        enabled,
+        disabled,
+        timeout,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -880,6 +1183,7 @@ mod tests {
                     url: format!("http://{addr}/mcp"),
                     headers: BTreeMap::new(),
                     enabled: true,
+                    disabled: None,
                     timeout: Some(5_000),
                 },
             )

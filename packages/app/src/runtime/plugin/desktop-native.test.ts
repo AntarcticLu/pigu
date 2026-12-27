@@ -139,6 +139,14 @@ function createMockBridge() {
         return { exists: true, content: "# Minutes", bytes: 9 }
       }
 
+      if (input.ipc === "desktop.recording" && input.method === "writeBundleFile") {
+        return { relativePath: "minutes.md", bytes: 18 }
+      }
+
+      if (input.ipc === "desktop.recording" && input.method === "resolveRootDir") {
+        return { rootDir: "/Users/test/PiguMeet/Recordings", exists: true }
+      }
+
       if (input.ipc === "desktop.recording" && input.method === "openBundleFile") {
         return { opened: true }
       }
@@ -324,6 +332,21 @@ describe("createDesktopNativeCapabilities", () => {
     })
     expect(minutes.exists).toBe(true)
     expect(minutes.content).toBe("# Minutes")
+
+    const updated = await native.recording!.writeBundleFile!({
+      rootDir: "PiguMeet/Recordings",
+      bundleId: "2026-12-23_100-200-300",
+      relativePath: "minutes.md",
+      text: "# Updated Minutes",
+    })
+    expect(updated.relativePath).toBe("minutes.md")
+    expect(updated.bytes).toBe(18)
+
+    const rootInfo = await native.recording!.resolveRootDir!({
+      rootDir: "PiguMeet/Recordings",
+    })
+    expect(rootInfo.rootDir).toBe("/Users/test/PiguMeet/Recordings")
+    expect(rootInfo.exists).toBe(true)
 
     expect(
       await native.recording!.openBundleFile!({
