@@ -14,7 +14,7 @@
     </g>
   </g>
 
-  <text x="600" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#FF6B2B" letter-spacing="2.4">RELEASE v1.1.0</text>
+  <text x="600" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#FF6B2B" letter-spacing="2.4">PURE RUST · TAURI V2 · OPEN SOURCE</text>
 
   <g transform="translate(514, 176) scale(1.5)" fill="none">
     <path opacity="0.22" d="M18 30H6V18H18V30Z" fill="#F5F5F7" />
@@ -27,39 +27,39 @@
     <path d="M96 6V30H108V6H114V36H90V6H96Z" fill="#F5F5F7" />
   </g>
 
-  <text x="600" y="280" text-anchor="middle" class="sans" font-size="26" font-weight="700" fill="#86868B" letter-spacing="-0.4">
-    Multi-Agent AI coding workbench — across local models, SSH &amp; daily chat.
+  <text x="600" y="280" text-anchor="middle" class="sans" font-size="25" font-weight="700" fill="#86868B" letter-spacing="-0.4">
+    One native AI coding workbench for every CLI, cloud model, and remote machine.
   </text>
 
   <g transform="translate(64, 322)">
     <rect x="0" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="26" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Multi-Agent Modes</text>
+    <text x="26" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">9+ CLIs &amp; Hot-Swap</text>
     <text x="298" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">01</text>
-    <text x="26" y="60" class="sans" font-size="12.5" fill="#86868B">SubAgent + Team chat, isolated Worktree &amp; SSH</text>
+    <text x="26" y="60" class="sans" font-size="12.5" fill="#86868B">Claude · Codex · Gemini · Cursor &amp; cloud APIs</text>
 
     <rect x="364" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="390" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Embedded VS Code</text>
+    <text x="390" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Multi-Agent Modes</text>
     <text x="662" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">02</text>
-    <text x="390" y="60" class="sans" font-size="12.5" fill="#86868B">Local &amp; SSH editor, file tree, terminal &amp; AI sync</text>
+    <text x="390" y="60" class="sans" font-size="12.5" fill="#86868B">SubAgent + Team chat, isolated Worktree &amp; SSH</text>
 
     <rect x="728" y="0" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="754" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">9+ CLIs &amp; Hot-Swap</text>
+    <text x="754" y="36" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Embedded VS Code</text>
     <text x="1026" y="36" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">03</text>
-    <text x="754" y="60" class="sans" font-size="12.5" fill="#86868B">Claude · Codex · Gemini &amp; cloud APIs mid-thread</text>
+    <text x="754" y="60" class="sans" font-size="12.5" fill="#86868B">Local &amp; SSH editor, file tree, terminal &amp; AI sync</text>
 
     <rect x="0" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="26" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Zero-App Mobile IM</text>
+    <text x="26" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Inline HTML &amp; Visuals</text>
     <text x="298" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">04</text>
-    <text x="26" y="158" class="sans" font-size="12.5" fill="#86868B">Feishu · WeChat · DingTalk · WeCom · QQ 3-hop</text>
+    <text x="26" y="158" class="sans" font-size="12.5" fill="#86868B">Sandboxed widgets, SVG, images &amp; .md memory</text>
 
     <rect x="364" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="390" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">Sandbox &amp; .md Memory</text>
+    <text x="390" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">1-Click Remote SSH</text>
     <text x="662" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">05</text>
-    <text x="390" y="158" class="sans" font-size="12.5" fill="#86868B">Live Artifacts MCP + synced CLAUDE.md rules</text>
+    <text x="390" y="158" class="sans" font-size="12.5" fill="#86868B">5.9 MB auto-deploy, offline relay &amp; hot upgrade</text>
 
     <rect x="728" y="98" width="344" height="82" rx="20" fill="#111318" stroke="#262932" />
-    <text x="754" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">1-Click SSH Upgrade</text>
+    <text x="754" y="134" class="sans" font-size="19" font-weight="800" fill="#F5F5F7">40 MB Native Core</text>
     <text x="1026" y="134" class="mono" font-size="16" font-weight="800" fill="#FF6B2B">06</text>
-    <text x="754" y="158" class="sans" font-size="12.5" fill="#86868B">86.5 MB zero-preinstall deploy &amp; offline relay</text>
+    <text x="754" y="158" class="sans" font-size="12.5" fill="#86868B">Tauri v2 desktop, plugins &amp; TS / Py / Java SDKs</text>
   </g>
 </svg>
