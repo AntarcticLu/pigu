@@ -9,10 +9,12 @@ import {
   Command,
   createKeyed,
   MenuItem,
+  Style,
   type MountedSession,
   type Plugin,
 } from "@opencode/plugin/gui"
 import { BuiltinPanel, onIdle, type BuiltinPanelTab } from "@opencode/plugin/gui/builtin"
+import editorStyles from "../shared/code-editor.css?inline"
 import type SandboxDefinition from "./index"
 import { inferSandboxTitle, normalizeFenceLanguage } from "./runtime"
 
@@ -20,6 +22,7 @@ const EMPTY_TAB_ID = "empty"
 const PREVIEW_LANGUAGES = ["html", "htm", "jsx", "tsx", "react", "svg"] as const
 
 const setup: Plugin.Setup<typeof SandboxDefinition> = (ctx) => {
+  ctx.add(Style, editorStyles)
   const SandboxPanelView = lazy(() => import("./panel"))
   onCleanup(onIdle(() => void SandboxPanelView.preload()))
 
@@ -164,6 +167,54 @@ const setup: Plugin.Setup<typeof SandboxDefinition> = (ctx) => {
     }
   }
 
+  const updateSandboxCode = async (session: MountedSession, item: Sandbox.Item, nextCode: string) => {
+    const sKey = sessionKey(session.server.id, session.id)
+    const hash = checksum(`${item.language}\n${nextCode}`)
+    const updated: Sandbox.Item = {
+      ...item,
+      code: nextCode,
+      hash,
+      updatedAt: Date.now(),
+    }
+
+    setStore(
+      "bySession",
+      sKey,
+      (store.bySession[sKey] ?? []).map((entry) => (entry.id === item.id ? updated : entry)),
+    )
+
+    if (session.id.startsWith("ses_draft_")) return
+
+    await session.server.client
+      .rpc(Sandbox.Definition)
+      .upsert(
+        {
+          sessionID: session.id,
+          id: item.id,
+          title: item.title,
+          language: item.language,
+          code: nextCode,
+          files: item.files,
+          entry: item.entry,
+          hash,
+          focus: false,
+        },
+        { location: { directory: session.directory } },
+      )
+      .then((saved) => {
+        setStore(
+          "bySession",
+          sKey,
+          (store.bySession[sKey] ?? []).map((entry) => (entry.id === saved.id ? saved : entry)),
+        )
+      })
+      .catch((cause: unknown) => {
+        if (cause instanceof Error && !/unavailable/i.test(cause.message)) {
+          showToast({ variant: "error", title: ctx.t("common.requestFailed"), description: cause.message })
+        }
+      })
+  }
+
   ctx.add(CodeBlockAction, {
     id: "preview",
     languages: PREVIEW_LANGUAGES,
@@ -280,6 +331,7 @@ const setup: Plugin.Setup<typeof SandboxDefinition> = (ctx) => {
             session={props.session}
             screen={props.screen}
             item={item}
+            onSaveCode={(target, code) => updateSandboxCode(props.session, target, code)}
             onDelete={(id) => removeSandboxItem(props.session, id)}
           />
         </Suspense>

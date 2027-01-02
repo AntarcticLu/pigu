@@ -55,6 +55,8 @@ export type ReadMediaUrlFn = (uri: string, mime: string, signal?: AbortSignal) =
 
 export type PeekMediaUrlFn = (uri: string, mime: string) => string | undefined
 
+export type SendPromptFn = (text: string) => void
+
 export const {
   use: useData,
   provider: DataProvider,
@@ -72,6 +74,7 @@ export const {
     turnDiff?: TurnDiffSource
     readMedia?: ReadMediaUrlFn
     peekMedia?: PeekMediaUrlFn
+    onSendPrompt?: SendPromptFn
     onNavigateToSession?: NavigateToSessionFn
     onSessionHref?: SessionHrefFn
     /** Whether `experimental.background_compaction` is on for this location; automatic compactions then show quietly. */
@@ -102,6 +105,7 @@ export const {
       },
       readMedia: props.readMedia,
       peekMedia: props.peekMedia,
+      sendPrompt: props.onSendPrompt,
     }
   },
 })

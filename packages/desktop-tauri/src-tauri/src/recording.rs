@@ -626,7 +626,7 @@ fn flush_and_close_writers(session: &mut RecordingSession) {
 }
 
 fn resolve_home_dir() -> DesktopResult<PathBuf> {
-    crate::vscode_bridge::resolve_user_home_dir().ok_or_else(|| {
+    crate::resolve_user_home_dir().ok_or_else(|| {
         DesktopError::Sidecar("could not resolve user home directory for recording storage".into())
     })
 }

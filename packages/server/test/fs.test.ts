@@ -364,3 +364,49 @@ it.live("confines watch requests like read and reports a disabled watcher", () =
     expect(yield* watch("DELETE", "a.ts")).toBe(204)
   }),
 )
+
+it.live("supports confined experimental mkdir, rename, and remove", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const project = path.join(tmp.path, "project")
+    yield* Effect.promise(() => fs.mkdir(project, { recursive: true }))
+    const server = yield* startServer(path.join(tmp.path, "config"))
+
+    const req = (method: string, route: string, params: Record<string, string>, body?: string) =>
+      Effect.promise(async () => {
+        const url = new URL(route, server.base)
+        url.searchParams.set("location[directory]", project)
+        Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
+        const headers =
+          body === undefined ? server.headers : { ...server.headers, "content-type": "application/octet-stream" }
+        const response = await fetch(url, { method, headers, body })
+        return response.status
+      })
+
+    expect(yield* req("POST", "/api/experimental/fs/mkdir", { path: "src/components" })).toBe(200)
+    expect(yield* req("POST", "/api/experimental/fs/write", { path: "src/components/App.tsx" }, "export const A = 1")).toBe(
+      200,
+    )
+    expect(
+      yield* req("POST", "/api/experimental/fs/rename", {
+        from: "src/components/App.tsx",
+        to: "src/components/Main.tsx",
+      }),
+    ).toBe(200)
+    expect(yield* Effect.promise(() => fs.readFile(path.join(project, "src/components/Main.tsx"), "utf8"))).toBe(
+      "export const A = 1",
+    )
+
+    // Reject conflicts and root/parent escapes.
+    expect(yield* req("POST", "/api/experimental/fs/write", { path: "src/components/Other.tsx" }, "other")).toBe(200)
+    expect(
+      yield* req("POST", "/api/experimental/fs/rename", {
+        from: "src/components/Main.tsx",
+        to: "src/components/Other.tsx",
+      }),
+    ).toBe(409)
+    expect(yield* req("DELETE", "/api/experimental/fs/remove", { path: ".." })).toBe(400)
+    expect(yield* req("DELETE", "/api/experimental/fs/remove", { path: "src" })).toBe(200)
+    expect(yield* req("DELETE", "/api/experimental/fs/remove", { path: "src" })).toBe(404)
+  }),
+)

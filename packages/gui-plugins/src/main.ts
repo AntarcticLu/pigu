@@ -17,7 +17,6 @@ import goal from "./goal"
 import sandbox from "./sandbox"
 import subagent from "./subagent"
 import swarm from "./swarm"
-import vscode from "./vscode"
 
 /** Built-in plugins with their main entries, by id. Lists every built-in so their ids stay reserved. */
 export const builtins = compose({
@@ -39,5 +38,4 @@ export const builtins = compose({
   sandbox,
   subagent,
   swarm,
-  vscode: { ...vscode, mainEntry: () => import("./vscode/main") },
 })

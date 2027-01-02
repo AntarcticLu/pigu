@@ -1,0 +1,313 @@
+[data-slot="pigu-code-editor-shell"] {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+[data-slot="pigu-code-editor-shell"][data-compact] {
+  height: auto;
+}
+
+[data-slot="pigu-code-editor"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--v2-background-bg-layer-01, var(--v2-background-bg-base));
+  color: var(--v2-text-text-base);
+}
+
+[data-slot="pigu-code-touch-bar"] {
+  display: none;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+  overflow-x: auto;
+  border-top: 0.5px solid var(--v2-border-border-muted);
+  background: var(--v2-background-bg-base);
+}
+
+@media (pointer: coarse) {
+  [data-slot="pigu-code-touch-bar"] {
+    display: flex;
+  }
+}
+
+[data-slot="pigu-code-touch-key"] {
+  flex-shrink: 0;
+  min-width: 38px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 0.5px solid var(--v2-border-border-base);
+  background: var(--v2-background-bg-layer-01, var(--v2-background-bg-base));
+  color: var(--v2-text-text-base);
+  font-family: var(--font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  font-weight: 500;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-slot="pigu-code-touch-key"]:active {
+  background: var(--v2-overlay-simple-overlay-pressed);
+}
+
+[data-slot="pigu-code-editor"] .cm-editor {
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: transparent;
+  color: var(--v2-text-text-base);
+  font-family: var(--font-family-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 13px;
+  line-height: 1.6;
+  outline: none;
+}
+
+[data-slot="pigu-code-editor"] .cm-editor.cm-focused {
+  outline: none;
+}
+
+[data-slot="pigu-code-editor"] .cm-scroller {
+  font-family: inherit;
+  overflow: auto;
+  padding-block: 8px 40px;
+}
+
+[data-slot="pigu-code-editor"] .cm-content {
+  caret-color: var(--v2-text-text-base);
+  padding-inline: 8px 20px;
+}
+
+[data-slot="pigu-code-editor"] .cm-lineWrapping {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Compact inline variant used inside Jupyter Notebook cells */
+[data-slot="pigu-code-editor"][data-compact] {
+  height: auto;
+  background: transparent;
+}
+
+[data-slot="pigu-code-editor"][data-compact] .cm-editor {
+  height: auto;
+  min-height: 36px;
+}
+
+[data-slot="pigu-code-editor"][data-compact] .cm-scroller {
+  padding-block: 6px 8px;
+  overflow-y: hidden;
+  overflow-x: auto;
+}
+
+[data-slot="pigu-code-editor"][data-compact] .cm-lineNumbers .cm-gutterElement {
+  padding-inline: 8px 6px;
+  min-width: 28px;
+}
+
+[data-slot="pigu-code-editor"] .cm-gutters {
+  background: transparent;
+  color: var(--v2-text-text-faint);
+  border-inline-end: 0.5px solid color-mix(in srgb, var(--v2-border-border-muted) 60%, transparent);
+  padding-inline-end: 4px;
+  user-select: none;
+}
+
+[data-slot="pigu-code-editor"] .cm-lineNumbers .cm-gutterElement {
+  padding-inline: 12px 8px;
+  min-width: 36px;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="pigu-code-editor"] .cm-activeLine {
+  background: color-mix(in srgb, var(--v2-overlay-simple-overlay-hover) 65%, transparent);
+}
+
+[data-slot="pigu-code-editor"] .cm-activeLineGutter {
+  background: transparent;
+  color: var(--v2-text-text-base);
+}
+
+[data-slot="pigu-code-editor"] .cm-selectionBackground,
+[data-slot="pigu-code-editor"] .cm-content ::selection {
+  background: color-mix(in srgb, var(--v2-state-fg-info, #3b82f6) 24%, transparent) !important;
+}
+
+[data-slot="pigu-code-editor"] .cm-cursor,
+[data-slot="pigu-code-editor"] .cm-dropCursor {
+  border-inline-start-color: var(--v2-text-text-base);
+}
+
+[data-slot="pigu-code-editor"] .cm-matchingBracket,
+[data-slot="pigu-code-editor"] .cm-nonmatchingBracket {
+  background: color-mix(in srgb, var(--v2-state-fg-info, #3b82f6) 18%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--v2-state-fg-info, #3b82f6) 45%, transparent);
+  border-radius: 2px;
+}
+
+[data-slot="pigu-code-editor"] .cm-panels {
+  background: var(--v2-background-bg-base);
+  color: var(--v2-text-text-base);
+  border-color: var(--v2-border-border-muted);
+}
+
+[data-slot="pigu-code-editor"] .cm-panel.cm-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-family: var(--font-family-sans);
+  font-size: 12px;
+}
+
+[data-slot="pigu-code-editor"] .cm-panel.cm-search input,
+[data-slot="pigu-code-editor"] .cm-panel.cm-search button {
+  font-family: inherit;
+  font-size: 12px;
+  border-radius: 5px;
+  border: 1px solid var(--v2-border-border-base);
+  background: var(--v2-background-bg-layer-01, var(--v2-background-bg-base));
+  color: var(--v2-text-text-base);
+  padding: 2px 8px;
+}
+
+[data-slot="pigu-code-editor"] .cm-panel.cm-search button:hover {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+
+[data-slot="pigu-code-editor"] .cm-panel.cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--v2-text-text-muted);
+}
+
+[data-slot="pigu-code-editor"] .cm-searchMatch {
+  background: color-mix(in srgb, #f59e0b 28%, transparent);
+  border-radius: 2px;
+}
+
+[data-slot="pigu-code-editor"] .cm-searchMatch-selected {
+  background: color-mix(in srgb, #f59e0b 52%, transparent);
+}
+
+[data-slot="pigu-code-editor"] .cm-foldPlaceholder {
+  background: var(--v2-overlay-simple-overlay-hover);
+  border: 1px solid var(--v2-border-border-muted);
+  color: var(--v2-text-text-muted);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+/* Syntax tokens adapt cleanly across Pigu light and dark themes. */
+[data-slot="pigu-code-editor"] .tok-keyword,
+[data-slot="pigu-code-editor"] .tok-modifier,
+[data-slot="pigu-code-editor"] .tok-operatorKeyword {
+  color: light-dark(#9333ea, #c084fc);
+}
+
+[data-slot="pigu-code-editor"] .tok-string,
+[data-slot="pigu-code-editor"] .tok-string2,
+[data-slot="pigu-code-editor"] .tok-attributeValue {
+  color: light-dark(#15803d, #86efac);
+}
+
+[data-slot="pigu-code-editor"] .tok-number,
+[data-slot="pigu-code-editor"] .tok-bool,
+[data-slot="pigu-code-editor"] .tok-atom,
+[data-slot="pigu-code-editor"] .tok-literal {
+  color: light-dark(#c2410c, #fdba74);
+}
+
+[data-slot="pigu-code-editor"] .tok-comment,
+[data-slot="pigu-code-editor"] .tok-lineComment,
+[data-slot="pigu-code-editor"] .tok-blockComment {
+  color: var(--v2-text-text-faint);
+  font-style: italic;
+}
+
+[data-slot="pigu-code-editor"] .tok-function,
+[data-slot="pigu-code-editor"] .tok-methodName,
+[data-slot="pigu-code-editor"] .tok-macroName {
+  color: light-dark(#1d4ed8, #93c5fd);
+}
+
+[data-slot="pigu-code-editor"] .tok-typeName,
+[data-slot="pigu-code-editor"] .tok-className,
+[data-slot="pigu-code-editor"] .tok-namespace,
+[data-slot="pigu-code-editor"] .tok-tagName {
+  color: light-dark(#0f766e, #5eead4);
+}
+
+[data-slot="pigu-code-editor"] .tok-propertyName,
+[data-slot="pigu-code-editor"] .tok-attributeName {
+  color: light-dark(#0369a1, #7dd3fc);
+}
+
+[data-slot="pigu-code-editor"] .tok-operator,
+[data-slot="pigu-code-editor"] .tok-punctuation {
+  color: var(--v2-text-text-muted);
+}
+
+[data-slot="pigu-code-editor"] .tok-heading {
+  font-weight: 600;
+  color: var(--v2-text-text-base);
+}
+
+[data-slot="pigu-code-editor"] .tok-invalid {
+  color: var(--v2-state-fg-danger, #ef4444);
+  text-decoration: underline wavy;
+}
+
+/* File code view toolbar & conflict banner */
+[data-slot="file-code-toolbar"] {
+  container-type: inline-size;
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding-inline: 14px 10px;
+  overflow: hidden;
+  border-bottom: 0.5px solid var(--v2-border-border-muted);
+  background: var(--v2-background-bg-layer-01, var(--v2-background-bg-base));
+}
+
+[data-slot="file-code-cursor"] {
+  display: none;
+}
+
+@container (min-width: 520px) {
+  [data-slot="file-code-cursor"] {
+    display: inline;
+  }
+}
+
+[data-slot="file-code-conflict-banner"] {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 0.5px solid var(--v2-border-border-muted);
+  background: color-mix(in srgb, #f59e0b 12%, var(--v2-background-bg-base));
+  font-size: 12px;
+  color: var(--v2-text-text-base);
+}

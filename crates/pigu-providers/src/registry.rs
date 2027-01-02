@@ -12,6 +12,7 @@ use pigu_schema::provider::{
     ModelCapabilities, ModelCost, ModelInfo, ModelLimit, ModelRef, ProviderInfo, ProviderModality,
     ProviderProtocol,
 };
+use pigu_schema::sdk::SdkProviderConfigInput;
 use pigu_schema::session::ExternalSourceApp;
 use pigu_schema::voice::VoiceModelInfo;
 use serde_json::Value;
@@ -29,7 +30,8 @@ use crate::native_cli::{NativeCliProvider, apply_cli_runtime_env, discover_nativ
 use crate::openai_chat::OpenAiChatProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
 use crate::proxy::{
-    build_direct_llm_client, build_proxy_aware_llm_client, detect_system_http_proxy,
+    build_direct_llm_client, build_explicit_proxy_llm_client, build_proxy_aware_llm_client,
+    detect_system_http_proxy,
 };
 use crate::types::LlmProvider;
 
@@ -71,6 +73,7 @@ pub struct ProviderRegistry {
 struct RegistryState {
     providers: BTreeMap<String, ProviderInfo>,
     cloud_endpoints: BTreeMap<String, CloudEndpointConfig>,
+    proxy_clients: BTreeMap<String, reqwest::Client>,
     native_binaries: BTreeMap<String, (ExternalSourceApp, PathBuf)>,
     default_model: Option<ModelRef>,
     overrides: BTreeMap<String, Arc<dyn LlmProvider>>,
@@ -92,6 +95,7 @@ impl ProviderRegistry {
             inner: Arc::new(RwLock::new(RegistryState {
                 providers: BTreeMap::new(),
                 cloud_endpoints: BTreeMap::new(),
+                proxy_clients: BTreeMap::new(),
                 native_binaries: BTreeMap::new(),
                 default_model: None,
                 overrides: BTreeMap::new(),
@@ -128,7 +132,8 @@ impl ProviderRegistry {
         self.reload_with_credentials(home_dir, config_dir, &[]);
     }
 
-    /// Hot-reloads all providers from disk/env/DB credentials while preserving registered overrides.
+    /// Hot-reloads all providers from disk/env/DB credentials while preserving registered overrides
+    /// and runtime SDK-configured providers (`source == "sdk"`).
     pub fn reload_with_credentials(
         &self,
         home_dir: &Path,
@@ -143,7 +148,25 @@ impl ProviderRegistry {
                     next.providers.insert(pid.clone(), info.clone());
                 }
             }
-            if next.default_model.is_none() {
+            for (pid, info) in &guard.providers {
+                if info.source == "sdk" {
+                    next.providers.insert(pid.clone(), info.clone());
+                    if let Some(ep) = guard.cloud_endpoints.get(pid) {
+                        next.cloud_endpoints.insert(pid.clone(), ep.clone());
+                    }
+                    if let Some(client) = guard.proxy_clients.get(pid) {
+                        next.proxy_clients.insert(pid.clone(), client.clone());
+                    }
+                }
+            }
+            if let Some(ref prev_default) = guard.default_model
+                && next
+                    .providers
+                    .get(&prev_default.provider_id)
+                    .is_some_and(|p| p.source == "sdk")
+            {
+                next.default_model = Some(prev_default.clone());
+            } else if next.default_model.is_none() {
                 next.default_model = pick_default_model(&next.providers);
             }
             *guard = next;
@@ -169,6 +192,223 @@ impl ProviderRegistry {
         }
     }
 
+    /// Programmatically registers or updates a cloud LLM provider at runtime (used by SDK
+    /// `POST /api/sdk/provider` and `provider.configure` RPC) without requiring disk edits.
+    pub fn configure_cloud_provider(
+        &self,
+        input: &SdkProviderConfigInput,
+        config_dir: &Path,
+    ) -> ProviderResult<ProviderInfo> {
+        let pid = input.id.trim().to_owned();
+        if pid.is_empty()
+            || !pid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(ProviderError::NotConfigured {
+                provider_id: pid.clone(),
+                reason: format!("invalid provider ID `{pid}`: must match [a-zA-Z0-9._-]+"),
+            });
+        }
+        let raw_base = input
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| default_base_url_for_provider_id(&pid))
+            .ok_or_else(|| ProviderError::NotConfigured {
+                provider_id: pid.clone(),
+                reason: format!("missing `baseUrl` for custom provider `{pid}`"),
+            })?;
+        let base_url = normalize_base_url(&raw_base);
+        let inferred_protocol = input
+            .protocol
+            .unwrap_or_else(|| infer_protocol_for_provider(&pid, &base_url));
+        let display_name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| derive_provider_name(&base_url), ToOwned::to_owned);
+
+        let custom_client = match input
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(proxy_url) => Some(build_explicit_proxy_llm_client(proxy_url).map_err(
+                |reason| ProviderError::NotConfigured {
+                    provider_id: pid.clone(),
+                    reason,
+                },
+            )?),
+            None => None,
+        };
+
+        let protocol_overrides = read_protocol_overrides(config_dir);
+        let modality_overrides = read_multimodal_overrides(config_dir);
+        let mut model_ids: Vec<(String, String)> = input
+            .models
+            .iter()
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.to_owned(), m.to_owned()))
+            .collect();
+        if let Some(def_id) = input
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            && !model_ids.iter().any(|(id, _)| id == def_id)
+        {
+            model_ids.insert(0, (def_id.to_owned(), def_id.to_owned()));
+        }
+        if model_ids.is_empty() {
+            for item in fallback_models_for_endpoint(&base_url) {
+                model_ids.push((item.id, item.name));
+            }
+        }
+        if model_ids.is_empty() {
+            let fallback_id = match inferred_protocol {
+                ProviderProtocol::Anthropic => "claude-sonnet-4-6",
+                ProviderProtocol::Gemini => "gemini-2.5-pro",
+                ProviderProtocol::OpenAiResponses | ProviderProtocol::OpenAiChat => "gpt-4o",
+                ProviderProtocol::NativeCli => "default",
+            };
+            model_ids.push((fallback_id.to_owned(), fallback_id.to_owned()));
+        }
+
+        let mut models = BTreeMap::new();
+        for (mid, mname) in &model_ids {
+            models.insert(
+                mid.clone(),
+                build_cloud_model_info(CloudModelBuildParams {
+                    provider_id: &pid,
+                    model_id: mid,
+                    name: mname,
+                    provider_base_url: &base_url,
+                    explicit_protocol: input.protocol,
+                    explicit_base_url: None,
+                    explicit_context: None,
+                    explicit_output: None,
+                    explicit_variants: Vec::new(),
+                    explicit_cost: None,
+                    protocol_overrides: &protocol_overrides,
+                    modality_overrides: &modality_overrides,
+                }),
+            );
+        }
+
+        let info = ProviderInfo {
+            id: pid.clone(),
+            name: display_name,
+            source: "sdk".to_owned(),
+            env: Vec::new(),
+            base_url: Some(base_url.clone()),
+            available: true,
+            binary_path: None,
+            models,
+        };
+        let endpoint = CloudEndpointConfig {
+            provider_id: pid.clone(),
+            base_url,
+            api_key: input.api_key.clone(),
+            default_protocol: Some(inferred_protocol),
+            headers: BTreeMap::new(),
+        };
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| ProviderError::NotConfigured {
+                provider_id: pid.clone(),
+                reason: "provider registry lock poisoned".to_owned(),
+            })?;
+        guard.overrides.remove(&pid);
+        guard.cloud_endpoints.insert(pid.clone(), endpoint);
+        if let Some(client) = custom_client {
+            guard.proxy_clients.insert(pid.clone(), client);
+        } else {
+            guard.proxy_clients.remove(&pid);
+        }
+        guard.providers.insert(pid.clone(), info.clone());
+        if let Some(def_mid) = input
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            guard.default_model = Some(ModelRef {
+                id: def_mid.to_owned(),
+                provider_id: pid,
+                variant: None,
+            });
+        } else if guard.default_model.is_none()
+            && let Some((first_mid, _)) = model_ids.first()
+        {
+            guard.default_model = Some(ModelRef {
+                id: first_mid.clone(),
+                provider_id: pid,
+                variant: None,
+            });
+        }
+        Ok(info)
+    }
+
+    /// Removes a configured provider from the in-memory registry. Returns `true` if removed.
+    #[must_use]
+    pub fn remove_provider(&self, provider_id: &str) -> bool {
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
+        };
+        let removed_provider = guard.providers.remove(provider_id).is_some();
+        let removed_ep = guard.cloud_endpoints.remove(provider_id).is_some();
+        let removed_override = guard.overrides.remove(provider_id).is_some();
+        guard.proxy_clients.remove(provider_id);
+        if guard
+            .default_model
+            .as_ref()
+            .is_some_and(|m| m.provider_id == provider_id)
+        {
+            guard.default_model = pick_default_model(&guard.providers);
+        }
+        removed_provider || removed_ep || removed_override
+    }
+}
+
+fn default_base_url_for_provider_id(pid: &str) -> Option<String> {
+    match pid.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("https://api.openai.com/v1".to_owned()),
+        "anthropic" => Some("https://api.anthropic.com/v1".to_owned()),
+        "gemini" | "google" => Some("https://generativelanguage.googleapis.com/v1beta".to_owned()),
+        "deepseek" => Some("https://api.deepseek.com/v1".to_owned()),
+        "pigutoken" => Some("https://api.pigutoken.com/v1".to_owned()),
+        "openrouter" => Some("https://openrouter.ai/api/v1".to_owned()),
+        "xai" | "grok" => Some("https://api.x.ai/v1".to_owned()),
+        "groq" => Some("https://api.groq.com/openai/v1".to_owned()),
+        "ollama" => Some("http://127.0.0.1:11434/v1".to_owned()),
+        _ => None,
+    }
+}
+
+fn infer_protocol_for_provider(pid: &str, base_url: &str) -> ProviderProtocol {
+    let id_lower = pid.trim().to_ascii_lowercase();
+    let url_lower = base_url.trim().to_ascii_lowercase();
+    if id_lower == "anthropic" || url_lower.contains("api.anthropic.com") {
+        ProviderProtocol::Anthropic
+    } else if id_lower == "gemini"
+        || id_lower == "google"
+        || url_lower.contains("generativelanguage.googleapis.com")
+    {
+        ProviderProtocol::Gemini
+    } else {
+        ProviderProtocol::OpenAiChat
+    }
+}
+
+impl ProviderRegistry {
     /// Returns a snapshot list of all known providers.
     #[must_use]
     pub fn list_providers(&self) -> Vec<ProviderInfo> {
@@ -430,27 +670,33 @@ impl ProviderRegistry {
                     ToOwned::to_owned,
                 );
 
+            let http_client = guard
+                .proxy_clients
+                .get(&model_ref.provider_id)
+                .cloned()
+                .unwrap_or_else(|| self.client.clone());
+
             let runner: Arc<dyn LlmProvider> = match model_protocol {
                 ProviderProtocol::Anthropic => Arc::new(AnthropicProvider::new(
                     endpoint.provider_id.clone(),
                     effective_base_url,
                     endpoint.api_key.clone(),
                     endpoint.headers.clone(),
-                    self.client.clone(),
+                    http_client,
                 )),
                 ProviderProtocol::Gemini => Arc::new(GeminiProvider::new(
                     endpoint.provider_id.clone(),
                     effective_base_url,
                     endpoint.api_key.clone(),
                     endpoint.headers.clone(),
-                    self.client.clone(),
+                    http_client,
                 )),
                 ProviderProtocol::OpenAiResponses => Arc::new(OpenAiResponsesProvider::new(
                     endpoint.provider_id.clone(),
                     effective_base_url,
                     endpoint.api_key.clone(),
                     endpoint.headers.clone(),
-                    self.client.clone(),
+                    http_client,
                 )),
                 ProviderProtocol::OpenAiChat | ProviderProtocol::NativeCli => {
                     Arc::new(OpenAiChatProvider::new(
@@ -458,7 +704,7 @@ impl ProviderRegistry {
                         effective_base_url,
                         endpoint.api_key.clone(),
                         endpoint.headers.clone(),
-                        self.client.clone(),
+                        http_client,
                     ))
                 }
             };
@@ -794,6 +1040,7 @@ fn build_registry_state(
     let mut state = RegistryState {
         providers: BTreeMap::new(),
         cloud_endpoints: BTreeMap::new(),
+        proxy_clients: BTreeMap::new(),
         native_binaries: BTreeMap::new(),
         default_model: None,
         overrides: BTreeMap::new(),
@@ -2987,23 +3234,7 @@ fn discover_local_cli_submodels(
 fn resolve_native_alias_engine(
     model_ref: &ModelRef,
 ) -> Option<pigu_schema::session::ExternalSourceApp> {
-    if let Some(rest) = model_ref
-        .provider_id
-        .strip_prefix("local:")
-        .or_else(|| model_ref.provider_id.strip_prefix("local/"))
-        && let Some(engine) = pigu_schema::session::ExternalSourceApp::from_slug(rest)
-    {
-        return Some(engine);
-    }
-    if model_ref.provider_id == "local"
-        || model_ref.provider_id == "native-cli"
-        || model_ref.provider_id.starts_with("local:")
-        || model_ref.provider_id.starts_with("local/")
-    {
-        let slug = model_ref.id.split('/').next().map_or("", str::trim);
-        return pigu_schema::session::ExternalSourceApp::from_slug(slug);
-    }
-    pigu_schema::session::ExternalSourceApp::from_slug(&model_ref.provider_id)
+    pigu_schema::session::ExternalSourceApp::from_model_ref(&model_ref.provider_id, &model_ref.id)
 }
 
 /// Runs `agy models` (with a 10s timeout) to refresh `~/.gemini/antigravity/pigu-models-cache.json`.

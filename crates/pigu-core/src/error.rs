@@ -40,6 +40,9 @@ pub enum CoreError {
     /// Unknown form ID.
     #[error("form not found: {0}")]
     FormNotFound(String),
+    /// Form was already answered or cancelled.
+    #[error("form already settled: {0}")]
+    FormAlreadySettled(String),
     /// Unknown SDK callback tool name.
     #[error("sdk tool not found: {0}")]
     SdkToolNotFound(String),

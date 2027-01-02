@@ -14,6 +14,7 @@ import type {
   PiguClientOptions,
   PiguStreamEvent,
   ProviderInfo,
+  SdkProviderConfigInput,
   SdkToolCallReply,
   SdkToolCallRequest,
   SdkToolHandler,
@@ -26,6 +27,7 @@ import type {
   SessionPromptInput,
   SessionUpdateInput,
   StreamToolRecord,
+  TurnUsage,
 } from "./types.js"
 import { isJsonObject, PiguApiError } from "./types.js"
 
@@ -49,6 +51,26 @@ export interface PiguClient {
   readonly providers: {
     list(): Promise<ReadonlyArray<ProviderInfo>>
     get(providerID: string): Promise<ProviderInfo>
+    configure(input: SdkProviderConfigInput): Promise<ProviderInfo>
+    remove(providerID: string): Promise<void>
+  }
+  readonly config: {
+    get(): Promise<JsonValue>
+    update(patch: JsonObject): Promise<void>
+  }
+  readonly credentials: {
+    list(): Promise<ReadonlyArray<JsonObject>>
+    create(input: {
+      readonly id?: string
+      readonly integrationID: string
+      readonly label?: string
+      readonly value: JsonObject
+    }): Promise<JsonObject>
+    connectKey(
+      integrationID: string,
+      input: { readonly key: string; readonly label?: string; readonly metadata?: JsonObject },
+    ): Promise<void>
+    remove(credentialID: string): Promise<void>
   }
   readonly models: {
     list(types?: ReadonlyArray<string>): Promise<ReadonlyArray<ModelInfo>>
@@ -75,6 +97,8 @@ export interface PiguClient {
     get(sessionID: string): Promise<SessionInfo>
     list(options?: {
       readonly project?: string
+      readonly namespace?: string
+      readonly directory?: string
       readonly roots?: boolean
       readonly search?: string
       readonly archived?: boolean
@@ -161,6 +185,7 @@ export interface PiguClient {
       readonly scope?: "global" | "project"
       readonly directory?: string
       readonly includeAllProjects?: boolean
+      readonly namespace?: string
     }): Promise<JsonObject>
     upsert(input: {
       readonly id?: string
@@ -174,13 +199,15 @@ export interface PiguClient {
       readonly tags?: ReadonlyArray<string>
       readonly enabled?: boolean
       readonly pinned?: boolean
+      readonly namespace?: string
     }): Promise<JsonObject>
     toggle(input: {
       readonly id: string
       readonly enabled?: boolean
       readonly pinned?: boolean
+      readonly namespace?: string
     }): Promise<JsonObject>
-    remove(id: string): Promise<boolean>
+    remove(id: string, options?: { readonly namespace?: string }): Promise<boolean>
   }
   readonly swarm: {
     rpc(method: string, params?: JsonObject): Promise<JsonValue>
@@ -316,6 +343,8 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
 
     void (async () => {
       let resolved = false
+      let wasConnected = false
+      let backoffMs = 300
       const markReady = () => {
         if (resolved) return
         resolved = true
@@ -329,6 +358,17 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
             signal: controller.signal,
           })) {
             if (event.type === "server.connected") {
+              backoffMs = 300
+              if (wasConnected && registeredTools.size > 0) {
+                for (const entry of registeredTools.values()) {
+                  await requestJson<{ readonly data: SdkToolSpec }>(
+                    "POST",
+                    "/api/sdk/tool",
+                    entry.spec,
+                  ).catch(() => undefined)
+                }
+              }
+              wasConnected = true
               markReady()
               continue
             }
@@ -340,10 +380,14 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
               void handleIncomingPermission(event.data, handledPermissions)
             }
           }
+          if (closed || controller.signal.aborted) break
+          await delay(backoffMs)
+          backoffMs = Math.min(backoffMs * 2, 5_000)
         } catch {
           markReady()
           if (closed || controller.signal.aborted) break
-          await delay(300)
+          await delay(backoffMs)
+          backoffMs = Math.min(backoffMs * 2, 5_000)
         }
       }
       markReady()
@@ -368,7 +412,14 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
     handledCalls.add(callID)
 
     try {
-      const result = await entry.execute(data.input ?? null, {
+      const toolInput = data.input ?? null
+      await options.hooks?.onToolCall?.({
+        sessionID,
+        callID,
+        name,
+        input: toolInput,
+      })
+      const result = await entry.execute(toolInput, {
         callID,
         sessionID,
         name,
@@ -415,11 +466,21 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
     }
   }
 
+  async function preparePromptPayload(
+    sessionID: string,
+    input: string | SessionPromptInput,
+  ): Promise<SessionPromptInput> {
+    const initial: SessionPromptInput = typeof input === "string" ? { text: input } : input
+    const hooked = await options.hooks?.beforePrompt?.({ sessionID, input: initial })
+    return hooked ?? initial
+  }
+
   async function* streamSession(
     sessionID: string,
     input: string | SessionPromptInput,
     streamOptions?: { readonly signal?: AbortSignal },
   ): AsyncGenerator<PiguStreamEvent, void, void> {
+    const payload = await preparePromptPayload(sessionID, input)
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     streamOptions?.signal?.addEventListener("abort", onAbort, { once: true })
@@ -430,7 +491,6 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
       const first = await iterator.next()
       if (first.done) return
 
-      const payload: SessionPromptInput = typeof input === "string" ? { text: input } : input
       await requestJson<{ readonly data: { readonly id: string } }>(
         "POST",
         `/api/session/${encodeURIComponent(sessionID)}/prompt`,
@@ -466,6 +526,7 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
     let reasoning = ""
     let outcome: "succeeded" | "failed" | "interrupted" = "succeeded"
     let error: string | undefined
+    let usage: TurnUsage = emptyTurnUsage()
     const toolsByCall = new Map<string, StreamToolRecord>()
     const anonymousTools: StreamToolRecord[] = []
 
@@ -478,6 +539,10 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         reasoning += item.delta
         continue
       }
+      if (item.type === "usage") {
+        usage = addTurnUsage(usage, item.usage)
+        continue
+      }
       if (item.type === "tool_called") {
         const record: StreamToolRecord = { callID: item.callID, name: item.name, input: item.input }
         if (item.callID) toolsByCall.set(item.callID, record)
@@ -488,7 +553,7 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         const existing = item.callID ? toolsByCall.get(item.callID) : undefined
         const updated: StreamToolRecord = {
           callID: item.callID,
-          name: item.name,
+          name: item.name || existing?.name || "",
           input: existing?.input,
           output: item.output,
         }
@@ -500,7 +565,7 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         const existing = item.callID ? toolsByCall.get(item.callID) : undefined
         const updated: StreamToolRecord = {
           callID: item.callID,
-          name: item.name,
+          name: item.name || existing?.name || "",
           input: existing?.input,
           error: item.error,
         }
@@ -508,24 +573,34 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         else anonymousTools.push(updated)
         continue
       }
+      if (item.type === "completed") {
+        if (item.usage && item.usage.total > 0) usage = item.usage
+        continue
+      }
       if (item.type === "failed") {
         outcome = "failed"
         error = item.message
+        if (item.usage && item.usage.total > 0) usage = item.usage
         continue
       }
       if (item.type === "interrupted") {
         outcome = "interrupted"
+        if (item.usage && item.usage.total > 0) usage = item.usage
       }
     }
 
-    return {
+    const result: PiguAskResult = {
       sessionID,
       text,
       reasoning,
       toolCalls: [...toolsByCall.values(), ...anonymousTools],
+      usage,
+      json: tryParseStructuredJson(text),
       outcome,
       error,
     }
+    await options.hooks?.afterTurn?.(result)
+    return result
   }
 
   async function close(): Promise<void> {
@@ -561,6 +636,28 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
             `/api/provider/${encodeURIComponent(providerID)}`,
           )
         ).data,
+      configure: async (input) =>
+        (await requestJson<{ readonly data: ProviderInfo }>("POST", "/api/sdk/provider", input)).data,
+      remove: (providerID) =>
+        requestJson<void>("DELETE", `/api/sdk/provider/${encodeURIComponent(providerID)}`),
+    },
+    config: {
+      get: () => requestJson<JsonValue>("GET", "/api/config"),
+      update: (patch) => requestJson<void>("PATCH", "/api/experimental/config", patch),
+    },
+    credentials: {
+      list: async () =>
+        (await requestJson<{ readonly data: ReadonlyArray<JsonObject> }>("GET", "/api/credential")).data,
+      create: async (input) =>
+        (await requestJson<{ readonly data: JsonObject }>("POST", "/api/credential", input)).data,
+      connectKey: (integrationID, input) =>
+        requestJson<void>(
+          "POST",
+          `/api/integration/${encodeURIComponent(integrationID)}/connect/key`,
+          input,
+        ),
+      remove: (credentialID) =>
+        requestJson<void>("DELETE", `/api/credential/${encodeURIComponent(credentialID)}`),
     },
     models: {
       list: async (types) => {
@@ -646,6 +743,11 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         const payload = {
           id: input?.id,
           parentID: input?.parentID,
+          namespace: input?.namespace,
+          toolProfile: input?.toolProfile,
+          allowedTools: input?.allowedTools,
+          disabledTools: input?.disabledTools,
+          responseFormat: input?.responseFormat,
           location,
           title: input?.title,
           agent: input?.agent,
@@ -666,6 +768,8 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
       list: async (listOptions) => {
         const params = new URLSearchParams()
         if (listOptions?.project) params.set("project", listOptions.project)
+        if (listOptions?.namespace) params.set("namespace", listOptions.namespace)
+        if (listOptions?.directory) params.set("directory", listOptions.directory)
         if (listOptions?.roots) params.set("roots", "true")
         if (listOptions?.search) params.set("search", listOptions.search)
         if (listOptions?.archived) params.set("archived", "true")
@@ -693,7 +797,7 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         return (await requestJson<{ readonly data: ReadonlyArray<SessionMessage> }>("GET", path)).data
       },
       prompt: async (sessionID, input) => {
-        const payload: SessionPromptInput = typeof input === "string" ? { text: input } : input
+        const payload = await preparePromptPayload(sessionID, input)
         const res = await requestJson<{ readonly data: { readonly id: string } }>(
           "POST",
           `/api/session/${encodeURIComponent(sessionID)}/prompt`,
@@ -930,11 +1034,11 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
         )
         return res.output ?? {}
       },
-      remove: async (id) => {
+      remove: async (id, removeOptions) => {
         const res = await requestJson<{ readonly output?: boolean }>(
           "POST",
           "/api/rpc/pigu.memory/remove",
-          { input: { id } },
+          { input: removeOptions?.namespace ? { id, namespace: removeOptions.namespace } : { id } },
         )
         return Boolean(res.output)
       },
@@ -1055,6 +1159,58 @@ export function createPiguClient(options: PiguClientOptions): PiguClient {
   }
 }
 
+export function emptyTurnUsage(): TurnUsage {
+  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0 }
+}
+
+export function addTurnUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
+  return {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    reasoning: a.reasoning + b.reasoning,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    total: a.total + b.total,
+    cost: a.cost + b.cost,
+  }
+}
+
+export function extractTurnUsage(data: JsonObject): TurnUsage | undefined {
+  const tokens = data.tokens
+  if (!isJsonObject(tokens)) return undefined
+  const input = typeof tokens.input === "number" ? tokens.input : 0
+  const output = typeof tokens.output === "number" ? tokens.output : 0
+  const reasoning = typeof tokens.reasoning === "number" ? tokens.reasoning : 0
+  const cache = isJsonObject(tokens.cache) ? tokens.cache : undefined
+  const cacheRead = cache && typeof cache.read === "number" ? cache.read : 0
+  const cacheWrite = cache && typeof cache.write === "number" ? cache.write : 0
+  const cost = typeof data.cost === "number" ? data.cost : 0
+  return {
+    input,
+    output,
+    reasoning,
+    cacheRead,
+    cacheWrite,
+    total: input + output + reasoning + cacheRead + cacheWrite,
+    cost,
+  }
+}
+
+export function tryParseStructuredJson(text: string): JsonValue | undefined {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const candidate =
+    trimmed.startsWith("```") && trimmed.endsWith("```")
+      ? trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
+      : trimmed
+  if (!candidate.startsWith("{") && !candidate.startsWith("[")) return undefined
+  try {
+    return JSON.parse(candidate) as JsonValue
+  } catch {
+    return undefined
+  }
+}
+
 export function mapServerEventToStreamEvent(
   sessionID: string,
   event: ServerEvent,
@@ -1068,24 +1224,42 @@ export function mapServerEventToStreamEvent(
     return { type: "reasoning", delta, event }
   }
   if (event.type === "session.tool.called") {
+    const callID =
+      typeof event.data.callID === "string"
+        ? event.data.callID
+        : typeof event.data.id === "string"
+          ? event.data.id
+          : undefined
     return {
       type: "tool_called",
       name: typeof event.data.name === "string" ? event.data.name : "",
-      callID: typeof event.data.callID === "string" ? event.data.callID : undefined,
+      callID,
       input: event.data.input,
       event,
     }
   }
   if (event.type === "session.tool.success") {
+    const callID =
+      typeof event.data.callID === "string"
+        ? event.data.callID
+        : typeof event.data.id === "string"
+          ? event.data.id
+          : undefined
     return {
       type: "tool_success",
       name: typeof event.data.name === "string" ? event.data.name : "",
-      callID: typeof event.data.callID === "string" ? event.data.callID : undefined,
-      output: event.data.output,
+      callID,
+      output: event.data.output ?? event.data.content,
       event,
     }
   }
   if (event.type === "session.tool.failed") {
+    const callID =
+      typeof event.data.callID === "string"
+        ? event.data.callID
+        : typeof event.data.id === "string"
+          ? event.data.id
+          : undefined
     const errObj = event.data.error
     const errMsg =
       typeof errObj === "string"
@@ -1096,10 +1270,15 @@ export function mapServerEventToStreamEvent(
     return {
       type: "tool_failed",
       name: typeof event.data.name === "string" ? event.data.name : "",
-      callID: typeof event.data.callID === "string" ? event.data.callID : undefined,
+      callID,
       error: errMsg,
       event,
     }
+  }
+  if (event.type === "session.step.ended") {
+    const usage = extractTurnUsage(event.data)
+    if (usage) return { type: "usage", usage, event }
+    return { type: "event", event }
   }
   if (event.type === "permission.asked") {
     return {
@@ -1109,7 +1288,7 @@ export function mapServerEventToStreamEvent(
     }
   }
   if (event.type === "session.execution.succeeded") {
-    return { type: "completed", sessionID, event }
+    return { type: "completed", sessionID, usage: extractTurnUsage(event.data), event }
   }
   if (event.type === "session.execution.failed") {
     const errObj = event.data.error
@@ -1117,10 +1296,10 @@ export function mapServerEventToStreamEvent(
       isJsonObject(errObj) && typeof errObj.message === "string"
         ? errObj.message
         : "Session execution failed"
-    return { type: "failed", sessionID, message, event }
+    return { type: "failed", sessionID, message, usage: extractTurnUsage(event.data), event }
   }
   if (event.type === "session.execution.interrupted") {
-    return { type: "interrupted", sessionID, event }
+    return { type: "interrupted", sessionID, usage: extractTurnUsage(event.data), event }
   }
   return { type: "event", event }
 }

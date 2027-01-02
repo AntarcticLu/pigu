@@ -20,6 +20,33 @@ export interface WriteInput {
   readonly data: Uint8Array
 }
 
+export interface MkdirInput {
+  /** Relative path strictly inside the location directory. */
+  readonly path: string
+}
+
+export interface RemoveInput {
+  /** Relative path strictly inside the location directory. */
+  readonly path: string
+}
+
+export interface RenameInput {
+  /** Existing relative path strictly inside the location directory. */
+  readonly from: string
+  /** Target relative path strictly inside the location directory. */
+  readonly to: string
+}
+
+export class InvalidPathError extends Schema.TaggedError<InvalidPathError>()("FileSystem.InvalidPathError", {
+  message: Schema.String,
+  field: Schema.optional(Schema.String),
+}) {}
+
+export class ConflictError extends Schema.TaggedError<ConflictError>()("FileSystem.ConflictError", {
+  message: Schema.String,
+  resource: Schema.optional(Schema.String),
+}) {}
+
 export class NotFoundError extends Schema.TaggedError<NotFoundError>()("FileSystem.NotFoundError", {
   path: RelativePath,
 }) {}
@@ -101,6 +128,12 @@ export interface Interface {
   readonly find: (input: FindInput) => Effect.Effect<Entry[]>
   /** Writes a file at an absolute path or one relative to the location; not confined to it. */
   readonly write: (input: WriteInput) => Effect.Effect<Write>
+  /** Creates a directory (and missing parents) strictly inside the location. */
+  readonly mkdir: (input: MkdirInput) => Effect.Effect<Write, InvalidPathError>
+  /** Removes a file, symlink, or directory recursively strictly inside the location. */
+  readonly remove: (input: RemoveInput) => Effect.Effect<Write, InvalidPathError | NotFoundError>
+  /** Renames or moves an entry strictly inside the location. */
+  readonly rename: (input: RenameInput) => Effect.Effect<Write, InvalidPathError | NotFoundError | ConflictError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/FileSystem") {}
@@ -204,6 +237,69 @@ const baseLayer = Layer.effect(
         const target = path.resolve(location.directory, input.path)
         yield* fs.writeWithDirs(target, input.data).pipe(Effect.orDie)
         return Write.make({ path: AbsolutePath.make(target) })
+      }),
+      mkdir: Effect.fn("FileSystem.mkdir")(function* (input) {
+        const trimmed = input.path.trim()
+        if (!trimmed || trimmed.includes("\u0000"))
+          return yield* Effect.fail(new InvalidPathError({ message: "Invalid directory path", field: "path" }))
+        const target = path.resolve(location.directory, trimmed)
+        if (!FSUtil.contains(location.directory, target) || target === path.resolve(location.directory))
+          return yield* Effect.fail(
+            new InvalidPathError({ message: "Directory path must stay within the location root", field: "path" }),
+          )
+        yield* fs.ensureDir(target).pipe(Effect.orDie)
+        return Write.make({ path: AbsolutePath.make(target) })
+      }),
+      remove: Effect.fn("FileSystem.remove")(function* (input) {
+        const trimmed = input.path.trim()
+        if (!trimmed || trimmed.includes("\u0000"))
+          return yield* Effect.fail(new InvalidPathError({ message: "Invalid path", field: "path" }))
+        const target = path.resolve(location.directory, trimmed)
+        if (!FSUtil.contains(location.directory, target) || target === path.resolve(location.directory))
+          return yield* Effect.fail(
+            new InvalidPathError({ message: "Cannot remove the location root or a path outside it", field: "path" }),
+          )
+        const exists = yield* fs.existsSafe(target)
+        if (!exists) return yield* Effect.fail(new NotFoundError({ path: RelativePath.make(trimmed) }))
+        yield* fs.remove(target, { recursive: true }).pipe(Effect.orDie)
+        return Write.make({ path: AbsolutePath.make(target) })
+      }),
+      rename: Effect.fn("FileSystem.rename")(function* (input) {
+        const from = input.from.trim()
+        const to = input.to.trim()
+        if (!from || from.includes("\u0000"))
+          return yield* Effect.fail(new InvalidPathError({ message: "Invalid source path", field: "from" }))
+        if (!to || to.includes("\u0000"))
+          return yield* Effect.fail(new InvalidPathError({ message: "Invalid destination path", field: "to" }))
+        const rootDir = path.resolve(location.directory)
+        const fromTarget = path.resolve(location.directory, from)
+        const toTarget = path.resolve(location.directory, to)
+        if (!FSUtil.contains(rootDir, fromTarget) || fromTarget === rootDir)
+          return yield* Effect.fail(
+            new InvalidPathError({ message: "Cannot rename the location root or a path outside it", field: "from" }),
+          )
+        if (!FSUtil.contains(rootDir, toTarget) || toTarget === rootDir)
+          return yield* Effect.fail(
+            new InvalidPathError({ message: "Destination path must stay within the location root", field: "to" }),
+          )
+        const fromExists = yield* fs.existsSafe(fromTarget)
+        if (!fromExists) return yield* Effect.fail(new NotFoundError({ path: RelativePath.make(from) }))
+        if (fromTarget === toTarget) return Write.make({ path: AbsolutePath.make(toTarget) })
+        if (FSUtil.contains(fromTarget, toTarget))
+          return yield* Effect.fail(
+            new InvalidPathError({ message: "Cannot move a directory into itself", field: "to" }),
+          )
+        const caseOnlySameDir =
+          path.dirname(fromTarget) === path.dirname(toTarget) &&
+          path.basename(fromTarget).toLowerCase() === path.basename(toTarget).toLowerCase() &&
+          path.basename(fromTarget) !== path.basename(toTarget)
+        if (!caseOnlySameDir && (yield* fs.existsSafe(toTarget)))
+          return yield* Effect.fail(
+            new ConflictError({ message: `Destination already exists: ${to}`, resource: to }),
+          )
+        yield* fs.ensureDir(path.dirname(toTarget)).pipe(Effect.orDie)
+        yield* fs.rename(fromTarget, toTarget).pipe(Effect.orDie)
+        return Write.make({ path: AbsolutePath.make(toTarget) })
       }),
     })
   }),

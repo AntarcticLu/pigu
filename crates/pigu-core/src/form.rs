@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use pigu_db::PiguDb;
 use pigu_schema::event::event_types;
 use pigu_schema::form::{FormCreateInput, FormField, FormInfo, FormStatus};
 use pigu_tools::{FormPrompter, ToolError, ToolResult};
@@ -16,6 +15,7 @@ use uuid::Uuid;
 
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
+use crate::store::SessionStore;
 
 struct ManagedForm {
     info: FormInfo,
@@ -27,17 +27,17 @@ struct ManagedForm {
 /// and REST form endpoints.
 #[derive(Clone)]
 pub struct FormBroker {
-    db: PiguDb,
+    store: Arc<dyn SessionStore>,
     bus: EventBus,
     forms: Arc<Mutex<BTreeMap<String, ManagedForm>>>,
 }
 
 impl FormBroker {
-    /// Creates a new form broker backed by `db` and `bus`.
+    /// Creates a new form broker backed by `store` and `bus`.
     #[must_use]
-    pub fn new(db: PiguDb, bus: EventBus) -> Self {
+    pub fn new(store: Arc<dyn SessionStore>, bus: EventBus) -> Self {
         Self {
-            db,
+            store,
             bus,
             forms: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -118,8 +118,9 @@ impl FormBroker {
     /// Creates a new pending form (`POST /api/session/{id}/form`).
     pub async fn create(&self, session_id: &str, input: FormCreateInput) -> CoreResult<FormInfo> {
         let session = self
-            .db
-            .get_session(session_id)?
+            .store
+            .get_session(session_id)
+            .await?
             .ok_or_else(|| CoreError::SessionNotFound(session_id.to_owned()))?;
         let id = input
             .id
@@ -177,10 +178,7 @@ impl FormBroker {
                 .filter(|f| f.info.session_id == session_id)
                 .ok_or_else(|| CoreError::FormNotFound(form_id.to_owned()))?;
             if entry.info.status != FormStatus::Pending {
-                return Err(CoreError::Conflict {
-                    resource: form_id.to_owned(),
-                    message: format!("form {form_id} is already settled"),
-                });
+                return Err(CoreError::FormAlreadySettled(form_id.to_owned()));
             }
             entry.info.status = FormStatus::Replied;
             entry.info.answers = Some(answers.clone());
@@ -218,10 +216,7 @@ impl FormBroker {
                 .filter(|f| f.info.session_id == session_id)
                 .ok_or_else(|| CoreError::FormNotFound(form_id.to_owned()))?;
             if entry.info.status != FormStatus::Pending {
-                return Err(CoreError::Conflict {
-                    resource: form_id.to_owned(),
-                    message: format!("form {form_id} is already settled"),
-                });
+                return Err(CoreError::FormAlreadySettled(form_id.to_owned()));
             }
             entry.info.status = FormStatus::Cancelled;
             entry.info.settled = Some(now_millis());
@@ -259,8 +254,9 @@ impl FormPrompter for FormBroker {
         cancel: CancellationToken,
     ) -> ToolResult<Value> {
         let directory = self
-            .db
+            .store
             .get_session(session_id)
+            .await
             .ok()
             .flatten()
             .map(|s| s.location.directory);

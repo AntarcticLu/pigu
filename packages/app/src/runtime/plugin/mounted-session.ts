@@ -113,6 +113,10 @@ export function createMountedSession(session: SessionModel) {
     },
     unwatch: file.unwatch,
     exists: file.exists,
+    write: file.write,
+    mkdir: file.mkdir,
+    remove: file.remove,
+    rename: file.rename,
     search: (query, options) =>
       options?.kind === "any" ? file.searchFilesAndDirectories(query, options) : file.searchFiles(query, options),
     selection: {

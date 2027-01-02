@@ -144,6 +144,9 @@ const fileSystemLayer = Layer.succeed(
     list: () => unavailable("FileSystem.list"),
     find: () => unavailable("FileSystem.find"),
     write: () => unavailable("FileSystem.write"),
+    mkdir: () => unavailable("FileSystem.mkdir"),
+    remove: () => unavailable("FileSystem.remove"),
+    rename: () => unavailable("FileSystem.rename"),
   }),
 )
 

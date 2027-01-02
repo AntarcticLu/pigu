@@ -132,7 +132,8 @@ impl SwarmManager {
                     // If user prompted the leader directly via chat composer, mirror the prompt onto
                     // the Swarm board and wake any explicitly `@mentioned` workers.
                     if is_leader
-                        && let Some((msg_time, user_text)) = self.latest_local_user_text(session_id)
+                        && let Some((msg_time, user_text)) =
+                            self.latest_local_user_text(session_id).await
                     {
                         let last_user_board = swarm
                             .messages
@@ -220,7 +221,7 @@ impl SwarmManager {
                     if is_leader
                         && event_type == event_types::SESSION_EXECUTION_SUCCEEDED
                         && let Some((msg_time, reply_text)) =
-                            self.latest_local_assistant_text(session_id)
+                            self.latest_local_assistant_text(session_id).await
                     {
                         let already_posted = swarm.messages.iter().any(|m| {
                             m.from == LEADER_NAME
@@ -325,11 +326,12 @@ impl SwarmManager {
         None
     }
 
-    fn latest_local_user_text(&self, session_id: &str) -> Option<(i64, String)> {
+    async fn latest_local_user_text(&self, session_id: &str) -> Option<(i64, String)> {
         let (messages, _) = self
             .inner
             .engine
             .list_messages(session_id, 10, 0, true)
+            .await
             .ok()?;
         for msg in messages {
             if let SessionMessage::User { text, time, .. } = msg
@@ -341,11 +343,12 @@ impl SwarmManager {
         None
     }
 
-    fn latest_local_assistant_text(&self, session_id: &str) -> Option<(i64, String)> {
+    async fn latest_local_assistant_text(&self, session_id: &str) -> Option<(i64, String)> {
         let (messages, _) = self
             .inner
             .engine
             .list_messages(session_id, 10, 0, true)
+            .await
             .ok()?;
         for msg in messages {
             if let SessionMessage::Assistant { content, time, .. } = msg {
@@ -757,7 +760,11 @@ impl SwarmManager {
                     )
                     .await;
             } else {
-                let _ = self.inner.engine.switch_model(&member.session_id, &mref);
+                let _ = self
+                    .inner
+                    .engine
+                    .switch_model(&member.session_id, &mref)
+                    .await;
             }
         }
         swarm.updated_at = now_millis();
@@ -821,7 +828,11 @@ impl SwarmManager {
                                 merged: None,
                             });
                             if !member.session_id.is_empty() {
-                                let _ = self.inner.engine.move_session(&member.session_id, &wt_dir);
+                                let _ = self
+                                    .inner
+                                    .engine
+                                    .move_session(&member.session_id, &wt_dir)
+                                    .await;
                             }
                         }
                         member.workspace = SwarmWorkspaceMode::Worktree;
@@ -839,7 +850,8 @@ impl SwarmManager {
                                 let _ = self
                                     .inner
                                     .engine
-                                    .move_session(&member.session_id, &swarm.directory);
+                                    .move_session(&member.session_id, &swarm.directory)
+                                    .await;
                             }
                         }
                         member.workspace = SwarmWorkspaceMode::Inherit;
@@ -1045,22 +1057,26 @@ impl SwarmManager {
                 }),
             ));
         }
-        let child = self.inner.engine.create_session(&SessionCreateInput {
-            parent_id: Some(swarm_id.to_owned()),
-            location: Some(LocationRef {
-                directory: local_dir.to_owned(),
-            }),
-            title: Some(format!("team:{name}")),
-            agent: Some("pigu".to_owned()),
-            model: parse_model_ref_str(model_str),
-            permissions: Some(worker_default_permissions()),
-            metadata: Some(json!({
-                SWARM_ROOT_SESSION_METADATA_KEY: swarm_id,
-                SWARM_MEMBER_METADATA_KEY: name,
-                SWARM_ROLE_METADATA_KEY: "worker",
-            })),
-            ..SessionCreateInput::default()
-        })?;
+        let child = self
+            .inner
+            .engine
+            .create_session(&SessionCreateInput {
+                parent_id: Some(swarm_id.to_owned()),
+                location: Some(LocationRef {
+                    directory: local_dir.to_owned(),
+                }),
+                title: Some(format!("team:{name}")),
+                agent: Some("pigu".to_owned()),
+                model: parse_model_ref_str(model_str),
+                permissions: Some(worker_default_permissions()),
+                metadata: Some(json!({
+                    SWARM_ROOT_SESSION_METADATA_KEY: swarm_id,
+                    SWARM_MEMBER_METADATA_KEY: name,
+                    SWARM_ROLE_METADATA_KEY: "worker",
+                })),
+                ..SessionCreateInput::default()
+            })
+            .await?;
         Ok((child.id, None))
     }
 
@@ -1480,7 +1496,7 @@ impl SwarmManager {
                 match admit {
                     Ok(_) => {
                         let _ = self.inner.engine.wait(&member.session_id).await;
-                        Ok(self.collect_local_text(&member.session_id))
+                        Ok(self.collect_local_text(&member.session_id).await)
                     }
                     Err(err) => Err(err.to_string()),
                 }
@@ -1546,8 +1562,13 @@ impl SwarmManager {
         })
     }
 
-    fn collect_local_text(&self, session_id: &str) -> String {
-        let Ok((messages, _)) = self.inner.engine.list_messages(session_id, 20, 0, true) else {
+    async fn collect_local_text(&self, session_id: &str) -> String {
+        let Ok((messages, _)) = self
+            .inner
+            .engine
+            .list_messages(session_id, 20, 0, true)
+            .await
+        else {
             return String::new();
         };
         for msg in messages {
@@ -1577,7 +1598,7 @@ impl SwarmManager {
                 return Some(swarm_id.clone());
             }
         }
-        if let Ok(info) = self.inner.engine.get_session(session_id)
+        if let Ok(info) = self.inner.engine.get_session(session_id).await
             && let Some(root) = info
                 .metadata
                 .as_ref()
@@ -1614,7 +1635,7 @@ impl SwarmManager {
             return Ok(loaded);
         }
 
-        let session_opt = self.inner.engine.get_session(swarm_id).ok();
+        let session_opt = self.inner.engine.get_session(swarm_id).await.ok();
         let dir = session_opt
             .as_ref()
             .map(|s| normalize_directory(Some(&s.location.directory)))
@@ -1806,7 +1827,7 @@ impl SwarmManager {
                 member.worktree = Some(refreshed);
             }
             if member.target.is_none() && !member.session_id.is_empty() {
-                let tools = self.collect_local_tools(&member.session_id);
+                let tools = self.collect_local_tools(&member.session_id).await;
                 if !tools.is_empty() {
                     member.tools = tools;
                 }
@@ -1814,8 +1835,13 @@ impl SwarmManager {
         }
     }
 
-    fn collect_local_tools(&self, session_id: &str) -> Vec<SwarmToolActivity> {
-        let Ok((messages, _)) = self.inner.engine.list_messages(session_id, 20, 0, true) else {
+    async fn collect_local_tools(&self, session_id: &str) -> Vec<SwarmToolActivity> {
+        let Ok((messages, _)) = self
+            .inner
+            .engine
+            .list_messages(session_id, 20, 0, true)
+            .await
+        else {
             return Vec::new();
         };
         let mut activities = Vec::new();
@@ -2354,6 +2380,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -2370,6 +2397,7 @@ mod tests {
 
         let root = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
 
         // 1. SubAgent foreground delegation

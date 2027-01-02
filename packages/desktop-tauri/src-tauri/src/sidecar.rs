@@ -4,16 +4,24 @@
 //! receives only the local proxy origin (`http://127.0.0.1:<proxyPort>`), while Rust injects
 //! `Authorization: Basic ...` on every upstream HTTP, SSE, and WebSocket request.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine;
+#[cfg(not(target_os = "android"))]
 use rand::Rng;
+#[cfg(not(target_os = "android"))]
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "android"))]
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(not(target_os = "android"))]
+use tracing::warn;
 
 use crate::error::{DesktopError, DesktopResult};
 use crate::proxy::{LoopbackProxy, ProxyConfig, spawn_loopback_proxy_with_routes};
@@ -34,6 +42,7 @@ struct SidecarInner {
     ready: Option<SidecarReady>,
     proxy: Option<LoopbackProxy>,
     rust_engine: Option<pigu_server::PiguServerState>,
+    #[cfg(not(target_os = "android"))]
     child: Option<Child>,
 }
 
@@ -46,22 +55,31 @@ impl SidecarManager {
                 ready: None,
                 proxy: None,
                 rust_engine: None,
+                #[cfg(not(target_os = "android"))]
                 child: None,
             }),
         }
     }
 
     /// Ensures the backend server and loopback auth proxy are running, returning the proxy URL.
-    pub async fn ensure_ready(&self, resource_dir: Option<&Path>) -> DesktopResult<SidecarReady> {
+    pub async fn ensure_ready(
+        &self,
+        resource_dir: Option<&Path>,
+        app_data_dir: Option<&Path>,
+    ) -> DesktopResult<SidecarReady> {
         let mut guard = self.inner.lock().await;
         if let Some(ready) = &guard.ready {
             return Ok(ready.clone());
         }
-        Self::connect_locked(&mut guard, resource_dir).await
+        Self::connect_locked(&mut guard, resource_dir, app_data_dir).await
     }
 
     /// Forces a reconnect (restarting or re-adopting the backend server and proxy only if unhealthy).
-    pub async fn reconnect(&self, resource_dir: Option<&Path>) -> DesktopResult<SidecarReady> {
+    pub async fn reconnect(
+        &self,
+        resource_dir: Option<&Path>,
+        app_data_dir: Option<&Path>,
+    ) -> DesktopResult<SidecarReady> {
         let mut guard = self.inner.lock().await;
         if let Some(ready) = &guard.ready
             && check_server_healthy(&ready.url, None).await
@@ -69,7 +87,7 @@ impl SidecarManager {
             return Ok(ready.clone());
         }
         Self::teardown_locked(&mut guard).await;
-        Self::connect_locked(&mut guard, resource_dir).await
+        Self::connect_locked(&mut guard, resource_dir, app_data_dir).await
     }
 
     /// Cleanly shuts down the loopback proxy and any spawned sidecar child process.
@@ -86,6 +104,7 @@ impl SidecarManager {
         if let Some(engine) = guard.rust_engine.take() {
             engine.shutdown_async().await;
         }
+        #[cfg(not(target_os = "android"))]
         if let Some(mut child) = guard.child.take() {
             info!("terminating managed pigu sidecar process");
             let _ = child.start_kill();
@@ -93,9 +112,82 @@ impl SidecarManager {
         }
     }
 
+    #[cfg(target_os = "android")]
+    async fn connect_locked(
+        guard: &mut SidecarInner,
+        _resource_dir: Option<&Path>,
+        app_data_dir: Option<&Path>,
+    ) -> DesktopResult<SidecarReady> {
+        let base_dir = app_data_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::resolve_user_home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let paths = pigu_db::PiguPaths::under(&base_dir);
+        let workspace_dir = base_dir.join("workspace");
+        for dir in [
+            &workspace_dir,
+            &paths.home_dir,
+            &paths.data_dir,
+            &paths.config_dir,
+        ] {
+            std::fs::create_dir_all(dir)?;
+        }
+        seed_android_starter_workspace(&workspace_dir);
+
+        let mut config = pigu_server::PiguServerConfig::from_paths(&paths);
+        config.default_directory = workspace_dir.clone();
+
+        let db = pigu_db::PiguDb::open(&pigu_db::OpenOptions::fresh(paths.db_path.clone()))
+            .map_err(|e| DesktopError::Sidecar(format!("failed opening Android pigu.db: {e}")))?;
+        let workspace_str = workspace_dir.to_string_lossy().into_owned();
+        let _ = db.upsert_project(&pigu_db::ProjectUpsert {
+            id: "pigu-android-workspace".to_owned(),
+            canonical: workspace_str,
+            vcs: None,
+            name: Some("Pigu Workspace".to_owned()),
+        });
+
+        let engine = pigu_server::PiguServerState::with_db(config, db);
+        if let Some(core) = engine.engine() {
+            let _ = core.recover_claimed_sessions().await;
+        }
+        if let Some(mobile) = engine.mobile() {
+            mobile.enable_live_connectors().await;
+        }
+
+        let routes = pigu_server::build_standalone_router(engine.clone());
+        let proxy = spawn_loopback_proxy_with_routes(
+            ProxyConfig {
+                upstream_origin: "http://127.0.0.1:1".to_owned(),
+                authorization: None,
+                isolate_cookies: false,
+                html_patcher: None,
+                enable_cors: true,
+                preserve_host: false,
+                preferred_port: None,
+            },
+            Some(routes),
+        )
+        .await?;
+        let ready = SidecarReady {
+            url: proxy.origin.clone(),
+        };
+        info!(
+            proxy = %ready.url,
+            workspace = %workspace_dir.display(),
+            "pigu embedded Android pure-Rust backend ready"
+        );
+        guard.ready = Some(ready.clone());
+        guard.proxy = Some(proxy);
+        guard.rust_engine = Some(engine);
+        Ok(ready)
+    }
+
+    #[cfg(not(target_os = "android"))]
     async fn connect_locked(
         guard: &mut SidecarInner,
         resource_dir: Option<&Path>,
+        _app_data_dir: Option<&Path>,
     ) -> DesktopResult<SidecarReady> {
         // Phase 4 default: embed the pure-Rust `pigu-server` engine directly in-process
         // (zero external Bun/Node sidecar process, ~0 ms startup).
@@ -201,18 +293,81 @@ impl Default for SidecarManager {
     }
 }
 
+#[cfg(target_os = "android")]
+fn seed_android_starter_workspace(workspace_dir: &Path) {
+    let has_entries = std::fs::read_dir(workspace_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some();
+    if has_entries {
+        return;
+    }
+    let starter_notebook = r##"{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "welcome-md",
+   "metadata": {},
+   "source": [
+    "# Pigu Workspace (Android)\n",
+    "\n",
+    "Run Python cells locally with on-demand **Pyodide (WASM)**, or connect to a remote Linux/macOS server via **SSH**."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "welcome-code",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "import sys, math\n",
+    "print(f\"Hello from Python {sys.version.split()[0]} on Pigu Android!\")\n",
+    "[round(math.sin(x * math.pi / 4), 3) for x in range(5)]"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3 (WASM)",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+"##;
+    let starter_py = r#"# Quick Python script — tap Run to execute locally via Pyodide WASM
+def fib(n: int) -> list[int]:
+    seq = [0, 1]
+    for _ in range(max(0, n - 2)):
+        seq.append(seq[-1] + seq[-2])
+    return seq[:n]
+
+print("Fibonacci(10):", fib(10))
+"#;
+    let _ = std::fs::write(workspace_dir.join("welcome.ipynb"), starter_notebook);
+    let _ = std::fs::write(workspace_dir.join("hello.py"), starter_py);
+}
+
 fn basic_auth_header(password: &str) -> String {
     let raw = format!("opencode:{password}");
     let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
     format!("Basic {encoded}")
 }
 
+#[cfg(not(target_os = "android"))]
 fn generate_secret_hex() -> String {
     let mut bytes = [0_u8; 24];
     rand::rng().fill(&mut bytes);
     hex::encode(bytes)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn resolve_or_spawn_backend(
     resource_dir: Option<&Path>,
 ) -> DesktopResult<(String, Option<String>, Option<Child>)> {
@@ -235,11 +390,13 @@ async fn resolve_or_spawn_backend(
     spawn_managed_server(&cli).await
 }
 
+#[cfg(not(target_os = "android"))]
 struct CliCommand {
     program: PathBuf,
     prefix_args: Vec<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_cli_command(resource_dir: Option<&Path>) -> DesktopResult<CliCommand> {
     if let Ok(explicit_bin) = std::env::var("PIGU_CLI_BIN")
         && Path::new(&explicit_bin).is_file()
@@ -296,7 +453,7 @@ fn resolve_cli_command(resource_dir: Option<&Path>) -> DesktopResult<CliCommand>
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let user_home = crate::vscode_bridge::resolve_user_home_dir();
+    let user_home = crate::resolve_user_home_dir();
     if let Some(home) = user_home {
         if cfg!(windows) {
             candidates.push(home.join(".opencode").join("bin").join("pigu.exe"));
@@ -336,6 +493,7 @@ fn resolve_cli_command(resource_dir: Option<&Path>) -> DesktopResult<CliCommand>
     ))
 }
 
+#[cfg(not(target_os = "android"))]
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let candidates: Vec<String> = if cfg!(windows) {
@@ -358,6 +516,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_hidden_command(program: &Path) -> Command {
     let cmd = Command::new(program);
     #[cfg(windows)]
@@ -370,6 +529,7 @@ fn build_hidden_command(program: &Path) -> Command {
     cmd
 }
 
+#[cfg(not(target_os = "android"))]
 async fn probe_running_service(cli: &CliCommand) -> Option<(String, Option<String>)> {
     let mut status_cmd = build_hidden_command(&cli.program);
     let status_out = status_cmd
@@ -417,6 +577,7 @@ async fn probe_running_service(cli: &CliCommand) -> Option<(String, Option<Strin
     None
 }
 
+#[cfg(not(target_os = "android"))]
 async fn spawn_managed_server(
     cli: &CliCommand,
 ) -> DesktopResult<(String, Option<String>, Option<Child>)> {
@@ -474,6 +635,7 @@ async fn spawn_managed_server(
     ))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn pick_free_loopback_port() -> DesktopResult<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     Ok(listener.local_addr()?.port())

@@ -14,6 +14,7 @@ import {
   currentToolFailed,
   currentToolGroupedRead,
   currentToolHasLoadedFiles,
+  isInlineVisualTool,
 } from "../message/current-tool-state"
 import { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap } from "./timeline-row"
 import { timelineCategory, timelineNoticePlacement, timelineNoticeRequired, type TimelineDetail } from "./detail"
@@ -1026,6 +1027,8 @@ function renderable(content: Content, showReasoning: boolean, detail?: TimelineD
 
   if (content.name === "question") return content.state.status !== "streaming" && content.state.status !== "running"
 
+  if (!currentToolFailed(content) && isInlineVisualTool(content)) return true
+
   if (detail && detail[timelineCategory(content)!].placement === "hidden") return false
 
   return true
@@ -1121,7 +1124,7 @@ function toolGroupType(
   detail?: TimelineDetail,
 ) {
   if (detail) {
-    if (content.name === "question" && !currentToolFailed(content)) return undefined
+    if ((content.name === "question" || isInlineVisualTool(content)) && !currentToolFailed(content)) return undefined
     const category = timelineCategory(content)!
 
     if (detail[category].placement === "grouped") return "context"
@@ -1135,7 +1138,7 @@ function toolGroupType(
     return undefined
   }
 
-  if (content.name === "question" || currentToolHasLoadedFiles(content)) return undefined
+  if (content.name === "question" || currentToolHasLoadedFiles(content) || isInlineVisualTool(content)) return undefined
 
   if (content.state.status === "error") {
     if ((content.name === "shell" || content.name === "execute") && shellExpanded) return undefined

@@ -221,6 +221,32 @@ export interface Files {
    */
   exists(path: string): Promise<boolean>
   /**
+   * Writes UTF-8 text content to a workspace file, creating missing parent directories, and refreshes its cached state.
+   *
+   * @param path - A workspace path.
+   * @param content - The full UTF-8 file text to write.
+   */
+  write(path: string, content: string): Promise<void>
+  /**
+   * Creates a directory and any missing parent directories strictly inside the workspace root.
+   *
+   * @param path - A workspace-relative directory path.
+   */
+  mkdir(path: string): Promise<void>
+  /**
+   * Removes a file, symlink, or directory recursively strictly inside the workspace root.
+   *
+   * @param path - A workspace-relative path.
+   */
+  remove(path: string): Promise<void>
+  /**
+   * Renames or moves a file, symlink, or directory strictly inside the workspace root.
+   *
+   * @param from - The existing workspace-relative path.
+   * @param to - The destination workspace-relative path.
+   */
+  rename(from: string, to: string): Promise<void>
+  /**
    * Searches the workspace by fuzzy path.
    *
    * @param query - The search text.
@@ -1160,6 +1186,10 @@ export interface Desktop {
   readonly secrets?: DesktopSecrets
   /** Cross-platform OS Dock / Taskbar unread badge controller aggregated across plugins. */
   readonly badge?: DesktopBadge
+  /** Scoped in-app network proxy core & per-plugin HTTP/WS/TURN relay controller. */
+  readonly netProxy?: DesktopNetProxy
+  /** Native video/audio probing, Range streaming, silence detection, and ffmpeg export engine. */
+  readonly video?: DesktopVideo
 }
 
 /** Whether a capture source represents a physical display or an application window. */
@@ -1535,6 +1565,22 @@ export interface DesktopAudioDeviceList {
   readonly outputs: readonly DesktopAudioDevice[]
 }
 
+/** Descriptor for a native OS video capture (camera) device returned silently without opening any capture stream. */
+export interface DesktopVideoDevice {
+  /** Stable OS hardware device identifier. */
+  readonly id: string
+  /** Human-readable device label from the OS hardware registry. */
+  readonly label: string
+  /** True when this device is the primary/default camera. */
+  readonly isDefault: boolean
+}
+
+/** Snapshot of available OS video capture (camera) devices returned by `DesktopMedia.listVideoDevices`. */
+export interface DesktopVideoDeviceList {
+  /** Available camera devices queried read-only without lighting hardware camera LEDs. */
+  readonly devices: readonly DesktopVideoDevice[]
+}
+
 /** Hardware configuration returned when starting a native speaker output stream. */
 export interface DesktopAudioOutputInfo {
   /** Negotiated output sample rate in Hz. */
@@ -1554,6 +1600,11 @@ export interface DesktopMedia {
    * (works on macOS WKWebView where browser `enumerateDevices` omits output devices).
    */
   listAudioDevices?(): Promise<DesktopAudioDeviceList>
+  /**
+   * Enumerates available OS cameras read-only from the native platform registry without opening
+   * a video stream or lighting the hardware camera LED.
+   */
+  listVideoDevices?(): Promise<DesktopVideoDeviceList>
   /**
    * Starts a native OS speaker output stream on a specific output device (useful on macOS WKWebView
    * where `HTMLAudioElement.setSinkId` is unavailable).
@@ -1861,6 +1912,868 @@ export interface DesktopBadge {
   getCount(): Promise<number>
   /** Clears this plugin's unread badge contribution and returns the remaining global total. */
   clear(): Promise<number>
+}
+
+/** Stored Clash subscription or imported YAML profile summary. */
+export interface DesktopNetProxyProfile {
+  /** Stable unique identifier for this stored profile. */
+  readonly id: string
+  /** Display name shown in the proxy selector UI. */
+  readonly name: string
+  /** Source subscription URL, or empty string for manually imported YAML. */
+  readonly url: string
+  /** Unix timestamp in milliseconds when the profile was last updated. */
+  readonly updatedAt: number
+  /** Number of proxy nodes parsed from this profile. */
+  readonly nodeCount: number
+}
+
+/** Clash routing mode: `"rule"` (split rules) or `"global"` (all traffic via proxy). */
+export type DesktopNetProxyMode = "rule" | "global"
+
+/** Scoped routing rules selecting which targets use the managed proxy core. */
+export interface DesktopNetProxyRouting {
+  /** Whether to route OS-level system HTTP/SOCKS traffic through the proxy core. */
+  readonly applyToSystem?: boolean
+  /** Active Clash routing mode (`"rule"` or `"global"`) for system proxy traffic. */
+  readonly proxyMode?: DesktopNetProxyMode
+  /** Whether Desktop AI model requests route through the managed proxy core. */
+  readonly applyToDesktopAi: boolean
+  /** Plugin IDs opted into scoped loopback proxy routing. */
+  readonly enabledPlugins: readonly string[]
+  /** Whether the managed proxy core starts automatically with the desktop app. */
+  readonly autoStart: boolean
+  /** Currently selected subscription profile ID, or null if none is active. */
+  readonly activeProfileId: string | null
+  /** Optional custom path to an external `mihomo` binary, or null to use the managed copy. */
+  readonly customBinaryPath: string | null
+}
+
+/** Installed desktop plugin available as a proxy routing target. */
+export interface DesktopNetProxyPluginTarget {
+  /** Unique identifier of the installed plugin. */
+  readonly id: string
+  /** Human-readable plugin name. */
+  readonly name: string
+  /** Whether this plugin is currently routed through the proxy core. */
+  readonly enabled: boolean
+}
+
+/** Live status snapshot of the desktop proxy core, subscriptions, and routing policy. */
+export interface DesktopNetProxyStatus {
+  /** Whether the managed proxy core binary is present on disk. */
+  readonly installed: boolean
+  /** Resolved filesystem path to the proxy core executable. */
+  readonly binaryPath: string
+  /** Detected version string of the proxy core binary, or null if unknown. */
+  readonly coreVersion: string | null
+  /** Whether the proxy core process is currently running. */
+  readonly running: boolean
+  /** Whether OS system proxy settings are currently pointed at this core. */
+  readonly systemProxyActive?: boolean
+  /** Local loopback mixed HTTP/SOCKS port when running, or null when stopped. */
+  readonly mixedPort: number | null
+  /** Dedicated global-mode loopback port for app and plugin traffic, or null when stopped. */
+  readonly appGlobalPort?: number | null
+  /** Full loopback proxy URL (`http://127.0.0.1:<port>`) when running, or null when stopped. */
+  readonly proxyUrl: string | null
+  /** ID of the currently loaded profile, or null if none is active. */
+  readonly activeProfileId: string | null
+  /** All saved subscription and imported YAML profiles. */
+  readonly profiles: readonly DesktopNetProxyProfile[]
+  /** Current routing policy across system, Desktop AI, and plugins. */
+  readonly routing: DesktopNetProxyRouting
+  /** Installed desktop plugins eligible for per-plugin proxy routing. */
+  readonly installedPlugins: readonly DesktopNetProxyPluginTarget[]
+  /** Most recent proxy core startup or runtime error message, or null when healthy. */
+  readonly lastError: string | null
+}
+
+/** Scoped loopback endpoints resolved for a plugin when proxy routing is active. */
+export interface DesktopNetProxyResolved {
+  /** Whether scoped proxy routing is currently active for the caller. */
+  readonly active: boolean
+  /** Loopback relay origin to use when active, or the original origin when bypassed. */
+  readonly origin: string
+  /** Optional looped TCP-to-TLS TURN relay URL when requested and active, or null. */
+  readonly turnUrl: string | null
+  /** Loopback HTTP/SOCKS proxy URL when active, or null. */
+  readonly proxyUrl: string | null
+}
+
+/** Real-time byte-rate and cumulative traffic sample streamed from the running proxy core. */
+export interface DesktopNetProxyTraffic {
+  /** Current upload throughput in bytes per second. */
+  readonly up: number
+  /** Current download throughput in bytes per second. */
+  readonly down: number
+  /** Cumulative uploaded bytes since the core started. */
+  readonly totalUp: number
+  /** Cumulative downloaded bytes since the core started. */
+  readonly totalDown: number
+}
+
+/** Delay probe result for a proxy node. */
+export interface DesktopNetProxyDelayResult {
+  /** Proxy node name that was probed. */
+  readonly name: string
+  /** Measured round-trip latency in milliseconds, or null on failure/timeout. */
+  readonly delayMs: number | null
+  /** Failure reason when the latency probe could not complete. */
+  readonly error?: string
+}
+
+/** Scoped in-app network proxy host exposed on `Desktop.netProxy`. */
+export interface DesktopNetProxy {
+  /** Returns current proxy core status, saved profiles, routing rules, and target plugins. */
+  getStatus(): Promise<DesktopNetProxyStatus>
+  /**
+   * Downloads/installs the managed proxy core binary (`mihomo`) or imports a local binary.
+   *
+   * @param options Optional override download URL or local binary path to copy into managed storage.
+   */
+  installCore(options?: {
+    /** Custom HTTPS URL to download the proxy core archive from. */
+    readonly downloadUrl?: string
+    /** Existing local filesystem path to a pre-downloaded `mihomo` binary. */
+    readonly localBinaryPath?: string
+  }): Promise<DesktopNetProxyStatus>
+  /**
+   * Fetches and persists a Clash YAML subscription URL.
+   *
+   * @param input Subscription URL and optional profile name or existing ID to update.
+   */
+  fetchSubscription(input: {
+    /** Remote Clash YAML subscription URL. */
+    readonly url: string
+    /** Optional display name overriding the hostname or Content-Disposition header. */
+    readonly name?: string
+    /** Optional existing profile ID to refresh in place. */
+    readonly id?: string
+  }): Promise<{
+    /** Newly created or refreshed profile summary. */
+    readonly profile: DesktopNetProxyProfile
+    /** Updated proxy host status snapshot. */
+    readonly status: DesktopNetProxyStatus
+  }>
+  /**
+   * Imports raw Clash YAML text as a local profile.
+   *
+   * @param input Raw YAML payload and optional profile display name or ID.
+   */
+  importYaml(input: {
+    /** Optional display name for the imported profile. */
+    readonly name?: string
+    /** Raw Clash YAML configuration text. */
+    readonly yaml: string
+    /** Optional existing profile ID to overwrite in place. */
+    readonly id?: string
+  }): Promise<{
+    /** Created or updated profile summary. */
+    readonly profile: DesktopNetProxyProfile
+    /** Updated proxy host status snapshot. */
+    readonly status: DesktopNetProxyStatus
+  }>
+  /**
+   * Deletes a saved subscription/profile by ID.
+   *
+   * @param id Profile ID to remove.
+   */
+  deleteSubscription(id: string): Promise<DesktopNetProxyStatus>
+  /**
+   * Starts the managed proxy core on isolated loopback ports (never alters OS TUN/system proxy unless enabled).
+   *
+   * @param profileId Optional profile ID to activate before starting.
+   */
+  start(profileId?: string): Promise<DesktopNetProxyStatus>
+  /** Stops the managed proxy core and tears down all scoped relays. */
+  stop(): Promise<DesktopNetProxyStatus>
+  /**
+   * Updates which targets (OS system proxy, Desktop AI, and specific plugins) and mode route through the proxy.
+   *
+   * @param patch Partial routing policy fields to merge into persistent settings.
+   */
+  setRouting(patch: {
+    /** Toggle OS-level system proxy configuration. */
+    readonly applyToSystem?: boolean
+    /** Switch Clash routing mode between `"rule"` and `"global"`. */
+    readonly proxyMode?: DesktopNetProxyMode
+    /** Toggle proxy routing for Desktop AI requests. */
+    readonly applyToDesktopAi?: boolean
+    /** Replace the list of plugin IDs routed through the proxy. */
+    readonly enabledPlugins?: readonly string[]
+    /** Toggle automatic startup of the proxy core with the app. */
+    readonly autoStart?: boolean
+  }): Promise<DesktopNetProxyStatus>
+  /** Reads proxy groups and node lists from the running core controller. */
+  listProxies(): Promise<Record<string, unknown>>
+  /**
+   * Switches the active node inside a proxy selector group.
+   *
+   * @param group Proxy selector group name.
+   * @param name Target node or sub-group name to select.
+   */
+  selectProxy(group: string, name: string): Promise<void>
+  /**
+   * Measures HTTP latency (ms) through a proxy node.
+   *
+   * @param name Proxy node name to probe.
+   * @param options Optional probe URL and timeout override.
+   */
+  testDelay(
+    name: string,
+    options?: {
+      /** Probe target URL used for latency testing. */
+      readonly url?: string
+      /** Probe timeout in milliseconds. */
+      readonly timeoutMs?: number
+    },
+  ): Promise<DesktopNetProxyDelayResult>
+  /**
+   * Resolves scoped loopback HTTP/WS and optional TCP→TLS TURN endpoints for the calling plugin.
+   * Returns `{ active: false, origin }` unchanged when the proxy is stopped or this plugin is not opted in.
+   *
+   * @param options Target upstream origin, optional TURN endpoint, and optional plugin ID override.
+   */
+  resolve(options: {
+    /** Upstream HTTPS or WSS origin to relay through the proxy. */
+    readonly origin: string
+    /** Optional `host:port` TURN server to expose via a local loopback relay. */
+    readonly turnTarget?: string
+    /** Optional explicit plugin ID when resolving on behalf of another target. */
+    readonly pluginId?: string
+  }): Promise<DesktopNetProxyResolved>
+  /**
+   * Subscribes to live status/routing changes emitted when the proxy starts, stops, or updates targets.
+   *
+   * @param listener Callback invoked with each updated proxy status snapshot.
+   */
+  onChange(listener: (status: DesktopNetProxyStatus) => void): () => void
+  /**
+   * Subscribes to 1-second live upload/download traffic speed samples from the running proxy core.
+   *
+   * @param listener Callback invoked with each throughput sample.
+   */
+  onTraffic?(listener: (sample: DesktopNetProxyTraffic) => void): () => void
+}
+
+/** Reported native ffmpeg/ffprobe availability and hardware encoder capabilities. */
+export interface DesktopVideoCapabilities {
+  /** Whether a usable `ffmpeg` binary is available on this machine. */
+  readonly available: boolean
+  /** Resolved path to `ffmpeg`, or null when unavailable. */
+  readonly ffmpegPath: string | null
+  /** Resolved path to `ffprobe`, or null when unavailable. */
+  readonly ffprobePath: string | null
+  /** Detected `ffmpeg` version string, or null when unavailable. */
+  readonly version: string | null
+  /** Best detected hardware video encoder (e.g. `h264_videotoolbox`, `h264_nvenc`), or null for software encoding. */
+  readonly hwEncoder: string | null
+  /** Default directory where saved video project files are stored. */
+  readonly projectsDir: string
+  /** Default directory where rendered exports are written. */
+  readonly exportsDir: string
+}
+
+/** Probed local video, audio, or image media metadata with an authenticated HTTP Range playback URL. */
+export interface DesktopVideoProbeResult {
+  /** Stable local media registration ID. */
+  readonly mediaId: string
+  /** Authenticated loopback HTTP Range URL for streaming playback in WebView. */
+  readonly mediaUrl: string
+  /** Absolute local filesystem path of the probed media file. */
+  readonly path: string
+  /** Basename of the probed media file. */
+  readonly name: string
+  /** Detected top-level media category. */
+  readonly kind: "video" | "audio" | "image"
+  /** Media duration in seconds (0 for still images). */
+  readonly durationSec: number
+  /** Pixel width of the primary video or image stream. */
+  readonly width: number
+  /** Pixel height of the primary video or image stream. */
+  readonly height: number
+  /** Frames per second of the primary video stream. */
+  readonly fps: number
+  /** Whether the media file contains a video or image stream. */
+  readonly hasVideo: boolean
+  /** Whether the media file contains an audio stream. */
+  readonly hasAudio: boolean
+  /** Primary codec identifier reported by `ffprobe`. */
+  readonly codec: string
+  /** File size in bytes on disk. */
+  readonly sizeBytes: number
+}
+
+/** Detected silent pause interval returned by `DesktopVideo.detectSilences`. */
+export interface DesktopVideoSilenceInterval {
+  /** Silence start timestamp in seconds. */
+  readonly startSec: number
+  /** Silence end timestamp in seconds. */
+  readonly endSec: number
+  /** Duration of the silent interval in seconds. */
+  readonly durationSec: number
+}
+
+/** Video/image clip descriptor passed into `DesktopVideo.export`. */
+export interface DesktopVideoExportVideoClip {
+  /** Absolute local filesystem path to the video or image source. */
+  readonly path: string
+  /** Whether the source file is a still image rather than a video stream. */
+  readonly isImage: boolean
+  /** Placement start time on the output timeline in seconds. */
+  readonly startSec: number
+  /** Playback duration on the output timeline in seconds. */
+  readonly durationSec: number
+  /** Source in-point offset in seconds before trimming. */
+  readonly trimStartSec: number
+  /** Playback speed multiplier (defaults to 1.0). */
+  readonly speed?: number
+  /** Clip opacity from 0 to 1. */
+  readonly opacity?: number
+  /** Uniform scale multiplier relative to canvas fit. */
+  readonly scale?: number
+  /** Horizontal canvas offset in pixels. */
+  readonly posX?: number
+  /** Vertical canvas offset in pixels. */
+  readonly posY?: number
+  /** Clockwise rotation angle in degrees. */
+  readonly rotation?: number
+  /** Color brightness adjustment offset. */
+  readonly brightness?: number
+  /** Color contrast multiplier. */
+  readonly contrast?: number
+  /** Color saturation multiplier. */
+  readonly saturation?: number
+  /** Fade-in duration in seconds. */
+  readonly fadeInSec?: number
+  /** Fade-out duration in seconds. */
+  readonly fadeOutSec?: number
+  /** Optional named color grading filter preset. */
+  readonly filterPreset?: string
+}
+
+/** Audio clip descriptor passed into `DesktopVideo.export`. */
+export interface DesktopVideoExportAudioClip {
+  /** Absolute local filesystem path to the audio or video source. */
+  readonly path: string
+  /** Placement start time on the output timeline in seconds. */
+  readonly startSec: number
+  /** Playback duration on the output timeline in seconds. */
+  readonly durationSec: number
+  /** Source in-point offset in seconds before trimming. */
+  readonly trimStartSec: number
+  /** Playback speed multiplier (defaults to 1.0). */
+  readonly speed?: number
+  /** Linear gain multiplier (1.0 is original volume). */
+  readonly volume?: number
+  /** Audio fade-in duration in seconds. */
+  readonly fadeInSec?: number
+  /** Audio fade-out duration in seconds. */
+  readonly fadeOutSec?: number
+}
+
+/** Pre-rendered transparent PNG overlay (text/subtitles) composited during `DesktopVideo.export`. */
+export interface DesktopVideoExportOverlay {
+  /** Base64-encoded RGBA PNG image data. */
+  readonly pngBase64: string
+  /** Start timestamp on the output timeline in seconds. */
+  readonly startSec: number
+  /** Visible duration on the output timeline in seconds. */
+  readonly durationSec: number
+  /** Overlay fade-in duration in seconds. */
+  readonly fadeInSec?: number
+  /** Overlay fade-out duration in seconds. */
+  readonly fadeOutSec?: number
+}
+
+/** Complete multi-track or lossless export plan passed to `DesktopVideo.export`. */
+export interface DesktopVideoExportPlan {
+  /** Target output width in pixels. */
+  readonly width: number
+  /** Target output height in pixels. */
+  readonly height: number
+  /** Target output frames per second. */
+  readonly fps: number
+  /** Total timeline duration to render in seconds. */
+  readonly durationSec: number
+  /** Container/codec export format or lossless stream-copy mode. */
+  readonly format: "mp4" | "mov" | "gif" | "mp3" | "wav" | "lossless"
+  /** Encoding quality preset balancing file size and speed. */
+  readonly quality?: "high" | "medium" | "fast"
+  /** Explicit output file path, or omitted to save into the default exports directory. */
+  readonly outputPath?: string
+  /** Project name used to derive a default output filename. */
+  readonly projectName?: string
+  /** Ordered video and image clips to composite. */
+  readonly videoClips: readonly DesktopVideoExportVideoClip[]
+  /** Ordered audio clips to mix. */
+  readonly audioClips: readonly DesktopVideoExportAudioClip[]
+  /** Timed PNG subtitle or title overlays to burn into the output. */
+  readonly overlays: readonly DesktopVideoExportOverlay[]
+}
+
+/** Live export progress notification emitted over `DesktopVideo.onExportProgress`. */
+export interface DesktopVideoExportProgress {
+  /** Identifier of the running export job. */
+  readonly jobId: string
+  /** Completion percentage from 0 to 100. */
+  readonly percent: number
+  /** Current encoded output timestamp in seconds. */
+  readonly outTimeSec: number
+  /** Human-readable `ffmpeg` encoding speed indicator (e.g. `"2.4x"`). */
+  readonly speed: string
+  /** Current lifecycle status of the export job. */
+  readonly status: "running" | "done" | "cancelled" | "error"
+  /** Destination filesystem path for the rendered output. */
+  readonly outputPath: string
+  /** Error message when `status` is `"error"`, or null otherwise. */
+  readonly error: string | null
+}
+
+/** Saved video editing project summary stored under `~/PiguCut/Projects/`. */
+export interface DesktopVideoProjectSummary {
+  /** Unique project identifier. */
+  readonly id: string
+  /** Human-readable project name. */
+  readonly name: string
+  /** Filesystem path of the persisted project JSON file. */
+  readonly path: string
+  /** Unix timestamp in milliseconds when the project was last saved. */
+  readonly updatedAt: number
+  /** Total project timeline duration in seconds. */
+  readonly durationSec: number
+  /** Canvas width in pixels. */
+  readonly width: number
+  /** Canvas height in pixels. */
+  readonly height: number
+}
+
+/** Discovered Pigu Work meeting recording available for one-click import. */
+export interface DesktopVideoWorkRecording {
+  /** Recording bundle identifier. */
+  readonly bundleId: string
+  /** Video or audio filename inside the bundle. */
+  readonly fileName: string
+  /** Absolute filesystem path to the recording media file. */
+  readonly path: string
+  /** File size in bytes. */
+  readonly sizeBytes: number
+  /** Unix timestamp in milliseconds when the recording was last modified. */
+  readonly updatedAt: number
+}
+
+/** Curated local Whisper GGML model entry returned by `DesktopVideo.asrStatus`. */
+export interface DesktopVideoAsrModel {
+  /** Stable model identifier (e.g. `"small"`, `"medium"`). */
+  readonly id: string
+  /** Display name of the model. */
+  readonly name: string
+  /** Expected GGML binary filename on disk. */
+  readonly fileName: string
+  /** Human-readable approximate download size label. */
+  readonly sizeLabel: string
+  /** Approximate expected size in bytes for progress display. */
+  readonly approxBytes: number
+  /** Whether the model file is currently downloaded in `modelsDir`. */
+  readonly installed: boolean
+  /** Actual size in bytes on disk when installed (0 otherwise). */
+  readonly actualBytes: number
+  /** Full target filesystem path for this model file. */
+  readonly filePath: string
+}
+
+/** On-demand speech-to-text configuration and model installation state. */
+export interface DesktopVideoAsrStatus {
+  /** Whether a local `whisper-cli` binary is available. */
+  readonly whisperInstalled: boolean
+  /** Resolved path to `whisper-cli`, or null when unavailable. */
+  readonly whisperPath: string | null
+  /** User-configured custom `whisper-cli` path, or null when auto-detected. */
+  readonly customWhisperBin: string | null
+  /** Directory where downloaded Whisper GGML models are stored. */
+  readonly modelsDir: string
+  /** Model IDs currently being downloaded. */
+  readonly downloadingModelIds: readonly string[]
+  /** Catalog of curated Whisper models and their install state. */
+  readonly models: readonly DesktopVideoAsrModel[]
+}
+
+/** Live Whisper model download progress notification emitted via `DesktopVideo.onAsrDownload`. */
+export interface DesktopVideoAsrDownloadProgress {
+  /** Identifier of the model being downloaded. */
+  readonly modelId: string
+  /** Number of bytes written so far. */
+  readonly downloadedBytes: number
+  /** Total expected bytes (0 if server omits Content-Length). */
+  readonly totalBytes: number
+  /** Download completion percentage from 0 to 100. */
+  readonly percent: number
+  /** Current lifecycle status of the download. */
+  readonly status: "running" | "done" | "cancelled" | "error"
+  /** Failure message when `status` is `"error"`, or null otherwise. */
+  readonly error: string | null
+}
+
+/** Single timestamped subtitle cue returned by `DesktopVideo.transcribe`. */
+export interface DesktopVideoTranscriptSegment {
+  /** Cue start timestamp in seconds. */
+  readonly startSec: number
+  /** Cue end timestamp in seconds. */
+  readonly endSec: number
+  /** Transcribed subtitle text. */
+  readonly text: string
+}
+
+/** Request payload for `DesktopVideo.transcribe`. */
+export interface DesktopVideoTranscribeRequest {
+  /** Absolute filesystem path to the audio or video file to transcribe. */
+  readonly path: string
+  /** Execution backend: offline `"local"` whisper-cli or remote OpenAI-compatible `"api"`. */
+  readonly mode: "local" | "api"
+  /** Local Whisper model ID when `mode` is `"local"`. */
+  readonly modelId?: string
+  /** Optional ISO-639-1 language hint (e.g. `"zh"`, `"en"`, `"auto"`). */
+  readonly language?: string
+  /** Custom cloud transcription API base URL when `mode` is `"api"`. */
+  readonly apiBaseUrl?: string
+  /** Cloud API key when `mode` is `"api"`. */
+  readonly apiKey?: string
+  /** Cloud transcription model name when `mode` is `"api"`. */
+  readonly apiModel?: string
+  /** Optional start offset in seconds to transcribe only a trimmed clip range. */
+  readonly trimStartSec?: number
+  /** Optional clip duration in seconds to limit transcription range. */
+  readonly durationSec?: number
+}
+
+/** Built-in Edge neural voice descriptor returned by `DesktopVideo.ttsStatus`. */
+export interface DesktopVideoTtsVoice {
+  /** Neural voice identifier (e.g. `"zh-CN-XiaoxiaoNeural"`). */
+  readonly id: string
+  /** Human-readable voice display name. */
+  readonly name: string
+  /** BCP-47 locale tag for this voice. */
+  readonly locale: string
+  /** Voice gender label. */
+  readonly gender: string
+  /** Speaking style or tone summary. */
+  readonly style: string
+}
+
+/** Curated local Sherpa-ONNX TTS model entry returned by `DesktopVideo.ttsStatus`. */
+export interface DesktopVideoTtsModel {
+  /** Stable local TTS model identifier. */
+  readonly id: string
+  /** Display name of the model. */
+  readonly name: string
+  /** Subdirectory name inside `modelsDir` holding the extracted model files. */
+  readonly dirName: string
+  /** Human-readable approximate download size label. */
+  readonly sizeLabel: string
+  /** Approximate expected size in bytes. */
+  readonly approxBytes: number
+  /** Whether the model directory is extracted and ready on disk. */
+  readonly installed: boolean
+  /** Actual bytes occupied on disk when installed. */
+  readonly actualBytes: number
+  /** Full filesystem path to the extracted model directory. */
+  readonly dirPath: string
+}
+
+/** On-demand text-to-speech configuration, voice catalog, and local model status. */
+export interface DesktopVideoTtsStatus {
+  /** Whether a local `sherpa-onnx-offline-tts` executable is available. */
+  readonly localBinInstalled: boolean
+  /** Resolved path to the local TTS binary, or null when unavailable. */
+  readonly localBinPath: string | null
+  /** User-configured custom local TTS binary path, or null when auto-detected. */
+  readonly customTtsBin: string | null
+  /** Directory where downloaded offline TTS models are stored. */
+  readonly modelsDir: string
+  /** Model IDs currently being downloaded. */
+  readonly downloadingModelIds: readonly string[]
+  /** Catalog of curated offline TTS models and their install state. */
+  readonly models: readonly DesktopVideoTtsModel[]
+  /** Built-in Edge neural voices available without downloading models. */
+  readonly edgeVoices: readonly DesktopVideoTtsVoice[]
+}
+
+/** Live local TTS model download progress notification emitted via `DesktopVideo.onTtsDownload`. */
+export interface DesktopVideoTtsDownloadProgress {
+  /** Identifier of the TTS model being downloaded. */
+  readonly modelId: string
+  /** Number of bytes downloaded so far. */
+  readonly downloadedBytes: number
+  /** Total expected bytes (0 if unknown). */
+  readonly totalBytes: number
+  /** Download completion percentage from 0 to 100. */
+  readonly percent: number
+  /** Current lifecycle status of the download. */
+  readonly status: "running" | "done" | "cancelled" | "error"
+  /** Failure message when `status` is `"error"`, or null otherwise. */
+  readonly error: string | null
+}
+
+/** Request payload for `DesktopVideo.synthesizeSpeech`. */
+export interface DesktopVideoSynthesizeSpeechRequest {
+  /** Plain text or subtitle line to synthesize into speech. */
+  readonly text: string
+  /** Synthesis backend: `"edge"`, OpenAI-compatible `"api"`, or offline `"local"` Sherpa-ONNX. */
+  readonly mode: "edge" | "api" | "local"
+  /** Target voice identifier for Edge or API synthesis. */
+  readonly voice?: string
+  /** Speaking rate multiplier (1.0 is normal speed). */
+  readonly rate?: number
+  /** Pitch shift in Hertz for supported backends. */
+  readonly pitchHz?: number
+  /** Local Sherpa-ONNX model ID when `mode` is `"local"`. */
+  readonly modelId?: string
+  /** Speaker ID index for multi-speaker local TTS models. */
+  readonly speakerId?: number
+  /** Custom cloud TTS API base URL when `mode` is `"api"`. */
+  readonly apiBaseUrl?: string
+  /** Cloud API key when `mode` is `"api"`. */
+  readonly apiKey?: string
+  /** Cloud TTS model name when `mode` is `"api"`. */
+  readonly apiModel?: string
+  /** Optional project ID used to organize generated audio files. */
+  readonly projectId?: string
+  /** Optional descriptive label used in the generated audio filename. */
+  readonly label?: string
+}
+
+/** Native video/audio editing engine exposed on `Desktop.video`. */
+export interface DesktopVideo {
+  /** Queries local ffmpeg/ffprobe availability, hardware encoder, and storage paths. */
+  capabilities(): Promise<DesktopVideoCapabilities>
+  /**
+   * Probes a local media file with ffprobe and registers an HTTP Range playback URL.
+   *
+   * @param path Absolute local filesystem path to the media file.
+   */
+  probe(path: string): Promise<DesktopVideoProbeResult>
+  /**
+   * Extracts evenly spaced JPEG thumbnail data URLs for timeline filmstrips.
+   *
+   * @param path Absolute local filesystem path to the video file.
+   * @param options Optional thumbnail count, target height, and clip duration hint.
+   */
+  thumbnails(
+    path: string,
+    options?: {
+      /** Number of evenly spaced frames to extract. */
+      readonly count?: number
+      /** Target thumbnail height in pixels. */
+      readonly height?: number
+      /** Optional pre-probed duration in seconds to avoid re-probing. */
+      readonly durationSec?: number
+    },
+  ): Promise<readonly string[]>
+  /**
+   * Extracts normalized audio waveform peak bars (`0..1`) from a media file.
+   *
+   * @param path Absolute local filesystem path to the media file.
+   * @param options Optional number of amplitude buckets to compute.
+   */
+  waveform(
+    path: string,
+    options?: {
+      /** Number of evenly spaced waveform peak bars to return. */
+      readonly buckets?: number
+    },
+  ): Promise<readonly number[]>
+  /**
+   * Detects silent pause intervals for one-click silence removal.
+   *
+   * @param path Absolute local filesystem path to the media file.
+   * @param options Optional silence threshold in dB and minimum pause duration.
+   */
+  detectSilences(
+    path: string,
+    options?: {
+      /** Audio level threshold in decibels below which audio counts as silence. */
+      readonly noiseDb?: number
+      /** Minimum continuous duration in seconds to report as a silent interval. */
+      readonly minDurationSec?: number
+    },
+  ): Promise<readonly DesktopVideoSilenceInterval[]>
+  /**
+   * Starts an asynchronous hardware-accelerated or lossless ffmpeg export job.
+   *
+   * @param plan Complete multi-track timeline and output format specification.
+   */
+  export(plan: DesktopVideoExportPlan): Promise<{
+    /** Unique identifier for tracking or cancelling this export job. */
+    readonly jobId: string
+    /** Resolved destination path where the rendered file will be written. */
+    readonly outputPath: string
+    /** Hardware encoder selected for this job, or null when using software encoding. */
+    readonly hwEncoder: string | null
+  }>
+  /**
+   * Cancels an active export job and removes partial output.
+   *
+   * @param jobId Identifier returned by `DesktopVideo.export`.
+   */
+  cancelExport(jobId: string): Promise<boolean>
+  /**
+   * Opens a native Save File dialog for choosing an export destination.
+   *
+   * @param options Optional default filename and extension filter.
+   */
+  pickSavePath(options?: {
+    /** Suggested default filename in the Save dialog. */
+    readonly defaultName?: string
+    /** Default file extension without a leading dot (e.g. `"mp4"`). */
+    readonly extension?: string
+  }): Promise<string | null>
+  /**
+   * Persists a project JSON file under `~/PiguCut/Projects/`.
+   *
+   * @param id Stable project identifier.
+   * @param data Serializable project payload to write.
+   */
+  saveProject(
+    id: string,
+    data: unknown,
+  ): Promise<{
+    /** Saved project identifier. */
+    readonly id: string
+    /** Filesystem path where the project JSON was written. */
+    readonly path: string
+    /** Unix timestamp in milliseconds when the save completed. */
+    readonly savedAt: number
+  }>
+  /**
+   * Loads a saved project JSON file by ID.
+   *
+   * @param id Stable project identifier to load.
+   */
+  loadProject(id: string): Promise<{
+    /** Loaded project identifier. */
+    readonly id: string
+    /** Filesystem path of the loaded project file. */
+    readonly path: string
+    /** Parsed JSON project payload. */
+    readonly data: unknown
+  }>
+  /** Lists saved projects sorted newest-first. */
+  listProjects(): Promise<readonly DesktopVideoProjectSummary[]>
+  /**
+   * Deletes a saved project by ID.
+   *
+   * @param id Stable project identifier to delete.
+   */
+  deleteProject(id: string): Promise<boolean>
+  /** Lists Pigu Work meeting recordings available for one-click import. */
+  listWorkRecordings(): Promise<readonly DesktopVideoWorkRecording[]>
+  /**
+   * Subscribes to live export progress updates.
+   *
+   * @param listener Callback invoked as export frames complete or status changes.
+   */
+  onExportProgress(listener: (event: DesktopVideoExportProgress) => void): () => void
+  /** Queries local whisper-cli availability, configurable model directory, and installed GGML models. */
+  asrStatus?(): Promise<DesktopVideoAsrStatus>
+  /**
+   * Updates persistent ASR model directory (`modelsDir`) or custom `whisper-cli` binary path.
+   *
+   * @param patch Partial ASR configuration fields to persist.
+   */
+  setAsrConfig?(patch: {
+    /** Custom directory path for storing downloaded Whisper GGML models. */
+    readonly modelsDir?: string
+    /** Custom path to a `whisper-cli` binary. */
+    readonly customWhisperBin?: string
+  }): Promise<DesktopVideoAsrStatus>
+  /**
+   * Starts an on-demand download of a Whisper GGML model into the configured `modelsDir`.
+   *
+   * @param modelId Curated Whisper model identifier from `asrStatus()`.
+   */
+  downloadAsrModel?(modelId: string): Promise<{
+    /** Whether a new download was started (false if already installed or running). */
+    readonly started: boolean
+    /** Target Whisper model identifier. */
+    readonly modelId: string
+    /** Destination directory where the model is being saved. */
+    readonly modelsDir: string
+  }>
+  /**
+   * Cancels an active Whisper model download and cleans up partial files.
+   *
+   * @param modelId Identifier of the model download to cancel.
+   */
+  cancelAsrDownload?(modelId: string): Promise<boolean>
+  /**
+   * Deletes a downloaded Whisper model from `modelsDir` to free disk space.
+   *
+   * @param modelId Identifier of the installed model to remove.
+   */
+  deleteAsrModel?(modelId: string): Promise<DesktopVideoAsrStatus>
+  /**
+   * Transcribes speech from a media file into timestamped subtitle segments via local whisper-cli or Cloud API.
+   *
+   * @param req Transcription source path, backend mode, and optional language/trim settings.
+   */
+  transcribe?(req: DesktopVideoTranscribeRequest): Promise<readonly DesktopVideoTranscriptSegment[]>
+  /**
+   * Subscribes to live Whisper model download progress notifications.
+   *
+   * @param listener Callback invoked with each download progress update.
+   */
+  onAsrDownload?(listener: (event: DesktopVideoAsrDownloadProgress) => void): () => void
+  /** Queries TTS voice catalog, configurable local model directory, and installed offline TTS models. */
+  ttsStatus?(): Promise<DesktopVideoTtsStatus>
+  /**
+   * Updates persistent local TTS model directory (`modelsDir`) or custom `sherpa-onnx-offline-tts` path.
+   *
+   * @param patch Partial TTS configuration fields to persist.
+   */
+  setTtsConfig?(patch: {
+    /** Custom directory path for storing downloaded offline TTS models. */
+    readonly modelsDir?: string
+    /** Custom path to a `sherpa-onnx-offline-tts` executable. */
+    readonly customTtsBin?: string
+  }): Promise<DesktopVideoTtsStatus>
+  /**
+   * Starts an on-demand download & extraction of a local offline TTS model into `modelsDir`.
+   *
+   * @param modelId Curated local TTS model identifier from `ttsStatus()`.
+   */
+  downloadTtsModel?(modelId: string): Promise<{
+    /** Whether a new download was started (false if already installed or running). */
+    readonly started: boolean
+    /** Target TTS model identifier. */
+    readonly modelId: string
+    /** Destination directory where the model will be extracted. */
+    readonly modelsDir: string
+  }>
+  /**
+   * Cancels an active local TTS model download.
+   *
+   * @param modelId Identifier of the model download to cancel.
+   */
+  cancelTtsDownload?(modelId: string): Promise<boolean>
+  /**
+   * Deletes an installed local TTS model directory from `modelsDir` to reclaim disk space.
+   *
+   * @param modelId Identifier of the installed TTS model to remove.
+   */
+  deleteTtsModel?(modelId: string): Promise<DesktopVideoTtsStatus>
+  /**
+   * Synthesizes speech from text via Edge Neural TTS, Cloud API, or local Sherpa-ONNX and returns a ready-to-play probed media asset.
+   *
+   * @param req Speech text, backend mode, voice/model selection, and output options.
+   */
+  synthesizeSpeech?(req: DesktopVideoSynthesizeSpeechRequest): Promise<DesktopVideoProbeResult>
+  /**
+   * Subscribes to live local TTS model download progress updates.
+   *
+   * @param listener Callback invoked with each TTS download progress update.
+   */
+  onTtsDownload?(listener: (event: DesktopVideoTtsDownloadProgress) => void): () => void
 }
 
 /** What `Desktop.pick` asks for. */

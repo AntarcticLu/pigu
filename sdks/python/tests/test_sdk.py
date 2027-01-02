@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
+import platform
 import shutil
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -18,7 +21,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(SDK_ROOT))
 
-from pigu_sdk import Pigu, PiguRpc  # noqa: E402
+from pigu_sdk import (  # noqa: E402
+    Pigu,
+    PiguRpc,
+    PiguRpcError,
+    attachment_from_file,
+    ensure_pigu_binary,
+)
 
 
 def _default_pigu_bin() -> str:
@@ -95,7 +104,31 @@ class _MockOpenAiServer:
                         str(m.get("content", "")) for m in messages if m.get("role") == "system"
                     )
                     tool_out = str(tool_msg.get("content", "")) if tool_msg else "no-tool"
-                    reply = f"PY-KERNEL-OK | tool={tool_out} | hasPersona={'Python Persona' in sys_text}"
+                    resp_fmt = body.get("response_format")
+                    is_json_fmt = isinstance(resp_fmt, dict) and resp_fmt.get("type") in ("json_object", "json_schema")
+                    tool_names = [
+                        t["function"].get("name", "")
+                        for t in tools
+                        if isinstance(t, dict) and isinstance(t.get("function"), dict)
+                    ]
+                    has_image = any(
+                        m.get("role") == "user"
+                        and isinstance(m.get("content"), list)
+                        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+                        for m in messages
+                    )
+                    if is_json_fmt:
+                        reply = json.dumps(
+                            {
+                                "ok": True,
+                                "hasBash": "bash" in tool_names,
+                                "hasImage": has_image,
+                                "hasAliceMem": "PY-ALICE-MEM" in sys_text,
+                                "hasBobMem": "PY-BOB-MEM" in sys_text,
+                            }
+                        )
+                    else:
+                        reply = f"PY-KERNEL-OK | tool={tool_out} | hasPersona={'Python Persona' in sys_text}"
                     chunks = [
                         {
                             "id": "cmpl-py-final",
@@ -112,6 +145,7 @@ class _MockOpenAiServer:
                             "id": "cmpl-py-final",
                             "object": "chat.completion.chunk",
                             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 90, "completion_tokens": 25, "total_tokens": 115},
                         },
                     ]
 
@@ -312,6 +346,169 @@ class TestPiguPythonSdk(unittest.TestCase):
             self.assertEqual(called, ["SKU-900"])
             self.assertIn("py-stdio-rpc", res["text"])
             self.assertIn("hasPersona=True", res["text"])
+
+    def test_v13_inline_providers_sandbox_namespaces_hooks_usage_and_binary_download(self) -> None:
+        empty_cfg = self.tmp_dir / "v13-empty-cfg"
+        data_dir = self.tmp_dir / "v13-data"
+        ws_dir = self.tmp_dir / "v13-ws"
+        for d in (empty_cfg, data_dir, ws_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        hook_log: List[str] = []
+
+        def before_prompt(sid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            if "BLOCK_ME" in str(payload.get("text", "")):
+                raise ValueError("Blocked by Python before_prompt hook")
+            hook_log.append("before")
+            return payload
+
+        def after_turn(result: Dict[str, Any]) -> None:
+            hook_log.append(f"after:{result['usage']['total']}")
+
+        with Pigu.spawn(
+            bin=self.pigu_bin,
+            directory=str(ws_dir),
+            data_dir=str(data_dir),
+            config_dir=str(empty_cfg),
+            tool_profile="chat",
+            auto_approve=True,
+            providers=[
+                {
+                    "id": "py-inline",
+                    "protocol": "openai-chat",
+                    "apiKey": "py-inline-key",
+                    "baseUrl": self.mock.base_url,
+                    "models": ["py-chat"],
+                    "defaultModel": "py-chat",
+                }
+            ],
+            before_prompt=before_prompt,
+            after_turn=after_turn,
+        ) as pigu:
+            self.assertTrue(any(p["id"] == "py-inline" for p in pigu.providers()))
+            pigu.memory.upsert(scope="global", namespace="py_alice", title="Alice", content="PY-ALICE-MEM")
+            pigu.memory.upsert(scope="global", namespace="py_bob", title="Bob", content="PY-BOB-MEM")
+
+            s_alice = pigu.sessions.create(
+                namespace="py_alice",
+                tool_profile="full",
+                model={"providerID": "py-inline", "id": "py-chat"},
+            )
+            s_bob = pigu.sessions.create(
+                namespace="py_bob",
+                model={"providerID": "py-inline", "id": "py-chat"},
+            )
+            self.assertEqual([s["id"] for s in pigu.sessions.list(namespace="py_alice")], [s_alice["id"]])
+            self.assertEqual([s["id"] for s in pigu.sessions.list(namespace="py_bob")], [s_bob["id"]])
+
+            with self.assertRaises(ValueError):
+                pigu.sessions.ask(s_alice["id"], "Please BLOCK_ME now")
+
+            png_path = ws_dir / "tiny.png"
+            png_path.write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+                b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            att = attachment_from_file(png_path)
+            self.assertEqual(att["mime"], "image/png")
+
+            res = pigu.sessions.ask(
+                s_alice["id"],
+                "Return JSON audit",
+                files=[att],
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+            )
+            self.assertEqual(res["outcome"], "succeeded")
+            self.assertEqual(res["usage"]["input"], 90)
+            self.assertEqual(res["usage"]["output"], 25)
+            self.assertEqual(res["usage"]["total"], 115)
+            parsed = res["json"]
+            self.assertIsInstance(parsed, dict)
+            self.assertTrue(parsed["ok"])
+            self.assertFalse(parsed["hasBash"])
+            self.assertTrue(parsed["hasImage"])
+            self.assertTrue(parsed["hasAliceMem"])
+            self.assertFalse(parsed["hasBobMem"])
+            self.assertEqual(hook_log, ["before", "after:115"])
+
+        # RPC parity under chat sandbox
+        rpc_data = self.tmp_dir / "v13-rpc-data"
+        rpc_data.mkdir(parents=True, exist_ok=True)
+        with PiguRpc.spawn(
+            bin=self.pigu_bin,
+            directory=str(ws_dir),
+            data_dir=str(rpc_data),
+            config_dir=str(empty_cfg),
+            tool_profile="chat",
+            namespace="py_rpc_ns",
+            auto_approve=True,
+            providers=[
+                {
+                    "id": "rpc-py-inline",
+                    "protocol": "openai-chat",
+                    "apiKey": "k",
+                    "baseUrl": self.mock.base_url,
+                    "models": ["m"],
+                }
+            ],
+        ) as rpc:
+            rpc.memory.upsert(scope="global", namespace="py_rpc_ns", title="RPC", content="isolated")
+            snap = rpc.memory.snapshot(namespace="py_rpc_ns")
+            self.assertEqual(len(snap["items"]), 1)
+            with self.assertRaises(PiguRpcError):
+                rpc.fs.list()
+
+        # Verify ensure_pigu_binary SHA-256 validation (POSIX tar.gz)
+        if os.name != "nt":
+            dl_dir = self.tmp_dir / "dl"
+            stage_bin = dl_dir / "stage" / "bin"
+            cache_dir = dl_dir / "cache"
+            stage_bin.mkdir(parents=True, exist_ok=True)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (stage_bin / "pigu").write_text("#!/bin/sh\necho py-dl-ok\n", encoding="utf-8")
+            arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+            os_slug = "darwin" if platform.system().lower() == "darwin" else "linux"
+            asset_name = f"pigu-cli-{os_slug}-{arch}.tar.gz"
+            archive_path = dl_dir / asset_name
+            with tarfile.open(archive_path, "w:gz") as tf:
+                tf.add(stage_bin / "pigu", arcname="bin/pigu")
+            archive_bytes = archive_path.read_bytes()
+            sha = hashlib.sha256(archive_bytes).hexdigest()
+            serve_bad = [False]
+
+            class DlHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path == f"/{asset_name}":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(archive_bytes)
+                    elif self.path == "/SHA256SUMS.txt":
+                        digest = ("0" * 64) if serve_bad[0] else sha
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(f"{digest}  {asset_name}\n".encode("utf-8"))
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            dl_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DlHandler)
+            threading.Thread(target=dl_srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{dl_srv.server_port}"
+                bin_path = ensure_pigu_binary(version="1.3.0-py", download_base_url=base, cache_dir=cache_dir)
+                self.assertTrue(Path(bin_path).is_file())
+                self.assertIn("py-dl-ok", Path(bin_path).read_text(encoding="utf-8"))
+
+                serve_bad[0] = True
+                with self.assertRaises(RuntimeError):
+                    ensure_pigu_binary(version="1.3.0-bad", download_base_url=base, cache_dir=cache_dir)
+            finally:
+                dl_srv.shutdown()
+                dl_srv.server_close()
 
 
 if __name__ == "__main__":

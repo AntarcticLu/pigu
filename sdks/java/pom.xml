@@ -6,7 +6,7 @@
 
     <groupId>com.pigu</groupId>
     <artifactId>pigu-sdk</artifactId>
-    <version>1.2.7</version>
+    <version>1.2.8</version>
     <packaging>jar</packaging>
 
     <name>Pigu Java SDK</name>

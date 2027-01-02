@@ -106,6 +106,28 @@ impl ExternalSourceApp {
         }
     }
 
+    /// Resolves a native CLI engine from a `(provider_id, model_id)` pair such as
+    /// `("local", "codex/gpt-5.4")`, `("local:agy", "...")`, or `("claude", "sonnet")`.
+    #[must_use]
+    pub fn from_model_ref(provider_id: &str, model_id: &str) -> Option<Self> {
+        if let Some(rest) = provider_id
+            .strip_prefix("local:")
+            .or_else(|| provider_id.strip_prefix("local/"))
+            && let Some(engine) = Self::from_slug(rest)
+        {
+            return Some(engine);
+        }
+        if provider_id == "local"
+            || provider_id == "native-cli"
+            || provider_id.starts_with("local:")
+            || provider_id.starts_with("local/")
+        {
+            let slug = model_id.split(['/', ':']).next().map_or("", str::trim);
+            return Self::from_slug(slug);
+        }
+        Self::from_slug(provider_id)
+    }
+
     /// Infers the source app from a deterministic external session ID (`ses_ext_<source>_<sha1>`).
     #[must_use]
     pub fn from_session_id(session_id: &str) -> Option<Self> {
@@ -467,6 +489,79 @@ pub struct SessionForkInput {
     pub before: Option<String>,
 }
 
+/// Built-in tool security profile restricting which tools a session or server exposes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolProfile {
+    /// Full workspace agent profile: all built-in, VS Code, MCP, and SDK callback tools (default).
+    #[default]
+    Full,
+    /// Safe conversational / public `SaaS` profile: disables host filesystem, shell, VS Code,
+    /// sandbox, skill, subagent/swarm, and native-CLI execution; allows safe non-host tools
+    /// (`memory_*`, `websearch`, `webfetch`, `todowrite`, `question`), SDK callback tools, and MCP.
+    Chat,
+    /// Locked-down no-tool profile: disables all built-in tools (only explicitly allowlisted tools
+    /// in `allowedTools` remain exposed).
+    None,
+}
+
+impl ToolProfile {
+    /// Canonical lowercase wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Chat => "chat",
+            Self::None => "none",
+        }
+    }
+
+    /// Parses a case-insensitive profile name (`"full"`, `"chat"`, `"none"`).
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" => Some(Self::Full),
+            "chat" | "safe" => Some(Self::Chat),
+            "none" | "off" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Combines a server-level security ceiling (`self`) with a per-session request so a session
+    /// can tighten restrictions but never weaken the server's ceiling.
+    #[must_use]
+    pub const fn restrict_with(self, requested: Self) -> Self {
+        match (self, requested) {
+            (Self::None, _) | (_, Self::None) => Self::None,
+            (Self::Chat, _) | (_, Self::Chat) => Self::Chat,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
+}
+
+/// Structured output format constraint forwarded to cloud model providers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Standard unstructured text output.
+    Text,
+    /// Valid JSON object output (`{ "type": "json_object" }`).
+    JsonObject,
+    /// JSON conforming to an explicit JSON Schema (`{ "type": "json_schema", ... }`).
+    JsonSchema {
+        /// Identifier name for the schema (e.g. `"extraction_result"`).
+        name: String,
+        /// Optional human-readable description of the schema.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// JSON Schema object describing the required output structure.
+        schema: Value,
+        /// Request strict schema enforcement where supported by the provider (defaults to `true`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict: Option<bool>,
+    },
+}
+
 /// Full wire-compatible session info returned by `GET /api/session`, `POST /api/session`, `GET /api/session/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -475,6 +570,9 @@ pub struct SessionInfo {
     /// Owning project ID.
     #[serde(rename = "projectID")]
     pub project_id: String,
+    /// Optional multi-tenant / user isolation namespace (e.g. `"user_123"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Optional parent session ID.
     #[serde(rename = "parentID", skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -562,6 +660,37 @@ pub struct SessionCreateInput {
     /// Optional custom system prompt addendum persisted in session metadata (`systemPrompt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    /// Optional multi-tenant / user isolation namespace (`[a-zA-Z0-9._:-]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Optional built-in tool security profile (`"full"`, `"chat"`, or `"none"`).
+    #[serde(
+        rename = "toolProfile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_profile: Option<ToolProfile>,
+    /// Optional explicit allowlist of tool names permitted in this session.
+    #[serde(
+        rename = "allowedTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Optional explicit denylist of tool names blocked in this session.
+    #[serde(
+        rename = "disabledTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disabled_tools: Option<Vec<String>>,
+    /// Optional default structured output format constraint for all turns in this session.
+    #[serde(
+        rename = "responseFormat",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_format: Option<ResponseFormat>,
     /// Optional initial metadata.
     #[serde(default)]
     pub metadata: Option<Value>,
@@ -694,6 +823,21 @@ pub struct SessionPromptInput {
     /// Optional arbitrary metadata.
     #[serde(default)]
     pub metadata: Option<Value>,
+    /// Optional per-turn reasoning effort / thinking variant override (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"off"`).
+    #[serde(
+        rename = "reasoningEffort",
+        alias = "variant",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<String>,
+    /// Optional per-turn structured output format constraint (`text`, `json_object`, or `json_schema`).
+    #[serde(
+        rename = "responseFormat",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_format: Option<ResponseFormat>,
     /// Delivery mode (`steer` default, or `queue`).
     #[serde(default)]
     pub delivery: InboxDelivery,
@@ -711,6 +855,8 @@ impl Default for SessionPromptInput {
             skills: Vec::new(),
             agents: Vec::new(),
             metadata: None,
+            reasoning_effort: None,
+            response_format: None,
             delivery: InboxDelivery::Steer,
             resume: true,
         }
@@ -951,7 +1097,7 @@ pub enum AssistantContent {
     Tool {
         /// Provider/model tool call ID (`call_...`).
         id: String,
-        /// Tool name (e.g. `"read"`, `"shell"`, `"vscode_open_file"`).
+        /// Tool name (e.g. `"read"`, `"shell"`, `"render_html"`).
         name: String,
         /// Whether this tool was executed locally.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1287,8 +1433,8 @@ pub enum SessionMessage {
         /// Process exit code.
         #[serde(
             default,
-            alias = "exit",
-            rename = "exitCode",
+            alias = "exitCode",
+            rename = "exit",
             skip_serializing_if = "Option::is_none"
         )]
         exit_code: Option<i32>,

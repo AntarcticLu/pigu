@@ -42,32 +42,10 @@ pub(crate) type HtmlPatcher = Arc<dyn Fn(String) -> String + Send + Sync>;
 pub(crate) struct LoopbackProxy {
     /// Local loopback origin, e.g. `http://127.0.0.1:54321`.
     pub(crate) origin: String,
-    /// Bound loopback TCP port.
-    pub(crate) port: u16,
-    upstream: Arc<RwLock<Option<String>>>,
-    cookie_jar: Option<Arc<RwLock<HashMap<String, String>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl LoopbackProxy {
-    /// Updates the upstream HTTP origin dynamically (e.g. when `code serve-web` starts or restarts).
-    pub(crate) fn set_upstream(&self, upstream_origin: Option<String>) {
-        let normalized = upstream_origin.map(|u| u.trim_end_matches('/').to_owned());
-        let changed = self.upstream.write().is_ok_and(|mut guard| {
-            let prev = guard.as_deref();
-            let next = normalized.as_deref();
-            let is_different = prev != next;
-            *guard = normalized;
-            is_different
-        });
-        if changed
-            && let Some(jar) = &self.cookie_jar
-            && let Ok(mut map) = jar.write()
-        {
-            map.clear();
-        }
-    }
-
     /// Stops the proxy server cleanly.
     pub(crate) fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -156,9 +134,9 @@ pub(crate) async fn spawn_loopback_proxy_with_routes(
         .then(|| Arc::new(RwLock::new(HashMap::new())));
 
     let state = ProxyState {
-        upstream: Arc::clone(&upstream),
+        upstream,
         authorization: config.authorization,
-        cookie_jar: cookie_jar.clone(),
+        cookie_jar,
         html_patcher: config.html_patcher,
         enable_cors: config.enable_cors,
         preserve_host: config.preserve_host,
@@ -187,9 +165,6 @@ pub(crate) async fn spawn_loopback_proxy_with_routes(
 
     Ok(LoopbackProxy {
         origin,
-        port,
-        upstream,
-        cookie_jar,
         shutdown_tx: Some(shutdown_tx),
     })
 }

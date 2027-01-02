@@ -17,7 +17,7 @@ use pigu_schema::api::LocationRef;
 use pigu_schema::event::event_types;
 use pigu_schema::mobile::ImportRobotPayload;
 use pigu_schema::provider::ModelRef;
-use pigu_schema::session::{SessionCreateInput, SessionPromptInput};
+use pigu_schema::session::{SessionCreateInput, SessionPromptInput, ToolProfile};
 use pigu_server::state::run_external_sync_and_repair;
 use pigu_server::{PiguServerConfig, PiguServerState};
 use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
@@ -56,9 +56,18 @@ enum Commands {
         /// Override Pigu data directory.
         #[arg(long, env = "PIGU_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Override Pigu configuration directory (keeps host `~/.config/pigu` untouched).
+        #[arg(long, env = "PIGU_CONFIG_DIR")]
+        config_dir: Option<PathBuf>,
         /// Automatically approve all tool permission prompts (headless SDK / automation mode).
         #[arg(long, env = "PIGU_AUTO_APPROVE")]
         auto_approve: bool,
+        /// Default/ceiling tool security profile (`full`, `chat`, or `none`).
+        #[arg(long, env = "PIGU_TOOL_PROFILE", default_value = "full")]
+        tool_profile: String,
+        /// Optional default multi-tenant isolation namespace applied to sessions and memory.
+        #[arg(long, env = "PIGU_NAMESPACE")]
+        namespace: Option<String>,
     },
     /// Start a full-duplex stdio JSON-RPC 2.0 session server for cross-language SDKs (no TCP port).
     Rpc {
@@ -68,9 +77,18 @@ enum Commands {
         /// Override Pigu data directory.
         #[arg(long, env = "PIGU_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Override Pigu configuration directory (keeps host `~/.config/pigu` untouched).
+        #[arg(long, env = "PIGU_CONFIG_DIR")]
+        config_dir: Option<PathBuf>,
         /// Automatically approve all tool permission prompts.
         #[arg(short = 'y', long, env = "PIGU_AUTO_APPROVE")]
         auto_approve: bool,
+        /// Default/ceiling tool security profile (`full`, `chat`, or `none`).
+        #[arg(long, env = "PIGU_TOOL_PROFILE", default_value = "full")]
+        tool_profile: String,
+        /// Optional default multi-tenant isolation namespace applied to sessions and memory.
+        #[arg(long, env = "PIGU_NAMESPACE")]
+        namespace: Option<String>,
     },
     /// Manage the background Pigu daemon (`status`, `start`, `stop`, `restart`, `get`).
     Service {
@@ -245,13 +263,51 @@ async fn main() -> Result<()> {
             port,
             password,
             data_dir,
+            config_dir,
             auto_approve,
-        } => run_serve(hostname, port, password, data_dir, auto_approve).await,
+            tool_profile,
+            namespace,
+        } => {
+            let parsed_profile = ToolProfile::parse_str(&tool_profile).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --tool-profile `{tool_profile}` (expected `full`, `chat`, or `none`)"
+                )
+            })?;
+            run_serve(ServeArgs {
+                hostname,
+                port,
+                password,
+                data_dir,
+                config_dir,
+                auto_approve,
+                tool_profile: parsed_profile,
+                namespace,
+            })
+            .await
+        }
         Commands::Rpc {
             dir,
             data_dir,
+            config_dir,
             auto_approve,
-        } => rpc::run_rpc(dir, data_dir, auto_approve).await,
+            tool_profile,
+            namespace,
+        } => {
+            let parsed_profile = ToolProfile::parse_str(&tool_profile).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --tool-profile `{tool_profile}` (expected `full`, `chat`, or `none`)"
+                )
+            })?;
+            rpc::run_rpc(rpc::RpcLaunchArgs {
+                dir,
+                data_dir,
+                config_dir,
+                auto_approve,
+                tool_profile: parsed_profile,
+                namespace,
+            })
+            .await
+        }
         Commands::Service { action } => run_service(action).await,
         Commands::Run {
             prompt,
@@ -286,18 +342,26 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run_serve(
+struct ServeArgs {
     hostname: String,
     port: u16,
     password: Option<String>,
     data_dir: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
     auto_approve: bool,
-) -> Result<()> {
+    tool_profile: ToolProfile,
+    namespace: Option<String>,
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
     let mut paths = PiguPaths::resolve();
-    if let Some(custom_data) = data_dir {
+    if let Some(custom_data) = args.data_dir {
         paths.data_dir.clone_from(&custom_data);
         paths.db_path = custom_data.join("pigu.db");
         paths.legacy_db_path = None;
+    }
+    if let Some(custom_config) = args.config_dir {
+        paths.config_dir = custom_config;
     }
 
     let db = PiguDb::open(&OpenOptions::with_legacy_migration(
@@ -306,11 +370,11 @@ async fn run_serve(
     ))?;
     log_migration_outcome(db.migration_outcome());
 
-    let listener = TcpListener::bind((hostname.as_str(), port)).await?;
+    let listener = TcpListener::bind((args.hostname.as_str(), args.port)).await?;
     let bound_addr = listener.local_addr()?;
     let listen_url = format!("http://{bound_addr}");
 
-    let resolved_password = password.filter(|p| !p.is_empty()).or_else(|| {
+    let resolved_password = args.password.filter(|p| !p.is_empty()).or_else(|| {
         std::env::var("OPENCODE_SERVER_PASSWORD")
             .ok()
             .filter(|p| !p.is_empty())
@@ -320,7 +384,11 @@ async fn run_serve(
     config.advertised_urls = vec![listen_url.clone()];
     config.password = resolved_password;
 
-    let state = PiguServerState::with_db_options(config, db, auto_approve);
+    let state = PiguServerState::with_db_options(config, db, args.auto_approve);
+    if let Some(engine) = state.engine() {
+        engine.set_default_tool_profile(args.tool_profile);
+        engine.set_default_namespace(args.namespace.as_deref());
+    }
     println!("pigu server listening on {listen_url}");
 
     pigu_server::serve(listener, state, shutdown_signal()).await?;
@@ -374,6 +442,7 @@ async fn run_prompt(args: RunPromptArgs) -> Result<()> {
             config_dir: paths.config_dir.clone(),
             memory_data_dir: paths.data_dir.clone(),
             auto_approve_permissions: args.yes,
+            ..SessionEngineConfig::default()
         },
         db,
         providers,
@@ -403,16 +472,18 @@ async fn run_prompt(args: RunPromptArgs) -> Result<()> {
         })
     });
 
-    let session = engine.create_session(&SessionCreateInput {
-        id: args.session,
-        location: Some(LocationRef {
-            directory: workspace.display().to_string(),
-        }),
-        agent: args.agent,
-        model,
-        system: args.system,
-        ..SessionCreateInput::default()
-    })?;
+    let session = engine
+        .create_session(&SessionCreateInput {
+            id: args.session,
+            location: Some(LocationRef {
+                directory: workspace.display().to_string(),
+            }),
+            agent: args.agent,
+            model,
+            system: args.system,
+            ..SessionCreateInput::default()
+        })
+        .await?;
 
     let mut events = engine.bus().subscribe();
     let sid_filter = session.id.clone();
@@ -528,7 +599,7 @@ async fn run_prompt(args: RunPromptArgs) -> Result<()> {
     engine.wait(&session.id).await?;
     let (final_text, outcome, failure_message) = printer.await.unwrap_or_default();
     if json_mode {
-        let latest = engine.get_session(&session.id).ok();
+        let latest = engine.get_session(&session.id).await.ok();
         println!(
             "{}",
             serde_json::json!({
@@ -703,6 +774,7 @@ async fn run_robots(action: RobotCommands) -> Result<()> {
             config_dir: paths.config_dir,
             memory_data_dir: paths.data_dir.clone(),
             auto_approve_permissions: false,
+            ..SessionEngineConfig::default()
         },
         db,
         providers,

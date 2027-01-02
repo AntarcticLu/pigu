@@ -73,6 +73,7 @@ export function createTimelineCache(
         const agents = select(() => data.agents)
         // Local file links are not held: each view provides its own link handling for its session.
         const readImage = select(() => markdown?.readImage)
+        const readMedia = select(() => markdown?.readMedia)
         const openSession = select(() => markdown?.openSession)
         const sessionTitle = select(() => markdown?.sessionTitle)
         const turnDiff = select(() => data.turnDiff)
@@ -134,6 +135,7 @@ export function createTimelineCache(
                 sessionHref: data.sessionHref,
                 readMedia: data.readMedia,
                 peekMedia: data.peekMedia,
+                sendPrompt: data.sendPrompt,
                 shellRunning: data.shellRunning,
                 // A hidden running shell stops polling its output and resumes from its cursor once selected.
                 get shellOutput() {
@@ -149,6 +151,9 @@ export function createTimelineCache(
                   {
                     get readImage() {
                       return readImage()
+                    },
+                    get readMedia() {
+                      return readMedia()
                     },
                     get openSession() {
                       return openSession()

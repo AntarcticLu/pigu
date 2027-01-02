@@ -10,6 +10,11 @@ export default {
   "view.copy": "Copy code",
   "view.download": "Download HTML",
   "view.delete": "Remove preview",
+  "view.applyPreview": "Save & preview",
+  "view.saveSource": "Save changes",
+  "view.resetSource": "Reset edits",
+  "view.unsaved": "Unsaved",
+  "view.saved": "Sandbox updated",
   "empty.title": "Interactive Sandbox",
   "empty.description":
     "Ask AI to create an interactive HTML, React (TSX/JSX), or SVG widget, or click the Preview button on any code block in chat.",

@@ -204,7 +204,13 @@ fn sse_event_stream(
                         break;
                     }
                 }
-                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "SSE subscriber lagged behind broadcast bus; closing stream to trigger client resync"
+                    );
+                    break;
+                }
                 Err(RecvError::Closed) => break,
             }
         }
@@ -523,6 +529,9 @@ pub struct SessionListQuery {
     /// Optional project filter.
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional multi-tenant / user isolation namespace filter.
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// Optional exact workspace directory filter.
     #[serde(default)]
     pub directory: Option<String>,
@@ -572,21 +581,32 @@ pub async fn session_list(
         .as_deref()
         .is_some_and(|o| o.eq_ignore_ascii_case("asc"));
 
-    let (items, has_more) = engine.list_sessions(&SessionListFilter {
-        project_id: query.project,
-        directory: query.directory,
-        parent_id,
-        roots_only,
-        search: query.search,
-        include_archived: query.archived.unwrap_or(false),
-        ascending,
-        limit,
-        offset,
-    })?;
+    let namespace = query
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| engine.default_namespace());
+
+    let (items, has_more) = engine
+        .list_sessions(&SessionListFilter {
+            project_id: query.project,
+            namespace,
+            directory: query.directory,
+            parent_id,
+            roots_only,
+            search: query.search,
+            archived: query.archived,
+            ascending,
+            limit,
+            offset,
+        })
+        .await?;
 
     let cursor = Some(ListCursor {
         previous: (offset > 0).then(|| offset.saturating_sub(limit).to_string()),
-        next: has_more.then(|| offset.saturating_add(limit).to_string()),
+        next: has_more.then(|| offset.saturating_add(items.len()).to_string()),
     });
 
     Ok(Json(PaginatedResponse {
@@ -601,7 +621,7 @@ pub async fn session_create(
     Json(input): Json<SessionCreateInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let info = engine.create_session(&input)?;
+    let info = engine.create_session(&input).await?;
     Ok(Json(json!({ "data": info })))
 }
 
@@ -625,7 +645,7 @@ pub async fn session_get(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let info = engine.get_session(&session_id)?;
+    let info = engine.get_session(&session_id).await?;
     Ok(Json(json!({ "data": info })))
 }
 
@@ -636,7 +656,7 @@ pub async fn session_update(
     Json(patch): Json<SessionUpdateInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    let _ = engine.update_session(&session_id, &patch)?;
+    let _ = engine.update_session(&session_id, &patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -667,7 +687,7 @@ pub async fn session_view(
     Json(body): Json<SessionViewInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.mark_viewed(&session_id, body.idle)?;
+    engine.mark_viewed(&session_id, body.idle).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -685,7 +705,7 @@ pub async fn session_switch_agent(
     Json(body): Json<SwitchAgentInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.switch_agent(&session_id, &body.agent)?;
+    engine.switch_agent(&session_id, &body.agent).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -703,7 +723,7 @@ pub async fn session_switch_model(
     Json(body): Json<SwitchModelInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.switch_model(&session_id, &body.model)?;
+    engine.switch_model(&session_id, &body.model).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -787,7 +807,7 @@ pub async fn session_background(
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    let _ = engine.get_session(&session_id)?;
+    let _ = engine.get_session(&session_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -844,7 +864,9 @@ pub async fn session_import(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let dir_override = input.location.as_ref().map(|l| l.directory.as_str());
-    let imported = engine.import_session(&input.info, &input.messages, dir_override)?;
+    let imported = engine
+        .import_session(&input.info, &input.messages, dir_override)
+        .await?;
     Ok(Json(json!({ "data": imported })))
 }
 
@@ -897,7 +919,7 @@ pub async fn session_fork(
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
     let before = body.and_then(|b| b.0.before);
-    let forked = engine.fork_session(&session_id, before.as_deref())?;
+    let forked = engine.fork_session(&session_id, before.as_deref()).await?;
     Ok(Json(json!({ "data": forked })))
 }
 
@@ -933,7 +955,7 @@ pub async fn session_context(
     if session_id.starts_with("ses_ext_") {
         state.refresh_external_session_on_demand(&session_id).await;
     }
-    let ctx = engine.load_context(&session_id)?;
+    let ctx = engine.load_context(&session_id).await?;
     Ok(Json(json!({ "data": ctx })))
 }
 
@@ -943,7 +965,7 @@ pub async fn session_inbox_list(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let items = engine.list_inbox(&session_id)?;
+    let items = engine.list_inbox(&session_id).await?;
     Ok(Json(json!({ "data": items })))
 }
 
@@ -953,7 +975,7 @@ pub async fn session_inbox_cancel(
     Path((session_id, inbox_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.cancel_inbox(&session_id, &inbox_id)?;
+    engine.cancel_inbox(&session_id, &inbox_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -964,7 +986,9 @@ pub async fn session_inbox_update(
     Json(body): Json<SessionInboxUpdateInput>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    engine.update_inbox_delivery(&session_id, &inbox_id, body.delivery)?;
+    engine
+        .update_inbox_delivery(&session_id, &inbox_id, body.delivery)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1015,7 +1039,10 @@ pub async fn session_message_list(
     Query(query): Query<MessageListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    if session_id.starts_with("ses_ext_") {
+    if session_id.starts_with("ses_ext_")
+        && query.cursor.is_none()
+        && !engine.is_active(&session_id).await
+    {
         state.refresh_external_session_on_demand(&session_id).await;
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
@@ -1043,14 +1070,16 @@ pub async fn session_message_list(
     let descending = !order_str.eq_ignore_ascii_case("asc");
     let canonical_order = if descending { "desc" } else { "asc" };
 
-    let (messages, has_more) = engine.list_messages_with_cursor(
-        &session_id,
-        limit,
-        numeric_offset,
-        descending,
-        decoded_cursor.as_ref().map(|c| c.id.as_str()),
-        decoded_cursor.as_ref().map(|c| c.direction.as_str()),
-    )?;
+    let (messages, has_more) = engine
+        .list_messages_with_cursor(
+            &session_id,
+            limit,
+            numeric_offset,
+            descending,
+            decoded_cursor.as_ref().map(|c| c.id.as_str()),
+            decoded_cursor.as_ref().map(|c| c.direction.as_str()),
+        )
+        .await?;
 
     let first_id = messages
         .first()
@@ -1095,7 +1124,7 @@ pub async fn session_message_get(
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let msg = engine.get_message(&session_id, &message_id)?;
+    let msg = engine.get_message(&session_id, &message_id).await?;
     Ok(Json(json!({ "data": msg })))
 }
 
@@ -1121,7 +1150,7 @@ pub async fn session_permission_list(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let _ = engine.get_session(&session_id)?;
+    let _ = engine.get_session(&session_id).await?;
     let list = engine.permissions().list_for_session(&session_id).await;
     Ok(Json(json!({ "data": list })))
 }
@@ -1218,18 +1247,18 @@ pub async fn permission_saved_list(
     raw_uri: axum::http::Uri,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
+    let db = engine
+        .db()
+        .ok_or_else(|| ApiError::unavailable("pigu-db", "SQLite store unavailable"))?;
     let project_id = if let Some(pid) = query.project_id {
         pid
     } else {
         let dir = resolve_location_directory(&state, raw_uri.query(), &headers);
-        engine
-            .db()
-            .find_project_by_directory(&dir)?
+        db.find_project_by_directory(&dir)?
             .map(|p| p.id)
             .unwrap_or_default()
     };
-    let rows: Vec<Value> = engine
-        .db()
+    let rows: Vec<Value> = db
         .list_saved_permissions(&project_id)?
         .iter()
         .map(to_wire_permission_saved)
@@ -1244,11 +1273,11 @@ pub async fn permission_saved_update(
     Json(body): Json<PermissionSavedUpdateInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let updated = engine.db().update_saved_permission(
-        &id,
-        body.action.as_deref(),
-        body.resource.as_deref(),
-    )?;
+    let db = engine
+        .db()
+        .ok_or_else(|| ApiError::unavailable("pigu-db", "SQLite store unavailable"))?;
+    let updated =
+        db.update_saved_permission(&id, body.action.as_deref(), body.resource.as_deref())?;
     Ok(Json(json!({ "data": to_wire_permission_saved(&updated) })))
 }
 
@@ -1258,7 +1287,10 @@ pub async fn permission_saved_remove(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let engine = require_engine(&state)?;
-    let _ = engine.db().remove_saved_permission(&id)?;
+    let db = engine
+        .db()
+        .ok_or_else(|| ApiError::unavailable("pigu-db", "SQLite store unavailable"))?;
+    let _ = db.remove_saved_permission(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1296,7 +1328,7 @@ pub async fn session_form_list(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let engine = require_engine(&state)?;
-    let _ = engine.get_session(&session_id)?;
+    let _ = engine.get_session(&session_id).await?;
     let forms = engine.forms().list_pending_for_session(&session_id).await;
     Ok(Json(json!({ "data": forms })))
 }

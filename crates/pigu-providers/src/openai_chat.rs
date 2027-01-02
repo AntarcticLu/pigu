@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use pigu_schema::provider::ProviderProtocol;
-use pigu_schema::session::{TokenCacheUsage, TokenUsage};
+use pigu_schema::session::{ResponseFormat, TokenCacheUsage, TokenUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -204,6 +204,41 @@ fn build_chat_body(request: &ChatRequest, base_url: &str) -> Value {
     if let Some(temp) = request.temperature {
         body.insert("temperature".to_owned(), Value::from(temp));
     }
+    if let Some(ref fmt) = request.response_format {
+        match fmt {
+            ResponseFormat::Text => {}
+            ResponseFormat::JsonObject => {
+                body.insert(
+                    "response_format".to_owned(),
+                    json!({ "type": "json_object" }),
+                );
+            }
+            ResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                strict,
+            } => {
+                let mut js = json!({
+                    "name": name,
+                    "schema": schema,
+                    "strict": strict.unwrap_or(true),
+                });
+                if let Some(desc) = description.as_deref().filter(|s| !s.trim().is_empty())
+                    && let Some(map) = js.as_object_mut()
+                {
+                    map.insert("description".to_owned(), Value::String(desc.to_owned()));
+                }
+                body.insert(
+                    "response_format".to_owned(),
+                    json!({
+                        "type": "json_schema",
+                        "json_schema": js,
+                    }),
+                );
+            }
+        }
+    }
     if let Some(variant) = request
         .model
         .variant
@@ -317,7 +352,7 @@ impl LlmProvider for OpenAiChatProvider {
         let mut byte_stream = resp.bytes_stream();
         let idle_timeout = stream_idle_timeout();
 
-        while let Some(bytes) =
+        'stream: while let Some(bytes) =
             next_stream_chunk(&mut byte_stream, &cancel, &self.provider_id, idle_timeout).await?
         {
             for frame in parser.push(&bytes) {
@@ -330,7 +365,7 @@ impl LlmProvider for OpenAiChatProvider {
                 )
                 .await?
                 {
-                    break;
+                    break 'stream;
                 }
             }
         }
@@ -509,17 +544,34 @@ async fn handle_chat_frame(
         // Streaming tool call deltas
         if let Some(tc_list) = delta.get("tool_calls").and_then(Value::as_array) {
             for tc in tc_list {
-                let idx = usize::try_from(tc.get("index").and_then(Value::as_u64).unwrap_or(0))
-                    .unwrap_or(0);
+                let incoming_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let idx = if let Some(explicit) = tc.get("index").and_then(Value::as_u64) {
+                    usize::try_from(explicit).unwrap_or(0)
+                } else if let Some(id) = incoming_id {
+                    if let Some((&existing_idx, _)) =
+                        tool_calls.iter().find(|(_, entry)| entry.id == id)
+                    {
+                        existing_idx
+                    } else {
+                        tool_calls
+                            .keys()
+                            .next_back()
+                            .map_or(0, |last| last.saturating_add(1))
+                    }
+                } else {
+                    tool_calls.keys().next_back().copied().unwrap_or(0)
+                };
                 let entry = tool_calls.entry(idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str)
-                    && !id.is_empty()
-                {
+                if let Some(id) = incoming_id {
                     id.clone_into(&mut entry.id);
                 }
                 if let Some(func) = tc.get("function") {
                     if let Some(name) = func.get("name").and_then(Value::as_str)
                         && !name.is_empty()
+                        && entry.name.is_empty()
                     {
                         entry.name.push_str(name);
                     }
@@ -589,6 +641,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: Some(128),
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_1".into(),
             native_session_id: None,

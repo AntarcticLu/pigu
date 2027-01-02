@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop",
+  "description": "Desktop-only window, native dialog, and notification capabilities",
+  "platforms": ["macOS", "windows", "linux"],
+  "windows": ["main-window"],
+  "webviews": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-minimize",
+    "core:window:allow-close",
+    "dialog:default",
+    "notification:default"
+  ]
+}

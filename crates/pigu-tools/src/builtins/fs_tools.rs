@@ -149,6 +149,7 @@ impl Tool for ReadTool {
                     "mime": mime,
                     "bytes": bytes.len(),
                 })),
+                suspend_turn: false,
             });
         }
 
@@ -221,11 +222,11 @@ impl Tool for WriteTool {
         json!({
             "type": "object",
             "properties": {
-                "filePath": { "type": "string", "description": "Target file path" },
                 "path": { "type": "string", "description": "Target file path" },
-                "content": { "type": "string", "description": "Full file content to write" }
+                "content": { "type": "string", "description": "Full file content to write" },
+                "filePath": { "type": "string", "description": "Alias for path" }
             },
-            "required": ["content"]
+            "required": ["path", "content"]
         })
     }
 
@@ -262,6 +263,7 @@ impl Tool for WriteTool {
                 "path": path.display().to_string(),
                 "bytes": content.len(),
                 "filediff": filediff,
+                "files": [filediff],
             }),
         ))
     }
@@ -284,15 +286,16 @@ impl Tool for EditTool {
         json!({
             "type": "object",
             "properties": {
-                "filePath": { "type": "string", "description": "File path to edit" },
                 "path": { "type": "string", "description": "File path to edit" },
                 "oldString": { "type": "string", "description": "Exact existing text to replace" },
                 "newString": { "type": "string", "description": "Replacement text" },
                 "replaceAll": { "type": "boolean", "description": "Replace all occurrences instead of requiring uniqueness" },
+                "filePath": { "type": "string", "description": "Alias for path" },
                 "old_string": { "type": "string", "description": "Alias for oldString" },
                 "new_string": { "type": "string", "description": "Alias for newString" },
                 "replace_all": { "type": "boolean", "description": "Alias for replaceAll" }
-            }
+            },
+            "required": ["path", "oldString", "newString"]
         })
     }
 
@@ -347,6 +350,7 @@ impl Tool for EditTool {
                 "path": path.display().to_string(),
                 "replacements": applied,
                 "filediff": filediff,
+                "files": [filediff],
             }),
         ))
     }
@@ -502,6 +506,13 @@ fn build_file_diff_meta(path: &Path, cwd: &Path, before: &str, after: &str) -> V
     for line in added {
         let _ = writeln!(unified, "+{line}");
     }
+    let status = if before.is_empty() && !after.is_empty() {
+        "added"
+    } else if !before.is_empty() && after.is_empty() {
+        "deleted"
+    } else {
+        "modified"
+    };
     json!({
         "file": rel,
         "before": before,
@@ -509,6 +520,8 @@ fn build_file_diff_meta(path: &Path, cwd: &Path, before: &str, after: &str) -> V
         "additions": added.len(),
         "deletions": removed.len(),
         "diff": unified,
+        "patch": unified,
+        "status": status,
     })
 }
 
@@ -595,15 +608,19 @@ impl Tool for PatchTool {
         .await?;
 
         // Validate and stage all edits in memory before touching disk.
+        let mut originals: std::collections::BTreeMap<PathBuf, String> =
+            std::collections::BTreeMap::new();
         let mut staged: std::collections::BTreeMap<PathBuf, String> =
             std::collections::BTreeMap::new();
         for (path, old, new) in &parsed_edits {
             let content = if let Some(buf) = staged.get(path) {
                 buf.clone()
             } else {
-                tokio::fs::read_to_string(path).await.map_err(|e| {
+                let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
                     ToolError::Execution(format!("failed to read {}: {e}", path.display()))
-                })?
+                })?;
+                originals.insert(path.clone(), raw.clone());
+                raw
             };
             let (updated, _) =
                 apply_flexible_edit(&content, old, new, false).map_err(|reason| {
@@ -613,9 +630,12 @@ impl Tool for PatchTool {
         }
 
         let mut files_touched = Vec::with_capacity(staged.len());
+        let mut file_diffs = Vec::with_capacity(staged.len());
         for (path, updated) in staged {
+            let before = originals.get(&path).map_or("", String::as_str);
             tokio::fs::write(&path, updated.as_bytes()).await?;
             files_touched.push(path.display().to_string());
+            file_diffs.push(build_file_diff_meta(&path, &ctx.cwd, before, &updated));
         }
         Ok(ToolOutput::text_with_meta(
             format!(
@@ -623,7 +643,7 @@ impl Tool for PatchTool {
                 files_touched.len(),
                 files_touched.join(", ")
             ),
-            json!({ "files": files_touched }),
+            json!({ "files": file_diffs }),
         ))
     }
 }
@@ -739,29 +759,35 @@ async fn apply_unified_patch_text(patch_text: &str, ctx: &ToolContext) -> ToolRe
     .await?;
 
     let mut touched = Vec::new();
+    let mut file_diffs = Vec::new();
     for op in ops {
         match op {
             PatchOp::Add { path, content } => {
+                let before = tokio::fs::read_to_string(&path).await.unwrap_or_default();
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
                 tokio::fs::write(&path, content.as_bytes()).await?;
                 touched.push(path.display().to_string());
+                file_diffs.push(build_file_diff_meta(&path, &ctx.cwd, &before, &content));
             }
             PatchOp::Delete { path } => {
+                let before = tokio::fs::read_to_string(&path).await.unwrap_or_default();
                 tokio::fs::remove_file(&path).await.map_err(|e| {
                     ToolError::Execution(format!("failed deleting {}: {e}", path.display()))
                 })?;
                 touched.push(path.display().to_string());
+                file_diffs.push(build_file_diff_meta(&path, &ctx.cwd, &before, ""));
             }
             PatchOp::Update {
                 path,
                 move_to,
                 hunks,
             } => {
-                let mut current = tokio::fs::read_to_string(&path).await.map_err(|e| {
+                let original = tokio::fs::read_to_string(&path).await.map_err(|e| {
                     ToolError::Execution(format!("failed reading {}: {e}", path.display()))
                 })?;
+                let mut current = original.clone();
                 for (old, new) in hunks {
                     if old.is_empty() {
                         current.push_str(&new);
@@ -782,12 +808,13 @@ async fn apply_unified_patch_text(patch_text: &str, ctx: &ToolContext) -> ToolRe
                     let _ = tokio::fs::remove_file(&path).await;
                 }
                 touched.push(dest.display().to_string());
+                file_diffs.push(build_file_diff_meta(dest, &ctx.cwd, &original, &current));
             }
         }
     }
 
     Ok(ToolOutput::text_with_meta(
         format!("Patched {} file(s): {}", touched.len(), touched.join(", ")),
-        json!({ "files": touched }),
+        json!({ "files": file_diffs }),
     ))
 }

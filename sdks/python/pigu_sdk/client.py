@@ -18,6 +18,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
+from .binary import attachment_from_file, ensure_pigu_binary, resolve_pigu_binary
+
 
 class PiguApiError(RuntimeError):
     """Raised when the Pigu HTTP server returns a non-2xx status."""
@@ -49,6 +51,68 @@ def _read_service_registration(state_dir: Optional[Union[str, Path]] = None) -> 
     return None
 
 
+def _empty_usage() -> Dict[str, Any]:
+    return {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0,
+        "cost": 0.0,
+    }
+
+
+def _extract_turn_usage(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    tokens = data.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    inp = int(tokens.get("input", 0) or 0)
+    out = int(tokens.get("output", 0) or 0)
+    reas = int(tokens.get("reasoning", 0) or 0)
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    cr = int(cache.get("read", 0) or 0)
+    cw = int(cache.get("write", 0) or 0)
+    cost = float(data.get("cost", 0.0) or 0.0)
+    return {
+        "input": inp,
+        "output": out,
+        "reasoning": reas,
+        "cacheRead": cr,
+        "cacheWrite": cw,
+        "total": inp + out + reas + cr + cw,
+        "cost": cost,
+    }
+
+
+def _add_usage(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "input": a["input"] + b["input"],
+        "output": a["output"] + b["output"],
+        "reasoning": a["reasoning"] + b["reasoning"],
+        "cacheRead": a["cacheRead"] + b["cacheRead"],
+        "cacheWrite": a["cacheWrite"] + b["cacheWrite"],
+        "total": a["total"] + b["total"],
+        "cost": a["cost"] + b["cost"],
+    }
+
+
+def _try_parse_json(text: str) -> Any:
+    trimmed = text.strip()
+    if not trimmed:
+        return None
+    candidate = trimmed
+    if candidate.startswith("```") and candidate.endswith("```"):
+        candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    if not (candidate.startswith("{") or candidate.startswith("[")):
+        return None
+    try:
+        return json.loads(candidate)
+    except Exception:
+        return None
+
+
 def _map_stream_event(session_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
     ev_type = event.get("type", "")
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
@@ -60,7 +124,7 @@ def _map_stream_event(session_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "type": "tool_called",
             "name": str(data.get("name", "")),
-            "callID": data.get("callID"),
+            "callID": data.get("callID") or data.get("id"),
             "input": data.get("input"),
             "event": event,
         }
@@ -68,8 +132,8 @@ def _map_stream_event(session_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "type": "tool_success",
             "name": str(data.get("name", "")),
-            "callID": data.get("callID"),
-            "output": data.get("output"),
+            "callID": data.get("callID") or data.get("id"),
+            "output": data.get("output") if "output" in data else data.get("content"),
             "event": event,
         }
     if ev_type == "session.tool.failed":
@@ -78,20 +142,31 @@ def _map_stream_event(session_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "type": "tool_failed",
             "name": str(data.get("name", "")),
-            "callID": data.get("callID"),
+            "callID": data.get("callID") or data.get("id"),
             "error": msg,
             "event": event,
         }
+    if ev_type == "session.step.ended":
+        usage = _extract_turn_usage(data)
+        if usage is not None:
+            return {"type": "usage", "usage": usage, "event": event}
+        return {"type": "event", "event": event}
     if ev_type == "permission.asked":
         return {"type": "permission_asked", "request": data, "event": event}
     if ev_type == "session.execution.succeeded":
-        return {"type": "completed", "sessionID": session_id, "event": event}
+        return {"type": "completed", "sessionID": session_id, "usage": _extract_turn_usage(data), "event": event}
     if ev_type == "session.execution.failed":
         err = data.get("error")
         msg = err.get("message", "Session execution failed") if isinstance(err, dict) else "Session execution failed"
-        return {"type": "failed", "sessionID": session_id, "message": str(msg), "event": event}
+        return {
+            "type": "failed",
+            "sessionID": session_id,
+            "message": str(msg),
+            "usage": _extract_turn_usage(data),
+            "event": event,
+        }
     if ev_type == "session.execution.interrupted":
-        return {"type": "interrupted", "sessionID": session_id, "event": event}
+        return {"type": "interrupted", "sessionID": session_id, "usage": _extract_turn_usage(data), "event": event}
     return {"type": "event", "event": event}
 
 
@@ -161,8 +236,6 @@ class _ToolsNamespace:
         timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         self._client._ensure_callback_thread()
-        with self._client._lock:
-            self._client._tool_handlers[name] = handler
         spec: Dict[str, Any] = {
             "name": name,
             "description": description,
@@ -173,16 +246,21 @@ class _ToolsNamespace:
             spec["sessionID"] = session_id
         if timeout_ms is not None:
             spec["timeoutMs"] = timeout_ms
+        with self._client._lock:
+            self._client._tool_handlers[name] = handler
+            self._client._tool_specs[name] = spec
         return self._client._request("POST", "/api/sdk/tool", spec)["data"]
 
     def unregister(self, name: str) -> None:
         with self._client._lock:
             self._client._tool_handlers.pop(name, None)
+            self._client._tool_specs.pop(name, None)
         self._client._request("DELETE", f"/api/sdk/tool/{urllib.parse.quote(name, safe='')}")
 
     def unregister_all(self) -> List[str]:
         with self._client._lock:
             self._client._tool_handlers.clear()
+            self._client._tool_specs.clear()
         q = urllib.parse.urlencode({"ownerID": self._client.owner_id})
         res = self._client._request("DELETE", f"/api/sdk/tool?{q}")
         return res["data"]["removed"]
@@ -213,6 +291,11 @@ class _SessionsNamespace:
         self,
         *,
         id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        tool_profile: Optional[str] = None,
+        allowed_tools: Optional[Sequence[str]] = None,
+        disabled_tools: Optional[Sequence[str]] = None,
+        response_format: Optional[Dict[str, Any]] = None,
         directory: Optional[str] = None,
         title: Optional[str] = None,
         agent: Optional[str] = None,
@@ -223,6 +306,16 @@ class _SessionsNamespace:
         payload: Dict[str, Any] = {}
         if id is not None:
             payload["id"] = id
+        if namespace is not None:
+            payload["namespace"] = namespace
+        if tool_profile is not None:
+            payload["toolProfile"] = tool_profile
+        if allowed_tools is not None:
+            payload["allowedTools"] = list(allowed_tools)
+        if disabled_tools is not None:
+            payload["disabledTools"] = list(disabled_tools)
+        if response_format is not None:
+            payload["responseFormat"] = response_format
         if directory is not None:
             payload["location"] = {"directory": directory}
         if title is not None:
@@ -244,12 +337,15 @@ class _SessionsNamespace:
         self,
         *,
         limit: int = 100,
+        namespace: Optional[str] = None,
         search: Optional[str] = None,
         directory: Optional[str] = None,
         roots: bool = False,
         archived: bool = False,
     ) -> List[Dict[str, Any]]:
         params: Dict[str, str] = {"limit": str(limit)}
+        if namespace:
+            params["namespace"] = namespace
         if search:
             params["search"] = search
         if directory:
@@ -295,12 +391,25 @@ class _SessionsNamespace:
         delivery: str = "steer",
         files: Optional[List[Dict[str, Any]]] = None,
         skills: Optional[List[Dict[str, Any]]] = None,
+        reasoning_effort: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"text": text, "delivery": delivery}
         if files:
             payload["files"] = files
         if skills:
             payload["skills"] = skills
+        if reasoning_effort is not None:
+            payload["reasoningEffort"] = reasoning_effort
+        if response_format is not None:
+            payload["responseFormat"] = response_format
+        if metadata is not None:
+            payload["metadata"] = metadata
+        if self._client._before_prompt is not None:
+            modified = self._client._before_prompt(session_id, payload)
+            if isinstance(modified, dict):
+                payload = modified
         return self._client._request(
             "POST",
             f"/api/session/{urllib.parse.quote(session_id, safe='')}/prompt",
@@ -408,6 +517,9 @@ class _SessionsNamespace:
         *,
         files: Optional[List[Dict[str, Any]]] = None,
         skills: Optional[List[Dict[str, Any]]] = None,
+        reasoning_effort: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Streams structured turn events until execution settles."""
         conn, resp = self._client._open_sse()
@@ -416,7 +528,15 @@ class _SessionsNamespace:
             for first in self._client._iter_sse_events(resp):
                 if first.get("type") == "server.connected":
                     break
-            self.prompt(session_id, text, files=files, skills=skills)
+            self.prompt(
+                session_id,
+                text,
+                files=files,
+                skills=skills,
+                reasoning_effort=reasoning_effort,
+                response_format=response_format,
+                metadata=metadata,
+            )
             for event in self._client._iter_sse_events(resp):
                 data = event.get("data")
                 if not isinstance(data, dict) or data.get("sessionID") != session_id:
@@ -442,21 +562,35 @@ class _SessionsNamespace:
         *,
         files: Optional[List[Dict[str, Any]]] = None,
         skills: Optional[List[Dict[str, Any]]] = None,
+        reasoning_effort: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Sends a prompt and waits for completion, returning aggregated text and tool call records."""
+        """Sends a prompt and waits for completion, returning text, reasoning, toolCalls, usage, and parsed json."""
         chunks: List[str] = []
         reasoning_chunks: List[str] = []
         tool_calls: Dict[str, Dict[str, Any]] = {}
         anon_tools: List[Dict[str, Any]] = []
+        usage = _empty_usage()
         outcome = "succeeded"
         error_msg: Optional[str] = None
 
-        for item in self.stream(session_id, text, files=files, skills=skills):
+        for item in self.stream(
+            session_id,
+            text,
+            files=files,
+            skills=skills,
+            reasoning_effort=reasoning_effort,
+            response_format=response_format,
+            metadata=metadata,
+        ):
             kind = item["type"]
             if kind == "text":
                 chunks.append(item["delta"])
             elif kind == "reasoning":
                 reasoning_chunks.append(item["delta"])
+            elif kind == "usage" and isinstance(item.get("usage"), dict):
+                usage = _add_usage(usage, item["usage"])
             elif kind == "tool_called":
                 rec = {"callID": item.get("callID"), "name": item.get("name"), "input": item.get("input")}
                 if rec["callID"]:
@@ -475,20 +609,36 @@ class _SessionsNamespace:
                     tool_calls[str(cid)]["error"] = item.get("error")
                 else:
                     anon_tools.append({"callID": cid, "name": item.get("name"), "error": item.get("error")})
+            elif kind == "completed":
+                u = item.get("usage")
+                if isinstance(u, dict) and u.get("total", 0) > 0:
+                    usage = u
             elif kind == "failed":
                 outcome = "failed"
                 error_msg = item.get("message")
+                u = item.get("usage")
+                if isinstance(u, dict) and u.get("total", 0) > 0:
+                    usage = u
             elif kind == "interrupted":
                 outcome = "interrupted"
+                u = item.get("usage")
+                if isinstance(u, dict) and u.get("total", 0) > 0:
+                    usage = u
 
-        return {
+        final_text = "".join(chunks)
+        result: Dict[str, Any] = {
             "sessionID": session_id,
-            "text": "".join(chunks),
+            "text": final_text,
             "reasoning": "".join(reasoning_chunks),
             "toolCalls": list(tool_calls.values()) + anon_tools,
+            "usage": usage,
+            "json": _try_parse_json(final_text),
             "outcome": outcome,
             "error": error_msg,
         }
+        if self._client._after_turn is not None:
+            self._client._after_turn(result)
+        return result
 
 
 class _PermissionsNamespace:
@@ -605,6 +755,7 @@ class _MemoryNamespace:
         scope: Optional[str] = None,
         directory: Optional[str] = None,
         include_all_projects: Optional[bool] = None,
+        namespace: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
         if scope is not None:
@@ -613,6 +764,8 @@ class _MemoryNamespace:
             payload["directory"] = directory
         if include_all_projects is not None:
             payload["includeAllProjects"] = include_all_projects
+        if namespace is not None:
+            payload["namespace"] = namespace
         return self.rpc("snapshot", payload) or {}
 
     def upsert(
@@ -629,6 +782,7 @@ class _MemoryNamespace:
         tags: Optional[List[str]] = None,
         enabled: Optional[bool] = None,
         pinned: Optional[bool] = None,
+        namespace: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"scope": scope, "title": title, "content": content}
         if id is not None:
@@ -647,18 +801,32 @@ class _MemoryNamespace:
             payload["enabled"] = enabled
         if pinned is not None:
             payload["pinned"] = pinned
+        if namespace is not None:
+            payload["namespace"] = namespace
         return self.rpc("upsert", payload) or {}
 
-    def toggle(self, id: str, *, enabled: Optional[bool] = None, pinned: Optional[bool] = None) -> Dict[str, Any]:
+    def toggle(
+        self,
+        id: str,
+        *,
+        enabled: Optional[bool] = None,
+        pinned: Optional[bool] = None,
+        namespace: Optional[str] = None,
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"id": id}
         if enabled is not None:
             payload["enabled"] = enabled
         if pinned is not None:
             payload["pinned"] = pinned
+        if namespace is not None:
+            payload["namespace"] = namespace
         return self.rpc("toggle", payload) or {}
 
-    def remove(self, id: str) -> bool:
-        return bool(self.rpc("remove", {"id": id}))
+    def remove(self, id: str, *, namespace: Optional[str] = None) -> bool:
+        payload: Dict[str, Any] = {"id": id}
+        if namespace is not None:
+            payload["namespace"] = namespace
+        return bool(self.rpc("remove", payload))
 
 
 class _SwarmNamespace:
@@ -775,6 +943,62 @@ class _WebsearchNamespace:
         return self._client._request("POST", "/api/websearch", payload)["data"]
 
 
+class _ConfigNamespace:
+    def __init__(self, client: "PiguClient") -> None:
+        self._client = client
+
+    def get(self) -> Any:
+        return self._client._request("GET", "/api/config")
+
+    def update(self, patch: Dict[str, Any]) -> None:
+        self._client._request("PATCH", "/api/experimental/config", patch)
+
+
+class _CredentialsNamespace:
+    def __init__(self, client: "PiguClient") -> None:
+        self._client = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        return self._client._request("GET", "/api/credential")["data"]
+
+    def create(
+        self,
+        *,
+        integration_id: str,
+        value: Dict[str, Any],
+        label: Optional[str] = None,
+        id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"integrationID": integration_id, "value": value}
+        if label is not None:
+            payload["label"] = label
+        if id is not None:
+            payload["id"] = id
+        return self._client._request("POST", "/api/credential", payload)["data"]
+
+    def connect_key(
+        self,
+        integration_id: str,
+        key: str,
+        *,
+        label: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        payload: Dict[str, Any] = {"key": key}
+        if label is not None:
+            payload["label"] = label
+        if metadata is not None:
+            payload["metadata"] = metadata
+        self._client._request(
+            "POST",
+            f"/api/integration/{urllib.parse.quote(integration_id, safe='')}/connect/key",
+            payload,
+        )
+
+    def remove(self, credential_id: str) -> None:
+        self._client._request("DELETE", f"/api/credential/{urllib.parse.quote(credential_id, safe='')}")
+
+
 class PiguClient:
     """Zero-dependency HTTP + SSE client for the Pigu Rust agent kernel."""
 
@@ -786,12 +1010,18 @@ class PiguClient:
         directory: Optional[str] = None,
         owner_id: Optional[str] = None,
         process: Optional[subprocess.Popen[str]] = None,
+        before_prompt: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        after_turn: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_tool_call: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.owner_id = owner_id or f"pigu-py-{secrets.token_hex(8)}"
         self._password = password
         self._directory = directory
         self._process = process
+        self._before_prompt = before_prompt
+        self._after_turn = after_turn
+        self._on_tool_call = on_tool_call
         self._auth_header = (
             "Basic " + base64.b64encode(f"pigu:{password}".encode("utf-8")).decode("ascii")
             if password
@@ -800,6 +1030,7 @@ class PiguClient:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._lock = threading.Lock()
         self._tool_handlers: Dict[str, Callable[[Any], Any]] = {}
+        self._tool_specs: Dict[str, Dict[str, Any]] = {}
         self._permission_handler: Optional[Callable[[Dict[str, Any]], Union[str, Dict[str, Any]]]] = None
         self._stop_event = threading.Event()
         self._callback_ready = threading.Event()
@@ -807,6 +1038,8 @@ class PiguClient:
         self._callback_sock: Optional[socket.socket] = None
         self._closed = False
 
+        self.config = _ConfigNamespace(self)
+        self.credentials = _CredentialsNamespace(self)
         self.agents = _AgentsNamespace(self)
         self.tools = _ToolsNamespace(self)
         self.sessions = _SessionsNamespace(self)
@@ -863,6 +1096,37 @@ class PiguClient:
 
     def providers(self) -> List[Dict[str, Any]]:
         return self._request("GET", "/api/provider")["data"]
+
+    def configure_provider(
+        self,
+        *,
+        id: str,
+        api_key: str,
+        base_url: Optional[str] = None,
+        protocol: Optional[str] = None,
+        name: Optional[str] = None,
+        proxy: Optional[str] = None,
+        models: Optional[Sequence[str]] = None,
+        default_model: Optional[str] = None,
+        persist: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"id": id, "apiKey": api_key, "persist": persist}
+        if base_url is not None:
+            payload["baseUrl"] = base_url
+        if protocol is not None:
+            payload["protocol"] = protocol
+        if name is not None:
+            payload["name"] = name
+        if proxy is not None:
+            payload["proxy"] = proxy
+        if models is not None:
+            payload["models"] = list(models)
+        if default_model is not None:
+            payload["defaultModel"] = default_model
+        return self._request("POST", "/api/sdk/provider", payload)["data"]
+
+    def remove_provider(self, provider_id: str) -> None:
+        self._request("DELETE", f"/api/sdk/provider/{urllib.parse.quote(provider_id, safe='')}")
 
     def models(self) -> List[Dict[str, Any]]:
         return self._request("GET", "/api/model")["data"]
@@ -1041,6 +1305,8 @@ class PiguClient:
             self._callback_ready.wait(timeout=5.0)
 
     def _callback_loop(self) -> None:
+        was_connected = False
+        backoff = 0.3
         while not self._stop_event.is_set():
             conn: Optional[http.client.HTTPConnection] = None
             try:
@@ -1049,6 +1315,16 @@ class PiguClient:
                 for event in self._iter_sse_events(resp):
                     ev_type = event.get("type")
                     if ev_type == "server.connected":
+                        backoff = 0.3
+                        if was_connected:
+                            with self._lock:
+                                specs = list(self._tool_specs.values())
+                            for spec in specs:
+                                try:
+                                    self._request("POST", "/api/sdk/tool", spec)
+                                except Exception:
+                                    pass
+                        was_connected = True
                         self._callback_ready.set()
                         continue
                     if ev_type == "sdk.tool.requested":
@@ -1059,11 +1335,15 @@ class PiguClient:
                         data = event.get("data")
                         if isinstance(data, dict):
                             threading.Thread(target=self._dispatch_permission, args=(data,), daemon=True).start()
+                if not self._stop_event.is_set():
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2.0, 5.0)
             except Exception:
                 self._callback_ready.set()
                 if self._stop_event.is_set():
                     break
-                time.sleep(0.25)
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 5.0)
             finally:
                 if conn is not None:
                     try:
@@ -1086,6 +1366,8 @@ class PiguClient:
         if handler is None:
             return
         try:
+            if self._on_tool_call is not None:
+                self._on_tool_call(data)
             result = handler(data.get("input"))
             self.tools.reply(call_id, output="OK" if result is None else result)
         except Exception as exc:
@@ -1116,6 +1398,10 @@ class PiguClient:
 class Pigu:
     """Entrypoint factory for connecting to or spawning the pure-Rust Pigu kernel."""
 
+    ensure_binary = staticmethod(ensure_pigu_binary)
+    resolve_binary = staticmethod(resolve_pigu_binary)
+    attachment_from_file = staticmethod(attachment_from_file)
+
     @staticmethod
     def connect(
         *,
@@ -1123,6 +1409,9 @@ class Pigu:
         password: Optional[str] = None,
         directory: Optional[str] = None,
         state_dir: Optional[Union[str, Path]] = None,
+        before_prompt: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        after_turn: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_tool_call: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> PiguClient:
         explicit_url = (url or os.environ.get("PIGU_SERVER_URL", "")).strip()
         reg = None if explicit_url else _read_service_registration(state_dir)
@@ -1132,7 +1421,14 @@ class Pigu:
             if password is not None
             else (os.environ.get("PIGU_SERVER_PASSWORD") or (reg.get("password") if reg else None))
         )
-        client = PiguClient(base_url, password=resolved_pw, directory=directory)
+        client = PiguClient(
+            base_url,
+            password=resolved_pw,
+            directory=directory,
+            before_prompt=before_prompt,
+            after_turn=after_turn,
+            on_tool_call=on_tool_call,
+        )
         client.health()
         return client
 
@@ -1140,9 +1436,18 @@ class Pigu:
     def spawn(
         *,
         bin: Optional[str] = None,
+        auto_download: bool = False,
+        download_base_url: Optional[str] = None,
+        version: Optional[str] = None,
         directory: Optional[str] = None,
         data_dir: Optional[str] = None,
         config_dir: Optional[str] = None,
+        tool_profile: Optional[str] = None,
+        namespace: Optional[str] = None,
+        providers: Optional[Sequence[Dict[str, Any]]] = None,
+        before_prompt: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        after_turn: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_tool_call: Optional[Callable[[Dict[str, Any]], None]] = None,
         hostname: str = "127.0.0.1",
         port: int = 0,
         password: Optional[str] = None,
@@ -1150,7 +1455,12 @@ class Pigu:
         env: Optional[Dict[str, str]] = None,
         startup_timeout: float = 15.0,
     ) -> PiguClient:
-        executable = bin or os.environ.get("PIGU_BIN") or "pigu"
+        executable = resolve_pigu_binary(
+            bin=bin,
+            auto_download=auto_download,
+            version=version,
+            download_base_url=download_base_url,
+        )
         resolved_pw = password if password is not None else secrets.token_hex(24)
         args = [
             executable,
@@ -1164,8 +1474,14 @@ class Pigu:
         ]
         if data_dir:
             args.extend(["--data-dir", data_dir])
+        if config_dir:
+            args.extend(["--config-dir", config_dir])
         if auto_approve:
             args.append("--auto-approve")
+        if tool_profile:
+            args.extend(["--tool-profile", tool_profile])
+        if namespace:
+            args.extend(["--namespace", namespace])
 
         child_env = os.environ.copy()
         if config_dir:
@@ -1213,13 +1529,27 @@ class Pigu:
                 f"Timed out waiting for `{executable} serve`: {''.join(stderr_lines).strip()}"
             )
 
-        client = PiguClient(listen_url, password=resolved_pw, directory=directory, process=proc)
+        client = PiguClient(
+            listen_url,
+            password=resolved_pw,
+            directory=directory,
+            process=proc,
+            before_prompt=before_prompt,
+            after_turn=after_turn,
+            on_tool_call=on_tool_call,
+        )
         deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
             try:
                 client.health()
+                if providers:
+                    for prov in providers:
+                        client._request("POST", "/api/sdk/provider", prov)
                 return client
-            except Exception:
+            except Exception as exc:
+                if providers and isinstance(exc, PiguApiError):
+                    client.close()
+                    raise
                 time.sleep(0.04)
         client.close()
         raise RuntimeError(f"Pigu server at {listen_url} failed health check")

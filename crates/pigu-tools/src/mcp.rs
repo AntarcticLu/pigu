@@ -835,6 +835,7 @@ impl McpManager {
         Ok(ToolOutput {
             content: content_blocks,
             metadata: Some(json!({ "mcpServer": server_name, "mcpTool": tool_name })),
+            suspend_turn: false,
         })
     }
 

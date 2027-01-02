@@ -880,9 +880,9 @@ impl MobileManager {
                 let binding = self.get_or_init_binding(&msg.session_key).await;
                 if let Some(sid) = binding.session_id {
                     let mut cancelled = 0usize;
-                    if let Ok(items) = self.inner.engine.list_inbox(&sid) {
+                    if let Ok(items) = self.inner.engine.list_inbox(&sid).await {
                         for item in items {
-                            if self.inner.engine.cancel_inbox(&sid, &item.id).is_ok() {
+                            if self.inner.engine.cancel_inbox(&sid, &item.id).await.is_ok() {
                                 cancelled += 1;
                             }
                         }
@@ -1043,7 +1043,7 @@ impl MobileManager {
             .inner
             .engine
             .db()
-            .list_projects(false)
+            .and_then(|db| db.list_projects(false).ok())
             .unwrap_or_default();
         let remotes = self.inner.remotes.list();
         match sub {
@@ -1219,13 +1219,17 @@ impl MobileManager {
         match sub {
             "new" => {
                 let title = (!arg.trim().is_empty()).then(|| arg.trim().to_owned());
-                let created = self.inner.engine.create_session(&SessionCreateInput {
-                    location: Some(LocationRef {
-                        directory: binding.directory.clone(),
-                    }),
-                    title,
-                    ..SessionCreateInput::default()
-                })?;
+                let created = self
+                    .inner
+                    .engine
+                    .create_session(&SessionCreateInput {
+                        location: Some(LocationRef {
+                            directory: binding.directory.clone(),
+                        }),
+                        title,
+                        ..SessionCreateInput::default()
+                    })
+                    .await?;
                 self.set_binding_session(&msg.session_key, Some(created.id.clone()))
                     .await;
                 msg.sink
@@ -1239,12 +1243,17 @@ impl MobileManager {
                     .await?;
             }
             "list" | "ls" => {
-                let (sessions, _) = self.inner.engine.list_sessions(&SessionListFilter {
-                    directory: (!binding.directory.is_empty()).then(|| binding.directory.clone()),
-                    roots_only: true,
-                    limit: 10,
-                    ..SessionListFilter::default()
-                })?;
+                let (sessions, _) = self
+                    .inner
+                    .engine
+                    .list_sessions(&SessionListFilter {
+                        directory: (!binding.directory.is_empty())
+                            .then(|| binding.directory.clone()),
+                        roots_only: true,
+                        limit: 10,
+                        ..SessionListFilter::default()
+                    })
+                    .await?;
                 if sessions.is_empty() {
                     msg.sink
                         .send_card(&MobileCard::new("会话列表", "当前项目暂无会话。"))
@@ -1280,12 +1289,17 @@ impl MobileManager {
                         .await?;
                     return Ok(());
                 }
-                let (sessions, _) = self.inner.engine.list_sessions(&SessionListFilter {
-                    directory: (!binding.directory.is_empty()).then(|| binding.directory.clone()),
-                    roots_only: true,
-                    limit: 20,
-                    ..SessionListFilter::default()
-                })?;
+                let (sessions, _) = self
+                    .inner
+                    .engine
+                    .list_sessions(&SessionListFilter {
+                        directory: (!binding.directory.is_empty())
+                            .then(|| binding.directory.clone()),
+                        roots_only: true,
+                        limit: 20,
+                        ..SessionListFilter::default()
+                    })
+                    .await?;
                 let chosen_id = if let Ok(idx) = target.parse::<usize>()
                     && idx >= 1
                     && idx <= sessions.len()
@@ -1294,7 +1308,7 @@ impl MobileManager {
                 } else {
                     target.to_owned()
                 };
-                let info = self.inner.engine.get_session(&chosen_id)?;
+                let info = self.inner.engine.get_session(&chosen_id).await?;
                 self.set_binding_session(&msg.session_key, Some(info.id.clone()))
                     .await;
                 let title = info
@@ -1311,7 +1325,7 @@ impl MobileManager {
                     msg.sink.send_text("当前还没有活跃会话。").await?;
                     return Ok(());
                 };
-                let (messages, _) = self.inner.engine.list_messages(&sid, 10, 0, true)?;
+                let (messages, _) = self.inner.engine.list_messages(&sid, 10, 0, true).await?;
                 let mut lines = Vec::new();
                 for m in messages.into_iter().rev() {
                     match m {
@@ -1354,13 +1368,16 @@ impl MobileManager {
                     msg.sink.send_text("用法：`.chat name <新标题>`").await?;
                     return Ok(());
                 }
-                self.inner.engine.update_session(
-                    &sid,
-                    &SessionUpdateInput {
-                        title: Some(arg.trim().to_owned()),
-                        ..SessionUpdateInput::default()
-                    },
-                )?;
+                self.inner
+                    .engine
+                    .update_session(
+                        &sid,
+                        &SessionUpdateInput {
+                            title: Some(arg.trim().to_owned()),
+                            ..SessionUpdateInput::default()
+                        },
+                    )
+                    .await?;
                 msg.sink
                     .send_text(&format!("会话已重命名为「{}」。", arg.trim()))
                     .await?;
@@ -1390,7 +1407,7 @@ impl MobileManager {
                     msg.sink.send_text("当前还没有活跃会话。").await?;
                     return Ok(());
                 };
-                let (messages, _) = self.inner.engine.list_messages(&sid, 20, 0, true)?;
+                let (messages, _) = self.inner.engine.list_messages(&sid, 20, 0, true).await?;
                 let latest_user_id = messages.into_iter().find_map(|m| match m {
                     SessionMessage::User { id, .. } => Some(id),
                     _ => None,
@@ -1494,25 +1511,28 @@ impl MobileManager {
                     return Ok(());
                 };
                 let sid = self.ensure_session(&msg.session_key).await?;
-                self.inner.engine.switch_model(
-                    &sid,
-                    &ModelRef {
-                        provider_id: provider_id.clone(),
-                        id: model_id.clone(),
-                        variant: None,
-                    },
-                )?;
+                self.inner
+                    .engine
+                    .switch_model(
+                        &sid,
+                        &ModelRef {
+                            provider_id: provider_id.clone(),
+                            id: model_id.clone(),
+                            variant: None,
+                        },
+                    )
+                    .await?;
                 msg.sink
                     .send_text(&format!("已切换模型为 `{provider_id}/{model_id}`。"))
                     .await?;
             }
             "effort" => {
                 let sid = self.ensure_session(&msg.session_key).await?;
-                let info = self.inner.engine.get_session(&sid)?;
+                let info = self.inner.engine.get_session(&sid).await?;
                 if let Some(mut m) = info.model {
                     let clean = arg.trim();
                     m.variant = (!clean.is_empty() && clean != "default").then(|| clean.to_owned());
-                    self.inner.engine.switch_model(&sid, &m)?;
+                    self.inner.engine.switch_model(&sid, &m).await?;
                     msg.sink
                         .send_text(&format!(
                             "已更新思考强度档位：`{}`",
@@ -1775,7 +1795,7 @@ impl MobileManager {
             .await?;
         self.inner.engine.wait(&sid).await?;
 
-        let (messages, _) = self.inner.engine.list_messages(&sid, 20, 0, true)?;
+        let (messages, _) = self.inner.engine.list_messages(&sid, 20, 0, true).await?;
         let reply = extract_latest_assistant_reply(&messages);
         msg.sink.send_card(&MobileCard::new("Pigu", reply)).await?;
         Ok(())
@@ -1833,17 +1853,21 @@ impl MobileManager {
     async fn ensure_session(&self, session_key: &str) -> MobileResult<String> {
         let binding = self.get_or_init_binding(session_key).await;
         if let Some(sid) = binding.session_id
-            && self.inner.engine.get_session(&sid).is_ok()
+            && self.inner.engine.get_session(&sid).await.is_ok()
         {
             return Ok(sid);
         }
-        let created = self.inner.engine.create_session(&SessionCreateInput {
-            location: Some(LocationRef {
-                directory: binding.directory,
-            }),
-            title: Some("Mobile Session".to_owned()),
-            ..SessionCreateInput::default()
-        })?;
+        let created = self
+            .inner
+            .engine
+            .create_session(&SessionCreateInput {
+                location: Some(LocationRef {
+                    directory: binding.directory,
+                }),
+                title: Some("Mobile Session".to_owned()),
+                ..SessionCreateInput::default()
+            })
+            .await?;
         self.set_binding_session(session_key, Some(created.id.clone()))
             .await;
         Ok(created.id)
@@ -2390,6 +2414,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,

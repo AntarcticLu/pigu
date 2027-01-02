@@ -116,6 +116,15 @@ export default [
           format: "es",
         },
         optimizeDeps: {
+          include: [
+            "@codemirror/state",
+            "@codemirror/view",
+            "@codemirror/commands",
+            "@codemirror/language",
+            "@codemirror/search",
+            "@codemirror/autocomplete",
+            "@lezer/highlight",
+          ],
           exclude: [...workerDeps, ...officeDeps],
           rolldownOptions: { plugins: [bundleNestedWorkerDeps, skipComponentsLab] },
         },

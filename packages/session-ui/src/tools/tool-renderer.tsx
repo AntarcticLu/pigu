@@ -31,6 +31,7 @@ import { Icon } from "@opencode/ui/icon"
 import { ToolErrorCard } from "../components/tool-error-card"
 import { DiffChanges } from "@opencode/ui/diff-changes"
 import { Markdown } from "../components/markdown"
+import { HtmlWidget } from "../components/html-widget"
 import { createMarkdownImages } from "../components/markdown-image"
 import { createImagePreview } from "../components/image-preview"
 import { useMarkdown } from "../context/markdown"
@@ -54,14 +55,19 @@ import type {
 import {
   currentToolError,
   currentToolGroupedRead,
+  currentToolHtmlOutputs,
+  currentToolImages,
   currentToolInput,
   currentToolMetadata,
   currentToolOutput,
   executeToolCallArgs,
   executeToolCalls,
   executeToolSubtitle,
+  isRenderHtmlToolName,
   readImagePath,
   type ExecuteToolCall,
+  type ToolOutputHtml,
+  type ToolOutputImage,
 } from "../message/current-tool-state"
 import { AssistantReasoningContent, writeClipboard } from "../message/message-content"
 import { stripAnsi } from "./ansi"
@@ -732,6 +738,8 @@ export function CurrentContextToolGroup(props: {
                                         input={currentToolInput(tool())}
                                         metadata={currentToolMetadata(tool())}
                                         output={currentToolOutput(tool())}
+                                        images={currentToolImages(tool())}
+                                        htmlOutputs={currentToolHtmlOutputs(tool())}
                                         error={currentToolError(tool())}
                                         status={tool().state.status}
                                         defaultOpen={props.toolDefaultOpen?.(tool()) ?? false}
@@ -1179,6 +1187,9 @@ export interface ToolProps {
   tool: string
   sessionID?: string
   output?: string
+  images?: readonly ToolOutputImage[]
+  htmlOutputs?: readonly ToolOutputHtml[]
+  onSendPrompt?: (text: string) => void
   status?: string
   hideDetails?: boolean
   defaultOpen?: boolean
@@ -1405,7 +1416,9 @@ export function ToolDisplay(
 
   const errorSubtitle = createMemo(() => toolErrorSubtitle(props, i18n))
   const error = createMemo(() => toolDisplayError(props))
-  const render = createMemo(() => ToolRegistry.render(props.tool) ?? GenericTool)
+  const render = createMemo(
+    () => ToolRegistry.render(isRenderHtmlToolName(props.tool) ? "render_html" : props.tool) ?? GenericTool,
+  )
 
   return (
     <Show when={!hideQuestion()}>
@@ -1454,7 +1467,7 @@ export function ToolDisplay(
             }}
           </Match>
           <Match when={true}>
-            <Dynamic component={render()} {...props} />
+            <Dynamic component={render()} {...props} onSendPrompt={props.onSendPrompt ?? data.sendPrompt} />
           </Match>
         </Switch>
       </div>
@@ -2745,6 +2758,75 @@ ToolRegistry.register({
           </div>
         </Show>
       </BasicTool>
+    )
+  },
+})
+
+ToolRegistry.register({
+  name: "render_html",
+  render(props) {
+    const i18n = useI18n()
+    const isZh = () => i18n.locale().toLowerCase().startsWith("zh")
+    const readStr = (key: string) => {
+      const fromMeta = props.metadata[key]
+
+      if (typeof fromMeta === "string" && fromMeta.trim()) return fromMeta.trim()
+      const fromInput = props.input[key]
+
+      if (typeof fromInput === "string" && fromInput.trim()) return fromInput.trim()
+
+      return undefined
+    }
+
+    const html = createMemo(() => readStr("html"))
+    const title = createMemo(() => readStr("title"))
+    const description = createMemo(() => readStr("description"))
+    const format = createMemo(() => {
+      const raw = readStr("format")?.toLowerCase()
+
+      return raw === "svg" ? "svg" : "html"
+    })
+    const height = createMemo(() => {
+      const value = props.metadata.height ?? props.input.height
+
+      return typeof value === "number" && Number.isFinite(value) ? value : undefined
+    })
+    const allowNetwork = createMemo(() => {
+      const value = props.metadata.allowNetwork ?? props.input.allow_network ?? props.input.allowNetwork
+
+      return value === true
+    })
+    const pending = createMemo(() => props.status === "streaming" || props.status === "running")
+
+    return (
+      <Show
+        when={!pending() && html()}
+        fallback={
+          <BasicTool
+            {...props}
+            icon="outline-eye"
+            hasContent={false}
+            trigger={{
+              title: isZh() ? "渲染交互视图" : "Render Widget",
+              subtitle: title() ?? (isZh() ? "正在生成…" : "Generating…"),
+            }}
+          />
+        }
+      >
+        {(code) => (
+          <HtmlWidget
+            code={code()}
+            language={format()}
+            title={title()}
+            description={description()}
+            initialHeight={height()}
+            allowNetwork={allowNetwork()}
+            defaultMode="preview"
+            onSendPrompt={props.onSendPrompt}
+            onSizeChange={props.onContentRendered}
+          />
+        )}
+      </Show>
     )
   },
 })

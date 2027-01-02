@@ -1,6 +1,6 @@
 //! Pure-Rust loopback Streamable-HTTP MCP Bridge exposing Pigu's built-in multi-agent
 //! (`subagent`, `subagent_create`, `subagent_list`, `swarm_manage`, `swarm_post`, `swarm_task`),
-//! workbench (`memory_*`, `vscode_*`, `sandbox_*`, `browser_*`, `skill`), and configured external
+//! workbench (`memory_*`, `sandbox_*`, `browser_*`, `skill`), and configured external
 //! MCP tools to local native CLI engines (Codex, Claude Code, `OpenCode`, Antigravity, DSH).
 
 use std::collections::HashMap;
@@ -136,12 +136,16 @@ pub fn should_expose_tool_to_bridge(
     }
     if matches!(
         tool_name,
-        "memory_list" | "memory_save" | "memory_delete" | "skill" | "sandbox_preview"
+        "memory_list"
+            | "memory_save"
+            | "memory_delete"
+            | "skill"
+            | "sandbox_preview"
+            | "render_html"
     ) {
         return true;
     }
-    tool_name.starts_with("vscode_")
-        || tool_name.starts_with("sandbox_")
+    tool_name.starts_with("sandbox_")
         || tool_name.starts_with("browser_")
         || tool_name.starts_with("mcp_")
 }
@@ -450,6 +454,9 @@ mod tests {
                 .clone(),
             permission_checker: None,
             form_prompter: None,
+            session_metadata: None,
+            turn_metadata: None,
+            extensions: Arc::new(pigu_tools::ToolExtensions::new()),
             cancel: CancellationToken::new(),
         }
     }
@@ -513,6 +520,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"subagent"));
         assert!(names.contains(&"subagent_create"));
+        assert!(names.contains(&"render_html"));
         assert!(!names.contains(&"swarm_manage"));
 
         // 3. tools/call executes subagent

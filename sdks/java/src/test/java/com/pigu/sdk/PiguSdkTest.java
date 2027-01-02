@@ -8,10 +8,15 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -55,6 +60,7 @@ public final class PiguSdkTest {
 
         testJsonRoundtrip();
         testMockHarnessHttpAndRpc(piguBin);
+        testV13CapabilitiesAndAutoDownload(piguBin);
         if (runLive) {
             testLiveOnlineModels(piguBin);
         }
@@ -249,6 +255,211 @@ public final class PiguSdkTest {
         }
     }
 
+    private static void testV13CapabilitiesAndAutoDownload(String piguBin) throws Exception {
+        HttpServer mock = startMockOpenAiServer();
+        Path tmp = Files.createTempDirectory("pigu-sdk-java-v13-");
+        try {
+            Path emptyCfg = tmp.resolve("empty-cfg");
+            Path dataDir = tmp.resolve("data");
+            Path rpcData = tmp.resolve("rpc-data");
+            Path wsDir = tmp.resolve("ws");
+            Files.createDirectories(emptyCfg);
+            Files.createDirectories(dataDir);
+            Files.createDirectories(rpcData);
+            Files.createDirectories(wsDir);
+            Files.writeString(dataDir.resolve("pigu-mobile-robots.json"), "{\"robots\":[]}\n");
+            Files.writeString(rpcData.resolve("pigu-mobile-robots.json"), "{\"robots\":[]}\n");
+
+            String mockBaseUrl = "http://127.0.0.1:" + mock.getAddress().getPort() + "/v1";
+            List<String> hookEvents = new ArrayList<>();
+
+            // 1. Inline providers (NO pigu.json), toolProfile=chat, namespace isolation, hooks, attachments, responseFormat, usage
+            try (PiguClient pigu = Pigu.spawn(PiguSpawnOptions.defaults()
+                    .bin(piguBin)
+                    .directory(wsDir.toString())
+                    .dataDir(dataDir.toString())
+                    .configDir(emptyCfg.toString())
+                    .toolProfile("chat")
+                    .autoApprove(true)
+                    .addProvider(PiguJson.obj(
+                            "id", "java-inline",
+                            "protocol", "openai-chat",
+                            "apiKey", "inline-key",
+                            "baseUrl", mockBaseUrl,
+                            "models", List.of("java-chat"),
+                            "defaultModel", "java-chat"))
+                    .beforePrompt((sid, payload) -> {
+                        if (PiguJson.asString(payload.get("text")).contains("FORBIDDEN_JAVA")) {
+                            throw new IllegalArgumentException("Blocked by Java hook");
+                        }
+                        hookEvents.add("before");
+                        return payload;
+                    })
+                    .afterTurn(res -> {
+                        Map<String, Object> u = PiguJson.asMap(res.get("usage"));
+                        hookEvents.add("after:" + u.get("total"));
+                    }))) {
+                assertTrue(
+                        pigu.providers().stream().anyMatch(p -> "java-inline".equals(PiguJson.asString(p.get("id")))),
+                        "inline provider registered");
+
+                pigu.memory().upsert(PiguJson.obj(
+                        "scope", "global",
+                        "namespace", "java_alice",
+                        "title", "Alice",
+                        "content", "JAVA-ALICE-MEM"));
+                pigu.memory().upsert(PiguJson.obj(
+                        "scope", "global",
+                        "namespace", "java_bob",
+                        "title", "Bob",
+                        "content", "JAVA-BOB-MEM"));
+
+                Map<String, Object> aliceSes = pigu.sessions().create(PiguJson.obj(
+                        "namespace", "java_alice",
+                        "toolProfile", "full",
+                        "model", PiguJson.obj("providerID", "java-inline", "id", "java-chat")));
+                Map<String, Object> bobSes = pigu.sessions().create(PiguJson.obj(
+                        "namespace", "java_bob",
+                        "model", PiguJson.obj("providerID", "java-inline", "id", "java-chat")));
+                String aliceId = PiguJson.asString(aliceSes.get("id"));
+                String bobId = PiguJson.asString(bobSes.get("id"));
+                assertTrue("java_alice".equals(PiguJson.asString(aliceSes.get("namespace"))), "alice namespace");
+                List<Map<String, Object>> aliceList = pigu.sessions().list(50, null, "java_alice");
+                assertTrue(aliceList.size() == 1 && aliceId.equals(PiguJson.asString(aliceList.get(0).get("id"))),
+                        "alice session list isolated");
+                List<Map<String, Object>> bobList = pigu.sessions().list(50, null, "java_bob");
+                assertTrue(bobList.size() == 1 && bobId.equals(PiguJson.asString(bobList.get(0).get("id"))),
+                        "bob session list isolated");
+
+                boolean blocked = false;
+                try {
+                    pigu.sessions().ask(aliceId, "Say FORBIDDEN_JAVA");
+                } catch (IllegalArgumentException expected) {
+                    blocked = true;
+                }
+                assertTrue(blocked, "beforePrompt hook blocked forbidden prompt");
+
+                Path pngPath = wsDir.resolve("dot.png");
+                Files.write(pngPath, Base64.getDecoder().decode(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="));
+                Map<String, Object> att = Pigu.attachmentFromFile(pngPath, null);
+                assertTrue("image/png".equals(PiguJson.asString(att.get("mime"))), "attachment mime");
+
+                Map<String, Object> res = pigu.sessions().ask(aliceId, PiguJson.obj(
+                        "text", "Return structured audit JSON",
+                        "files", List.of(att),
+                        "reasoningEffort", "low",
+                        "responseFormat", PiguJson.obj("type", "json_object")));
+                assertTrue("succeeded".equals(PiguJson.asString(res.get("outcome"))), "ask succeeded");
+                Map<String, Object> usage = PiguJson.asMap(res.get("usage"));
+                assertTrue(Long.valueOf(70L).equals(usage.get("input")), "usage.input=70, got " + usage);
+                assertTrue(Long.valueOf(20L).equals(usage.get("output")), "usage.output=20, got " + usage);
+                assertTrue(Long.valueOf(90L).equals(usage.get("total")), "usage.total=90, got " + usage);
+                Map<String, Object> parsed = PiguJson.asMap(res.get("json"));
+                assertTrue(PiguJson.asBool(parsed.get("ok")), "json.ok");
+                assertTrue(!PiguJson.asBool(parsed.get("hasBash")), "bash blocked by chat profile");
+                assertTrue(PiguJson.asBool(parsed.get("hasImage")), "image forwarded");
+                assertTrue(PiguJson.asBool(parsed.get("hasAliceMem")), "alice saw own memory");
+                assertTrue(!PiguJson.asBool(parsed.get("hasBobMem")), "alice never saw bob memory");
+                assertTrue(hookEvents.contains("before") && hookEvents.contains("after:90"), "hooks ran: " + hookEvents);
+                System.out.println("[PASS] java_sdk.v13_sandbox_namespace_attachments_usage_hooks");
+            }
+
+            // 2. RPC parity under chat sandbox
+            try (PiguRpc rpc = Pigu.rpc(PiguSpawnOptions.defaults()
+                    .bin(piguBin)
+                    .directory(wsDir.toString())
+                    .dataDir(rpcData.toString())
+                    .configDir(emptyCfg.toString())
+                    .toolProfile("chat")
+                    .namespace("java_rpc_ns")
+                    .autoApprove(true)
+                    .addProvider(PiguJson.obj(
+                            "id", "java-rpc-inline",
+                            "protocol", "openai-chat",
+                            "apiKey", "k",
+                            "baseUrl", mockBaseUrl,
+                            "models", List.of("m"))))) {
+                rpc.memory().upsert(PiguJson.obj(
+                        "scope", "global",
+                        "namespace", "java_rpc_ns",
+                        "title", "RPC Rule",
+                        "content", "Isolated RPC memory"));
+                Map<String, Object> snap = rpc.memory().snapshot(PiguJson.obj("namespace", "java_rpc_ns"));
+                assertTrue(PiguJson.asList(snap.get("items")).size() == 1, "rpc memory isolated");
+                boolean fsBlocked = false;
+                try {
+                    rpc.fs().list(".");
+                } catch (PiguRpcError expected) {
+                    fsBlocked = expected.getMessage().contains("disabled under toolProfile");
+                }
+                assertTrue(fsBlocked, "rpc fs.list blocked under chat profile");
+                System.out.println("[PASS] java_sdk.v13_rpc_parity_and_chat_sandbox");
+            }
+
+            // 3. PiguBinary.ensureBinary SHA-256 verification + tamper rejection (POSIX tar.gz)
+            String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            if (!osName.contains("win")) {
+                Path dlDir = tmp.resolve("dl");
+                Path stageBin = dlDir.resolve("stage").resolve("bin");
+                Path cacheDir = dlDir.resolve("cache");
+                Files.createDirectories(stageBin);
+                Files.createDirectories(cacheDir);
+                Files.writeString(stageBin.resolve("pigu"), "#!/bin/sh\necho java-dl-ok\n");
+                String rawArch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+                String arch = ("aarch64".equals(rawArch) || "arm64".equals(rawArch)) ? "arm64" : "x64";
+                String osSlug = (osName.contains("mac") || osName.contains("darwin")) ? "darwin" : "linux";
+                String assetName = "pigu-cli-" + osSlug + "-" + arch + ".tar.gz";
+                Path archivePath = dlDir.resolve(assetName);
+                int tarExit = new ProcessBuilder(
+                        "tar", "-czf", archivePath.toString(), "-C", dlDir.resolve("stage").toString(), ".")
+                        .start()
+                        .waitFor();
+                assertTrue(tarExit == 0, "tar created archive");
+                byte[] archiveBytes = Files.readAllBytes(archivePath);
+                String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(archiveBytes));
+                AtomicBoolean badHash = new AtomicBoolean(false);
+
+                HttpServer dlSrv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+                dlSrv.createContext("/" + assetName, ex -> {
+                    ex.sendResponseHeaders(200, archiveBytes.length);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write(archiveBytes);
+                    }
+                });
+                dlSrv.createContext("/SHA256SUMS.txt", ex -> {
+                    String digest = badHash.get() ? "0".repeat(64) : sha;
+                    byte[] body = (digest + "  " + assetName + "\n").getBytes(StandardCharsets.UTF_8);
+                    ex.sendResponseHeaders(200, body.length);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write(body);
+                    }
+                });
+                dlSrv.start();
+                try {
+                    String base = "http://127.0.0.1:" + dlSrv.getAddress().getPort();
+                    String installed = PiguBinary.ensureBinary("1.3.0-java", base, cacheDir, true);
+                    assertTrue(Files.readString(Path.of(installed)).contains("java-dl-ok"), "installed stub content");
+
+                    badHash.set(true);
+                    boolean rejected = false;
+                    try {
+                        PiguBinary.ensureBinary("1.3.0-bad", base, cacheDir, true);
+                    } catch (IllegalStateException expected) {
+                        rejected = expected.getMessage().contains("SHA-256 mismatch");
+                    }
+                    assertTrue(rejected, "tampered checksum rejected");
+                    System.out.println("[PASS] java_sdk.v13_auto_download_sha256");
+                } finally {
+                    dlSrv.stop(0);
+                }
+            }
+        } finally {
+            mock.stop(0);
+            deleteRecursive(tmp);
+        }
+    }
+
     private static void testLiveOnlineModels(String piguBin) throws Exception {
         Path tmp = Files.createTempDirectory("pigu-sdk-java-live-");
         try {
@@ -398,7 +609,24 @@ public final class PiguSdkTest {
             } else {
                 String toolOut = toolMsg != null ? PiguJson.asString(toolMsg.get("content")) : "no-tool";
                 boolean hasPersona = sysText.toString().contains("Java Persona");
-                String reply = "JAVA-KERNEL-OK | tool=" + toolOut + " | hasPersona=" + hasPersona;
+                Map<String, Object> respFmt = PiguJson.asMap(body.get("response_format"));
+                String fmtType = PiguJson.asString(respFmt.get("type"));
+                boolean isJsonFmt = "json_object".equals(fmtType) || "json_schema".equals(fmtType);
+                boolean hasBash = tools.stream().anyMatch(t ->
+                        "bash".equals(PiguJson.asString(PiguJson.asMap(t.get("function")).get("name"))));
+                boolean hasImage = messages.stream().anyMatch(m -> {
+                    if (!"user".equals(PiguJson.asString(m.get("role")))) return false;
+                    if (!(m.get("content") instanceof List<?> parts)) return false;
+                    return parts.stream().anyMatch(p -> "image_url".equals(PiguJson.asString(PiguJson.asMap(p).get("type"))));
+                });
+                String reply = isJsonFmt
+                        ? PiguJson.stringify(PiguJson.obj(
+                                "ok", true,
+                                "hasBash", hasBash,
+                                "hasImage", hasImage,
+                                "hasAliceMem", sysText.toString().contains("JAVA-ALICE-MEM"),
+                                "hasBobMem", sysText.toString().contains("JAVA-BOB-MEM")))
+                        : "JAVA-KERNEL-OK | tool=" + toolOut + " | hasPersona=" + hasPersona;
                 chunks.add(PiguJson.obj(
                         "id", "cmpl-java-final",
                         "object", "chat.completion.chunk",
@@ -409,7 +637,8 @@ public final class PiguSdkTest {
                 chunks.add(PiguJson.obj(
                         "id", "cmpl-java-final",
                         "object", "chat.completion.chunk",
-                        "choices", List.of(PiguJson.obj("index", 0, "delta", PiguJson.obj(), "finish_reason", "stop"))));
+                        "choices", List.of(PiguJson.obj("index", 0, "delta", PiguJson.obj(), "finish_reason", "stop")),
+                        "usage", PiguJson.obj("prompt_tokens", 70, "completion_tokens", 20, "total_tokens", 90)));
             }
 
             StringBuilder sse = new StringBuilder();

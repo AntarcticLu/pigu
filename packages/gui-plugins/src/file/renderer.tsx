@@ -13,6 +13,7 @@ import {
 } from "solid-js"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { Icon } from "@opencode/ui/icon"
+import { showToast } from "@opencode/ui/toast"
 import { encodeFilePath, getFilename } from "@opencode/util/path"
 import {
   Command,
@@ -35,7 +36,22 @@ import {
 import { artifactKind } from "@opencode/util/artifact"
 import { uuid } from "@opencode/util/uuid"
 import { resolveArtifactPath } from "./artifact"
-import { FileContext, type FileShared } from "./context"
+import { FileContext, type FileEditActions, type FileShared } from "./context"
+import {
+  acceptExternal,
+  applyExternalContent,
+  discardDraft,
+  draftKey,
+  enterEdit,
+  exitEdit,
+  isDraftDirty,
+  keepLocal,
+  markSaved,
+  markSaving,
+  updateDraft,
+  type FileDraftEntry,
+} from "./draft-store"
+import { openUnsavedCloseDialog } from "./fs-dialogs"
 import type { OpenApp } from "./apps"
 import {
   FileTree,
@@ -70,11 +86,11 @@ import {
   transitionPicker,
   type PickerEvent,
 } from "./picker-machine"
+import { createPyodideManager } from "./pyodide-runtime"
 import tabStyles from "./tabs.css?inline"
 import { onIdle, BuiltinPanel, BuiltinSlot, type BuiltinPanelTab } from "@opencode/plugin/gui/builtin"
 import { Browser } from "@opencode/plugin/gui/browser"
 import { Changes } from "@opencode/plugin/gui/review"
-import { VsCode } from "../vscode/contract"
 
 const OPEN = "open"
 
@@ -119,8 +135,11 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
   const [request, setRequest] = createStore<{ app?: OpenApp }>({})
 
   const [machines, setMachines] = createStore({ linkOpen: createLinkOpenState(), picker: createPickerState() })
+  const [drafts, setDrafts] = createStore<Record<string, FileDraftEntry | undefined>>({})
 
   const revealListeners = new Map<string, Set<() => void>>()
+  const editActionHandlers = new Map<string, FileEditActions>()
+  const pyodide = createPyodideManager()
   const linkAttempts = new Map<number, LinkAttempt>()
   const focusTimer: FocusTimer = {}
 
@@ -173,20 +192,6 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
     if (!screen) return
 
-    const editor = shared.vscode()
-
-    if (
-      !options?.background &&
-      editor.status === "active" &&
-      editor.value.active(session) &&
-      editor.value.canOpen(session, path)
-    ) {
-      editor.value.openFile(session, { path })
-      dispatchPicker({ type: "file.opened", sessionKey: session.key })
-
-      return
-    }
-
     // Not batched: the mobile tab strip must register the new tab before it leaves the browser, or Kobalte falls back
     // to the first tab and reselects it.
     layout.open(key(screen.file, path), session, options)
@@ -235,7 +240,6 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
   const shared: FileShared = {
     changes: ctx.use(Changes),
     browser: ctx.use(Browser),
-    vscode: ctx.use(VsCode),
     filter: {
       get: (session) => pickerFilterText(machines.picker, session),
       set: (session, value) => dispatchPicker({ type: "filter.changed", sessionKey: session, text: value }),
@@ -284,6 +288,98 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
         revealListeners.get(`${session}\n${path}`)?.forEach((fn) => fn())
       },
     },
+    drafts: {
+      get: (session, path) => drafts[draftKey(session, path)],
+      dirty: (session, path) => isDraftDirty(drafts[draftKey(session, path)]),
+      editing: (session, path) => Boolean(drafts[draftKey(session, path)]?.editing),
+      enter(session, path, diskContent) {
+        const k = draftKey(session, path)
+        setDrafts(k, enterEdit(untrack(() => drafts[k]), diskContent))
+      },
+      exit(session, path) {
+        const k = draftKey(session, path)
+        setDrafts(k, exitEdit(untrack(() => drafts[k])))
+      },
+      update(session, path, diskContent, nextDraft) {
+        const k = draftKey(session, path)
+        setDrafts(k, updateDraft(untrack(() => drafts[k]), diskContent, nextDraft))
+      },
+      setSaving(session, path, saving) {
+        const k = draftKey(session, path)
+        setDrafts(k, markSaving(untrack(() => drafts[k]), saving))
+      },
+      markSaved(session, path, savedContent) {
+        const k = draftKey(session, path)
+        setDrafts(k, markSaved(untrack(() => drafts[k]), savedContent))
+      },
+      external(session, path, diskContent) {
+        const k = draftKey(session, path)
+        const prev = untrack(() => drafts[k])
+        const next = applyExternalContent(prev, diskContent)
+
+        if (next !== prev) setDrafts(k, next)
+      },
+      acceptExternal(session, path) {
+        const k = draftKey(session, path)
+        setDrafts(k, acceptExternal(untrack(() => drafts[k])))
+      },
+      keepLocal(session, path) {
+        const k = draftKey(session, path)
+        setDrafts(k, keepLocal(untrack(() => drafts[k])))
+      },
+      discard(session, path, keepEditing = false) {
+        const k = draftKey(session, path)
+        setDrafts(k, discardDraft(untrack(() => drafts[k]), keepEditing))
+      },
+      rename(session, fromPath, toPath) {
+        const cleanFrom = fromPath.replace(/\/+$/, "")
+        const cleanTo = toPath.replace(/\/+$/, "")
+        const prefix = `${session}\u0000${cleanFrom}`
+        const current = untrack(() => unwrap(drafts))
+
+        batch(() => {
+          Object.entries(current).forEach(([k, value]) => {
+            if (!value) return
+
+            if (k === prefix) {
+              setDrafts(draftKey(session, cleanTo), value)
+              setDrafts(k, undefined)
+
+              return
+            }
+
+            if (k.startsWith(`${prefix}/`)) {
+              const suffix = k.slice(prefix.length)
+              setDrafts(draftKey(session, `${cleanTo}${suffix}`), value)
+              setDrafts(k, undefined)
+            }
+          })
+        })
+      },
+      removePrefix(session, path) {
+        const clean = path.replace(/\/+$/, "")
+        const prefix = `${session}\u0000${clean}`
+        const current = untrack(() => unwrap(drafts))
+
+        batch(() => {
+          Object.keys(current).forEach((k) => {
+            if (k === prefix || k.startsWith(`${prefix}/`)) setDrafts(k, undefined)
+          })
+        })
+      },
+    },
+    editActions: {
+      register(session, path, actions) {
+        const k = draftKey(session, path)
+        editActionHandlers.set(k, actions)
+
+        return () => {
+          if (editActionHandlers.get(k) === actions) editActionHandlers.delete(k)
+        }
+      },
+      get: (session, path) => editActionHandlers.get(draftKey(session, path)),
+    },
+    pyodide,
     active,
     open,
   }
@@ -315,6 +411,7 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
       void Tree.preload()
       void List.preload()
       void import("./resolve-link")
+      void import("../shared/code-editor")
 
       if (layout.narrow()) void MobileFiles.preload()
     }),
@@ -337,9 +434,10 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
     dom: { panel: TABPANEL },
   })
 
-  const fileTab = (files: Files, id: string): BuiltinPanelTab => {
+  const fileTab = (session: MountedSession, files: Files, id: string): BuiltinPanelTab => {
     const path = () => fileTabPath(files, id)
     const missing = () => files.missing(path())
+    const dirty = () => shared.drafts.dirty(session.key, path())
 
     return {
       id,
@@ -348,7 +446,7 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
         return missing() ? ctx.t("tab.notFound", { name }) : name
       },
-      label: (state) => <FileVisual path={path()} temporary={state.preview} notFound={missing()} />,
+      label: (state) => <FileVisual path={path()} temporary={state.preview} notFound={missing()} dirty={dirty()} />,
       get missing() {
         return missing()
       },
@@ -389,7 +487,7 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
         if (existing) return [existing]
 
-        const created = isLauncher(id) ? launcher(id) : fileTab(input.screen.file, id)
+        const created = isLauncher(id) ? launcher(id) : fileTab(input.session, input.screen.file, id)
 
         cache.set(id, created)
 
@@ -402,7 +500,49 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
       if (isLauncher(input.tab.id))
         dispatchPicker({ type: "launcher.closed", sessionKey: input.session.key, tabId: input.tab.id })
 
-      if (isFileTab(input.tab.id)) input.screen.file.unwatch(fileTabPath(input.screen.file, input.tab.id))
+      if (!isFileTab(input.tab.id)) return
+
+      const path = fileTabPath(input.screen.file, input.tab.id)
+      const draft = shared.drafts.get(input.session.key, path)
+
+      if (!isDraftDirty(draft)) {
+        shared.drafts.discard(input.session.key, path, false)
+        input.screen.file.unwatch(path)
+
+        return
+      }
+
+      openUnsavedCloseDialog({
+        ctx,
+        path,
+        onSave: async () => {
+          const content = shared.drafts.get(input.session.key, path)?.draft
+
+          if (content === undefined) return
+          await input.screen.file
+            .write(path, content)
+            .then(() => {
+              shared.drafts.discard(input.session.key, path, false)
+              input.screen.file.unwatch(path)
+              showToast({ variant: "success", title: ctx.t("editor.saved", { name: getFilename(path) || path }) })
+            })
+            .catch((cause: unknown) => {
+              showToast({
+                variant: "error",
+                title: ctx.t("editor.saveFailed"),
+                description: cause instanceof Error ? cause.message : String(cause),
+              })
+              throw cause
+            })
+        },
+        onDiscard: () => {
+          shared.drafts.discard(input.session.key, path, false)
+          input.screen.file.unwatch(path)
+        },
+        onReopen: () => {
+          layout.open(key(input.screen.file, path), input.session, { tab: "select" })
+        },
+      })
     },
     render: (props) => {
       const panel = usePanel()
@@ -440,6 +580,18 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
   const mac = /(Mac|iPhone|iPad)/.test(navigator.platform)
 
+  const activeFileEditActions = () => {
+    const session = sessions.current()
+    const screen = ctx.screen.current()
+
+    if (!session || !screen) return undefined
+    const tabId = focused.get(screen)
+
+    if (!tabId || !isFileTab(tabId) || !active(session, tabId)) return undefined
+
+    return shared.editActions.get(session.key, fileTabPath(screen.file, tabId))
+  }
+
   ctx.add(
     Command,
     (): Command => ({
@@ -450,6 +602,32 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
       editable: true,
       enabled: !!sessions.current(),
       run: browse,
+    }),
+  )
+
+  ctx.add(
+    Command,
+    (): Command => ({
+      id: "toggleEdit",
+      title: ctx.t("command.toggleEdit"),
+      group: ctx.t("command.category.view"),
+      bind: mac ? "meta+e" : "ctrl+e",
+      editable: true,
+      enabled: !!activeFileEditActions(),
+      run: () => activeFileEditActions()?.toggleEdit(),
+    }),
+  )
+
+  ctx.add(
+    Command,
+    (): Command => ({
+      id: "save",
+      title: ctx.t("command.save"),
+      group: ctx.t("command.category.view"),
+      bind: mac ? "meta+s" : "ctrl+s",
+      editable: true,
+      enabled: !!activeFileEditActions(),
+      run: () => activeFileEditActions()?.save(),
     }),
   )
 
@@ -821,35 +999,6 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
       return
     }
 
-    if (effect.type === "open-vscode") {
-      const editor = shared.vscode()
-
-      if (editor.status === "active") {
-        editor.value.openFile(routed, {
-          path: effect.path,
-          line: effect.selection?.start,
-          endLine: effect.selection?.end,
-        })
-      }
-
-      return
-    }
-
-    if (!effect.background) {
-      const editor = shared.vscode()
-
-      if (editor.status === "active" && editor.value.active(routed) && editor.value.canOpen(routed, effect.path)) {
-        editor.value.openFile(routed, {
-          path: effect.path,
-          line: effect.selection?.start,
-          endLine: effect.selection?.end,
-        })
-        dispatchPicker({ type: "file.opened", sessionKey: routed.key })
-
-        return
-      }
-    }
-
     batch(() => {
       applySelection(routed, screen.file, effect.path, effect.selection)
       layout.open(key(screen.file, effect.path), routed, { background: effect.background })
@@ -874,27 +1023,20 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
 
     // Absolute paths, links written relative to a document, and agent previews name one exact file.
     if (isAbsoluteLink(parsed.path) || link.base !== undefined || link.background)
-      return fileOrPage(screen, direct, parsed.selection, { background: link.background, verified: false })
+      return fileOrPage(screen, direct, parsed.selection)
 
     const target = await findFileLink({ files: screen.file, path: parsed.path, signal })
 
     if (target?.kind === "picker") return { kind: "picker", query: target.query }
 
-    // With no match, the literal path still covers files the search index skips, such as an ignored `.env`,
-    // so run the sync existence check (`verified: false`) before routing into VS Code.
-    return fileOrPage(screen, target?.path ?? direct, parsed.selection, {
-      background: link.background,
-      verified: Boolean(target),
-    })
+    return fileOrPage(screen, target?.path ?? direct, parsed.selection)
   }
 
-  // The browser pane shows HTML it can load; an already-open VS Code editor handles code, text, markdown, and
-  // notebooks directly instead of duplicating read-only file tabs.
+  // The browser pane shows HTML it can load; other files open in the built-in file tab.
   const fileOrPage = (
     screen: SessionScreen,
     path: string,
     selection: LineRange | undefined,
-    options?: { readonly background?: boolean; readonly verified?: boolean },
   ): LinkResolution => {
     const pane = shared.browser()
     const routed = sessions.current()
@@ -902,22 +1044,11 @@ const setup: Plugin.Setup<typeof File> = (ctx) => {
     if (routed && artifactKind(path) === "html" && pane.status === "active" && pane.value.canOpen(routed, path))
       return { kind: "browser", url: workspaceFileUrl(screen.file.root, path) }
 
-    const editor = shared.vscode()
-
-    if (
-      !options?.background &&
-      options?.verified &&
-      routed &&
-      editor.status === "active" &&
-      editor.value.active(routed) &&
-      editor.value.canOpen(routed, path)
-    )
-      return { kind: "vscode", path, selection }
-
     return { kind: "file", path, selection }
   }
 
   onCleanup(() => {
+    pyodide.dispose()
     dispatchLink({ type: "disposed" })
     dispatchPicker({ type: "disposed" })
   })

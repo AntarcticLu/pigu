@@ -5,12 +5,15 @@
 
 #[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 
 use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "android"))]
 use tokio::io::AsyncWriteExt;
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 
 use crate::error::{DesktopError, DesktopResult};
@@ -151,7 +154,7 @@ fn decode_secret_b64(encoded: &str) -> DesktopResult<String> {
     })
 }
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", target_os = "android"), allow(dead_code))]
 fn service_name(namespace: &str) -> String {
     format!("{SERVICE_PREFIX}{namespace}")
 }
@@ -391,10 +394,10 @@ async fn delete_secret(namespace: &str, key: &str) -> DesktopResult<bool> {
 fn linux_fallback_path(namespace: &str, key: &str) -> DesktopResult<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| crate::resolve_user_home_dir().map(|h| h.join(".local/share")))
         .ok_or_else(|| DesktopError::Plugin {
             code: "secret_path".into(),
-            message: "unable to resolve Linux data directory".into(),
+            message: "unable to resolve data directory for secrets".into(),
         })?;
     let dir = base.join("pigu").join("secrets");
     std::fs::create_dir_all(&dir)?;
@@ -402,30 +405,35 @@ fn linux_fallback_path(namespace: &str, key: &str) -> DesktopResult<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+// Async signature matches Linux `secret-tool` path; Android writes synchronously to app-private storage.
+#[cfg_attr(target_os = "android", allow(clippy::unused_async))]
 async fn set_secret(namespace: &str, key: &str, value: &str) -> DesktopResult<&'static str> {
-    let service = service_name(namespace);
     let b64 = encode_secret_b64(value);
-    if let Ok(mut child) = Command::new("secret-tool")
-        .args([
-            "store",
-            "--label",
-            &format!("Pigu Plugin Secret ({namespace})"),
-            "service",
-            &service,
-            "account",
-            key,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    #[cfg(not(target_os = "android"))]
     {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b64.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        if child.wait().await.is_ok_and(|s| s.success()) {
-            return Ok("secret-service");
+        let service = service_name(namespace);
+        if let Ok(mut child) = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label",
+                &format!("Pigu Plugin Secret ({namespace})"),
+                "service",
+                &service,
+                "account",
+                key,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b64.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            if child.wait().await.is_ok_and(|s| s.success()) {
+                return Ok("secret-service");
+            }
         }
     }
 
@@ -435,20 +443,25 @@ async fn set_secret(namespace: &str, key: &str, value: &str) -> DesktopResult<&'
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+// Async signature matches Linux `secret-tool` path; Android reads synchronously from app-private storage.
+#[cfg_attr(target_os = "android", allow(clippy::unused_async))]
 async fn get_secret(namespace: &str, key: &str) -> DesktopResult<Option<String>> {
-    let service = service_name(namespace);
-    if let Ok(output) = Command::new("secret-tool")
-        .args(["lookup", "service", &service, "account", key])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        && output.status.success()
+    #[cfg(not(target_os = "android"))]
     {
-        let raw = String::from_utf8_lossy(&output.stdout);
-        if !raw.trim().is_empty() {
-            return Ok(Some(decode_secret_b64(&raw)?));
+        let service = service_name(namespace);
+        if let Ok(output) = Command::new("secret-tool")
+            .args(["lookup", "service", &service, "account", key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            && output.status.success()
+        {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            if !raw.trim().is_empty() {
+                return Ok(Some(decode_secret_b64(&raw)?));
+            }
         }
     }
 
@@ -464,19 +477,24 @@ async fn get_secret(namespace: &str, key: &str) -> DesktopResult<Option<String>>
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+// Async signature matches Linux `secret-tool` path; Android deletes synchronously from app-private storage.
+#[cfg_attr(target_os = "android", allow(clippy::unused_async))]
 async fn delete_secret(namespace: &str, key: &str) -> DesktopResult<bool> {
-    let service = service_name(namespace);
     let mut deleted = false;
-    if let Ok(status) = Command::new("secret-tool")
-        .args(["clear", "service", &service, "account", key])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        && status.success()
+    #[cfg(not(target_os = "android"))]
     {
-        deleted = true;
+        let service = service_name(namespace);
+        if let Ok(status) = Command::new("secret-tool")
+            .args(["clear", "service", &service, "account", key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            && status.success()
+        {
+            deleted = true;
+        }
     }
     let path = linux_fallback_path(namespace, key)?;
     if path.is_file() {

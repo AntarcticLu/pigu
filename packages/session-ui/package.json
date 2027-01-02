@@ -17,6 +17,8 @@
     "./file": "./src/components/file.tsx",
     "./file-media": "./src/components/file-media.tsx",
     "./file-search": "./src/components/file-search.tsx",
+    "./html-widget": "./src/components/html-widget.tsx",
+    "./html-widget-document": "./src/components/html-widget-document.ts",
     "./linked-text": "./src/components/linked-text.tsx",
     "./line-comment": "./src/components/line-comment.tsx",
     "./line-comment-annotations": "./src/components/line-comment-annotations.tsx",

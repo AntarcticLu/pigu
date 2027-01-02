@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.2.8 (2027-01-02)
+
+### 📱 首发 Android 原生版（ARM64 APK）、内置 CodeMirror 6 代码编辑与 Jupyter Notebook、多语言 SDK 正式打包发布
+
+- **📱 首发 Pigu Desktop Android ARM64 原生应用（`pigu-android-arm64.apk`）**：
+  - 基于 Tauri v2 + 进程内纯 Rust `pigu-server` 内核，零外部依赖冷启动，自带独立本地工作区与快速上手示例（`welcome.ipynb`、`hello.py`）。
+  - 内置纯 Rust `russh` SSH 隧道引擎（支持密码 / 私钥 / 加密私钥口令 / PAM 交互认证与 TOFU 主机指纹校验），安卓平板与手机可直接连接远端 Linux / GPU 服务器运行 AI、浏览与编辑远端代码。
+  - 内置按需加载的 Pyodide WebAssembly（Python 3.12）离线内核，支持在 Android 端直接运行 `.ipynb` 与 `.py` 文件；新增触控代码快捷输入栏（`Tab`、`()`、`{}`、`[]`、`""`、`:`、`=`）、Android 15 全面屏状态栏/输入法避让适配，以及旧版 Android System WebView ES2024/2025 兼容垫片。
+- **📝 内置 CodeMirror 6 代码编辑器与完整 Jupyter Notebook（取代内嵌 VS Code）**：
+  - 移除重量级内嵌 VS Code 与远程桥接模块，全面升级为轻量原生文件树 + CodeMirror 6 代码编辑器（默认只读、一键/快捷键切换编辑与保存、自动换行，本机与远端 SSH 文件统一浏览/新建/重命名/编辑）。
+  - 完整支持 `.ipynb` 交互式 Notebook：桌面端自动拉起持久化 Python 内核执行代码单元格并渲染图表、表格与标准流输出，一键让 AI 诊断修复报错；优化外部会话增量同步策略，大幅降低后台磁盘占用。
+- **🧩 Pigu SDK（TS / Python / Java）正式发布与开箱示例**：
+  - 随 Release 同步发布三语言零依赖官方 SDK 产物（`pigu-sdk-ts-1.2.8.tgz`、`pigu-sdk-python-1.2.8.tar.gz`、`pigu-sdk-java-1.2.8.jar`）以及全平台 `< 6 MB` 独立 `pigu-cli-*` 压缩包与 `SHA256SUMS.txt` 自动校验下载能力。
+  - 补齐 `namespace` 租户隔离、`toolProfile: "chat"` 宿主沙箱、`beforePrompt` / `afterTurn` 钩子、结构化输出（`response_format`）、多模态附件助手及三语言开箱应用示例（`examples/`）。
+- **🎨 对话内交互 HTML / 图片渲染与全链路稳定性修复**：
+  - 支持在对话气泡中安全渲染沙箱交互式 HTML/SVG 组件与图片预览。
+  - 修复多会话并发时思考过程串流、切换模型上下文衔接及多项核心引擎、SSE 事件同步与前端交互问题。
+
+---
+
 ## v1.2.7 (2026-12-27)
 
 ### 🚀 多语言零依赖 Agent Harness SDK（TS / Python / Java）、API 与订阅全自动扫描及纯 Rust 内核全量回归清零

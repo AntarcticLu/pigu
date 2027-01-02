@@ -58,4 +58,10 @@ pub enum DbError {
     /// Internal mutex poisoned.
     #[error("database connection lock poisoned")]
     LockPoisoned,
+    /// Generic persistence backend error (e.g. external `GaussDB` / Postgres / network store).
+    #[error("store backend error: {0}")]
+    Backend(String),
+    /// Optional persistence capability is not supported by this store backend.
+    #[error("store operation not supported: {0}")]
+    Unsupported(&'static str),
 }

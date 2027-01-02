@@ -271,6 +271,13 @@ impl From<CoreError> for ApiError {
                     id,
                 },
             ),
+            CoreError::FormAlreadySettled(id) => Self::new(
+                StatusCode::CONFLICT,
+                ApiErrorBody::FormAlreadySettledError {
+                    message: format!("Form is already settled: {id}"),
+                    id,
+                },
+            ),
             CoreError::SdkToolNotFound(name) => Self::new(
                 StatusCode::NOT_FOUND,
                 ApiErrorBody::RpcError {

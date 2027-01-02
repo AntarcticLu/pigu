@@ -667,6 +667,26 @@ export function ImagePreview(props: ImagePreviewProps) {
             aria-label={i18n.t("ui.imagePreview.zoomIn")}
             onClick={() => step(STEP)}
           />
+          <Show when={!props.video}>
+            <IconButton
+              data-slot="image-preview-download"
+              icon={<Icon name="outline-square-arrow" />}
+              variant="ghost"
+              aria-label={i18n.locale().toLowerCase().startsWith("zh") ? "下载图片" : "Download image"}
+              onClick={() => {
+                const link = document.createElement("a")
+                link.href = props.src
+                const base = (props.alt?.trim() || "pigu-image")
+                  .replace(/[^\w\u4e00-\u9fff.-]+/g, "-")
+                  .replace(/^-+|-+$/g, "")
+                  .slice(0, 64)
+                link.download = base.includes(".") ? base : `${base || "pigu-image"}.png`
+                document.body.appendChild(link)
+                link.click()
+                link.remove()
+              }}
+            />
+          </Show>
           <div data-slot="image-preview-divider" />
           <Kobalte.CloseButton
             ref={close}

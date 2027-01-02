@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::permission::PermissionRule;
-use crate::provider::{AgentInfo, AgentMode, ModelRef};
+use crate::provider::{AgentInfo, AgentMode, ModelRef, ProviderProtocol};
 use crate::session::ToolOutputContent;
 
 const fn default_agent_mode() -> AgentMode {
@@ -133,6 +133,49 @@ pub struct SdkToolCallReply {
     /// Optional error message; when present and non-empty, marks the tool call as failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Request payload for programmatically configuring a cloud LLM provider at runtime
+/// (`POST /api/sdk/provider` and `provider.configure` RPC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkProviderConfigInput {
+    /// Provider identifier (e.g. `"openai"`, `"anthropic"`, `"gemini"`, `"pigutoken"`, or custom slug).
+    pub id: String,
+    /// Optional human-readable provider display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Wire protocol (`"openai-chat"`, `"openai-responses"`, `"anthropic"`, or `"gemini"`).
+    /// When omitted, inferred from `id` and `baseUrl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ProviderProtocol>,
+    /// API key or bearer token used to authenticate upstream requests.
+    #[serde(rename = "apiKey")]
+    pub api_key: String,
+    /// Optional custom API base URL (defaults to vendor official URL for known provider IDs).
+    #[serde(
+        rename = "baseUrl",
+        alias = "baseURL",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_url: Option<String>,
+    /// Optional HTTP/HTTPS/SOCKS5 proxy URL scoped specifically to this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional explicit model IDs to register (if empty, uses vendor defaults / remote discovery).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Optional default model ID to activate immediately for this provider.
+    #[serde(
+        rename = "defaultModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_model: Option<String>,
+    /// When `true`, also persists the provider entry into `<config_dir>/pigu.json`.
+    /// Defaults to `false` (ephemeral in-memory registration that leaves host config untouched).
+    #[serde(default)]
+    pub persist: bool,
 }
 
 #[cfg(test)]

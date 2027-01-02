@@ -81,21 +81,31 @@ export function SidebarAppSwitcher(props?: { onSelect?: () => void }) {
                 <Icon name={entry.value.icon ?? "workspace"} class="shrink-0" />
                 <span class="min-w-0 flex-1 truncate text-left">{title()}</span>
                 <Show when={liveBadge() !== undefined}>
-                  <span
-                    class={
-                      numericBadge() !== undefined
-                        ? "shrink-0 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white tabular-nums"
-                        : "shrink-0 rounded-full bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] leading-none text-v2-text-text-muted"
+                  {(() => {
+                    const num = numericBadge()
+                    if (num !== undefined) {
+                      return (
+                        <span class="shrink-0 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white tabular-nums">
+                          {num > 99 ? "99+" : String(num)}
+                        </span>
+                      )
                     }
-                  >
-                    {(() => {
-                      const num = numericBadge()
-
-                      if (num !== undefined) return num > 99 ? "99+" : String(num)
-
-                      return String(liveBadge() ?? "")
-                    })()}
-                  </span>
+                    const text = String(liveBadge() ?? "")
+                    if (text.includes("\n")) {
+                      const [top, bottom] = text.split("\n", 2)
+                      return (
+                        <span class="flex shrink-0 flex-col items-end justify-center font-mono text-[9.5px] font-medium leading-[10.5px] text-v2-text-text-muted tabular-nums">
+                          <span>{top}</span>
+                          <span>{bottom}</span>
+                        </span>
+                      )
+                    }
+                    return (
+                      <span class="shrink-0 rounded-full bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[10px] leading-none text-v2-text-text-muted">
+                        {text}
+                      </span>
+                    )
+                  })()}
                 </Show>
               </button>
             </Tooltip>

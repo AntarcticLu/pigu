@@ -237,6 +237,7 @@ impl Tool for QuestionTool {
             });
         }
 
+        let field_names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
         let answers = prompter
             .prompt(
                 &ctx.session_id,
@@ -246,8 +247,32 @@ impl Tool for QuestionTool {
                 ctx.cancel.clone(),
             )
             .await?;
+        let ordered_answers: Vec<Vec<String>> = field_names
+            .iter()
+            .map(|name| match answers.get(name) {
+                Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                Some(Value::Bool(b)) => vec![b.to_string()],
+                Some(Value::Number(n)) => vec![n.to_string()],
+                _ => Vec::new(),
+            })
+            .collect();
         let text = serde_json::to_string_pretty(&answers).unwrap_or_else(|_| "{}".to_owned());
-        Ok(ToolOutput::text_with_meta(text, answers))
+        Ok(ToolOutput::text_with_meta(
+            text,
+            json!({
+                "answers": ordered_answers,
+                "values": answers,
+            }),
+        ))
     }
 }
 
@@ -348,6 +373,7 @@ impl Tool for MemorySaveTool {
             pinned: input.get("pinned").and_then(Value::as_bool),
             source: Some("ai".to_owned()),
             session_id: Some(ctx.session_id.clone()),
+            namespace: ctx.memory.namespace().map(ToOwned::to_owned),
         };
         let store = ctx.memory.clone();
         let entry = tokio::task::spawn_blocking(move || store.upsert(&loc_dir, &req))

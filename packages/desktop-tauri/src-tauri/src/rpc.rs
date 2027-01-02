@@ -6,33 +6,53 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::DialogExt;
-#[cfg(not(all(target_os = "macos", debug_assertions)))]
+#[cfg(not(any(target_os = "android", all(target_os = "macos", debug_assertions))))]
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-use tracing::{debug, info, warn};
+#[cfg(not(target_os = "android"))]
+use tracing::info;
+use tracing::{debug, warn};
+#[cfg(not(target_os = "android"))]
 use uuid::Uuid;
 
 use crate::AppState;
+#[cfg(not(target_os = "android"))]
 use crate::audio::MicStartInfo;
+#[cfg(not(target_os = "android"))]
 use crate::embeds::EmbedLayout;
 use crate::error::{DesktopError, DesktopResult};
 use crate::storage::{DesktopStorage, PluginEnableState, StorageNamespaceSnapshot};
 
+#[cfg(target_os = "android")]
+/// Placeholder microphone info returned on Android where desktop `cpal` capture is disabled.
+#[derive(Debug, Serialize)]
+pub(crate) struct MicStartInfo {
+    #[serde(rename = "sampleRate")]
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+}
+
 const SHELL_PREFS_NAMESPACE: &str = "pigu.shell.dat";
 const ZOOM_LEVEL_KEY: &str = "zoomLevel";
 const FIRST_LAUNCH_DONE_KEY: &str = "firstLaunchCompleted";
+#[cfg(not(target_os = "android"))]
 pub(crate) const WINDOW_BOUNDS_KEY: &str = "windowBounds";
 const DESKTOP_ZOOM_LEVELS: &[f64] = &[0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 /// Persisted main window geometry restored across desktop launches.
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SavedWindowBounds {
     /// Logical window X coordinate.
@@ -48,6 +68,7 @@ pub(crate) struct SavedWindowBounds {
     pub(crate) maximized: bool,
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn load_saved_window_bounds(storage: &DesktopStorage) -> Option<SavedWindowBounds> {
     let raw = storage
         .items(SHELL_PREFS_NAMESPACE)
@@ -69,6 +90,7 @@ pub(crate) fn load_saved_window_bounds(storage: &DesktopStorage) -> Option<Saved
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn save_window_bounds(storage: &DesktopStorage, bounds: &SavedWindowBounds) {
     if let Ok(encoded) = serde_json::to_string(bounds) {
         let mut insert = HashMap::new();
@@ -131,14 +153,19 @@ pub struct ShellSessionState {
 }
 
 struct SleepBlocker {
+    #[cfg(not(target_os = "android"))]
     child: Option<Child>,
 }
 
 impl SleepBlocker {
     fn new() -> Self {
-        Self { child: None }
+        Self {
+            #[cfg(not(target_os = "android"))]
+            child: None,
+        }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn is_running(&mut self) -> bool {
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
@@ -152,32 +179,43 @@ impl SleepBlocker {
     }
 
     fn set_enabled(&mut self, enabled: bool) -> bool {
-        if !enabled {
-            let was_active = self.child.is_some();
-            self.stop();
-            if was_active {
-                info!("prevent-sleep blocker disabled");
+        #[cfg(target_os = "android")]
+        {
+            let _ = (self, enabled);
+            false
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if !enabled {
+                let was_active = self.child.is_some();
+                self.stop();
+                if was_active {
+                    info!("prevent-sleep blocker disabled");
+                }
+                return false;
             }
-            return false;
-        }
 
-        if self.is_running() {
-            return true;
-        }
+            if self.is_running() {
+                return true;
+            }
 
-        self.child = spawn_prevent_sleep_child();
-        let active = self.child.is_some();
-        if active {
-            info!("prevent-sleep blocker enabled");
+            self.child = spawn_prevent_sleep_child();
+            let active = self.child.is_some();
+            if active {
+                info!("prevent-sleep blocker enabled");
+            }
+            active
         }
-        active
     }
 
     fn stop(&mut self) {
+        #[cfg(not(target_os = "android"))]
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(target_os = "android")]
+        let _ = self;
     }
 }
 
@@ -187,6 +225,7 @@ impl Drop for SleepBlocker {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn spawn_prevent_sleep_child() -> Option<Child> {
     #[cfg(target_os = "macos")]
     {
@@ -282,6 +321,7 @@ impl ShellSessionState {
     }
 
     /// Returns the persisted zoom level to apply when the main webview mounts.
+    #[cfg(not(target_os = "android"))]
     #[must_use]
     pub fn initial_zoom(&self) -> f64 {
         self.zoom_level.lock().map_or(1.0, |g| *g)
@@ -289,6 +329,7 @@ impl ShellSessionState {
 
     /// Authorizes a list of OS file paths under a one-time token for renderer reading and returns
     /// `(token, files_meta)` matching the `PickedFiles` RPC shape.
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn authorize_picked_files(
         &self,
         paths: Vec<PathBuf>,
@@ -328,11 +369,15 @@ impl ShellSessionState {
 
 /// Returns initial window metadata and pre-hydrated storage snapshots.
 #[tauri::command]
-// Tauri's `#[tauri::command]` extractor macro requires `State<'_, AppState>` by value.
+// Tauri's `#[tauri::command]` extractor macro requires `AppHandle` and `State<'_, AppState>` by value.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn desktop_bootstrap(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> DesktopResult<DesktopBootstrapResponse> {
+    // Defensively sweep any stale child WebViews / overlays from a prior main-window page load
+    // (e.g. browser-initiated reload or Cmd+R) so old embeds never remain painted over the new UI.
+    crate::reset_main_window_surfaces(&app);
     let window_id = "main".to_owned();
     let namespaces = vec![
         "opencode.global.dat".to_owned(),
@@ -367,20 +412,26 @@ pub(crate) fn desktop_bootstrap(
 
 /// Starts a native OS window drag on the main window from a renderer titlebar drag region.
 #[tauri::command]
-// Tauri's `#[tauri::command]` extractor macro requires `AppHandle` by value.
+// Tauri's `#[tauri::command]` extractor macro requires `AppHandle` by value; Android is a no-op.
 #[allow(clippy::needless_pass_by_value)]
+#[cfg_attr(target_os = "android", allow(clippy::unnecessary_wraps))]
 pub(crate) fn desktop_start_dragging(app: AppHandle) -> DesktopResult<()> {
+    #[cfg(not(target_os = "android"))]
     if let Some(win) = app.get_window("main-window") {
         win.start_dragging()?;
     }
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
 /// Toggles maximized state on the main window (standard macOS/Windows titlebar double-click).
 #[tauri::command]
-// Tauri's `#[tauri::command]` extractor macro requires `AppHandle` by value.
+// Tauri's `#[tauri::command]` extractor macro requires `AppHandle` by value; Android is a no-op.
 #[allow(clippy::needless_pass_by_value)]
+#[cfg_attr(target_os = "android", allow(clippy::unnecessary_wraps))]
 pub(crate) fn desktop_toggle_maximize(app: AppHandle) -> DesktopResult<()> {
+    #[cfg(not(target_os = "android"))]
     if let Some(win) = app.get_window("main-window") {
         if win.is_maximized()? {
             win.unmaximize()?;
@@ -388,6 +439,8 @@ pub(crate) fn desktop_toggle_maximize(app: AppHandle) -> DesktopResult<()> {
             win.maximize()?;
         }
     }
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
@@ -409,18 +462,34 @@ pub(crate) async fn desktop_mic_start(
     state: State<'_, AppState>,
     device_id: Option<String>,
 ) -> DesktopResult<MicStartInfo> {
-    let audio = Arc::clone(&state.audio);
-    tokio::task::spawn_blocking(move || audio.start(app, device_id))
-        .await
-        .map_err(|err| DesktopError::Sidecar(format!("mic start task failed: {err}")))?
+    #[cfg(not(target_os = "android"))]
+    {
+        let audio = Arc::clone(&state.audio);
+        tokio::task::spawn_blocking(move || audio.start(app, device_id))
+            .await
+            .map_err(|err| DesktopError::Sidecar(format!("mic start task failed: {err}")))?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, device_id);
+        Err(DesktopError::Plugin {
+            code: "unavailable".into(),
+            message: "native desktop microphone capture is unavailable on Android".into(),
+        })
+    }
 }
 
 /// Stops any active native OS microphone capture session.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn desktop_mic_stop(state: State<'_, AppState>) -> DesktopResult<()> {
-    let audio = Arc::clone(&state.audio);
-    let _ = tokio::task::spawn_blocking(move || audio.stop()).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let audio = Arc::clone(&state.audio);
+        let _ = tokio::task::spawn_blocking(move || audio.stop()).await;
+    }
+    #[cfg(target_os = "android")]
+    let _ = state;
     Ok(())
 }
 
@@ -438,6 +507,12 @@ pub(crate) async fn desktop_notify(
     let is_silent = silent.unwrap_or(false);
     let _ = notification_id;
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, title, clean_body, is_silent);
+        Ok(())
+    }
+
     #[cfg(all(target_os = "macos", debug_assertions))]
     {
         let _ = app;
@@ -446,7 +521,7 @@ pub(crate) async fn desktop_notify(
         Ok(())
     }
 
-    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    #[cfg(not(any(target_os = "android", all(target_os = "macos", debug_assertions))))]
     {
         let mut builder = app.notification().builder().title(&title);
         if !clean_body.is_empty() {
@@ -510,12 +585,20 @@ pub(crate) async fn desktop_rpc(
         // ---- App & Sidecar ----
         "AppAwaitInitialization" => {
             let res_dir = app.path().resource_dir().ok();
-            let ready = state.sidecar.ensure_ready(res_dir.as_deref()).await?;
+            let app_data_dir = app.path().app_data_dir().ok();
+            let ready = state
+                .sidecar
+                .ensure_ready(res_dir.as_deref(), app_data_dir.as_deref())
+                .await?;
             Ok(serde_json::to_value(ready)?)
         }
         "AppReconnectService" => {
             let res_dir = app.path().resource_dir().ok();
-            let ready = state.sidecar.reconnect(res_dir.as_deref()).await?;
+            let app_data_dir = app.path().app_data_dir().ok();
+            let ready = state
+                .sidecar
+                .reconnect(res_dir.as_deref(), app_data_dir.as_deref())
+                .await?;
             emit_event(&app, json!({ "_tag": "SidecarChanged", "url": ready.url }));
             Ok(serde_json::to_value(ready)?)
         }
@@ -533,27 +616,42 @@ pub(crate) async fn desktop_rpc(
             Ok(Value::Null)
         }
         "AppCheckAppExists" => {
-            let name = str_field(&payload, "appName")?;
-            if cfg!(any(target_os = "windows", target_os = "linux")) {
-                return Ok(Value::Bool(true));
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Bool(false))
             }
-            Ok(Value::Bool(resolve_installed_app_path(&name).is_some()))
+            #[cfg(not(target_os = "android"))]
+            {
+                let name = str_field(&payload, "appName")?;
+                if cfg!(any(target_os = "windows", target_os = "linux")) {
+                    return Ok(Value::Bool(true));
+                }
+                Ok(Value::Bool(resolve_installed_app_path(&name).is_some()))
+            }
         }
         "AppResolveAppPath" => {
-            let name = str_field(&payload, "appName")?;
-            if cfg!(not(target_os = "windows")) {
-                return Ok(Value::String(name));
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Null)
             }
-            let resolved = tokio::task::spawn_blocking(move || resolve_windows_app_path(&name))
-                .await
-                .ok()
-                .flatten();
-            Ok(match resolved {
-                Some(path) => Value::String(path.to_string_lossy().into_owned()),
-                None => Value::Null,
-            })
+            #[cfg(not(target_os = "android"))]
+            {
+                let name = str_field(&payload, "appName")?;
+                if cfg!(not(target_os = "windows")) {
+                    return Ok(Value::String(name));
+                }
+                let resolved = tokio::task::spawn_blocking(move || resolve_windows_app_path(&name))
+                    .await
+                    .ok()
+                    .flatten();
+                Ok(match resolved {
+                    Some(path) => Value::String(path.to_string_lossy().into_owned()),
+                    None => Value::Null,
+                })
+            }
         }
         "AppSetBackgroundColor" => {
+            #[cfg(not(target_os = "android"))]
             if let Ok(color_hex) = str_field(&payload, "color")
                 && let Some(color) = parse_hex_color(&color_hex)
                 && let Some(win) = app.get_window("main-window")
@@ -565,9 +663,12 @@ pub(crate) async fn desktop_rpc(
         "AppExportDebugLogs" => {
             let app_data = app.path().app_data_dir().ok();
             let ssh_snap = state.ssh.state_snapshot();
-            let update_snap = state.updater.snapshot();
+            #[cfg(not(target_os = "android"))]
+            let update_json = serde_json::to_string_pretty(&state.updater.snapshot()).ok();
+            #[cfg(target_os = "android")]
+            let update_json: Option<String> = None;
             let logs = tokio::task::spawn_blocking(move || {
-                collect_debug_logs(app_data.as_deref(), &ssh_snap, &update_snap)
+                collect_debug_logs(app_data.as_deref(), &ssh_snap, update_json.as_deref())
             })
             .await
             .unwrap_or_default();
@@ -603,17 +704,60 @@ pub(crate) async fn desktop_rpc(
                 .is_ok_and(|mut blocker| blocker.set_enabled(enabled));
             Ok(Value::Bool(active))
         }
-        "AppGetSelfUpdateState" => Ok(serde_json::to_value(state.updater.snapshot())?),
+        "AppGetSelfUpdateState" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                Ok(serde_json::to_value(state.updater.snapshot())?)
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(json!({
+                    "status": "idle",
+                    "currentVersion": env!("CARGO_PKG_VERSION"),
+                }))
+            }
+        }
         "AppCheckSelfUpdate" => {
-            let next = state.updater.check(&app).await;
-            Ok(serde_json::to_value(next)?)
+            #[cfg(not(target_os = "android"))]
+            {
+                let next = state.updater.check(&app).await;
+                Ok(serde_json::to_value(next)?)
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(json!({
+                    "status": "up-to-date",
+                    "currentVersion": env!("CARGO_PKG_VERSION"),
+                }))
+            }
         }
         "AppInstallSelfUpdate" => {
-            let next = state.updater.install(&app).await;
-            Ok(serde_json::to_value(next)?)
+            #[cfg(not(target_os = "android"))]
+            {
+                let next = state.updater.install(&app).await;
+                Ok(serde_json::to_value(next)?)
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(json!({
+                    "status": "idle",
+                    "currentVersion": env!("CARGO_PKG_VERSION"),
+                }))
+            }
         }
         "AppRelaunch" => {
-            app.restart();
+            #[cfg(not(target_os = "android"))]
+            {
+                crate::shutdown_all_async(&app).await;
+                app.restart();
+            }
+            #[cfg(target_os = "android")]
+            {
+                if let Some(webview) = app.get_webview_window("main") {
+                    let _ = webview.eval("window.location.reload()");
+                }
+                Ok(Value::Null)
+            }
         }
 
         // ---- Storage & Drafts ----
@@ -680,8 +824,26 @@ pub(crate) async fn desktop_rpc(
         }
 
         // ---- Files, Dialogs & Clipboard ----
-        "FilesOpenDirectoryPicker" => handle_directory_picker(&app, &payload).await,
-        "FilesOpenFilePicker" => handle_file_picker(&app, &state, &payload).await,
+        "FilesOpenDirectoryPicker" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                handle_directory_picker(&app, &payload).await
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Null)
+            }
+        }
+        "FilesOpenFilePicker" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                handle_file_picker(&app, &state, &payload).await
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Null)
+            }
+        }
         "FilesReadPickedFile" => {
             let token = str_field(&payload, "token")?;
             let path_str = str_field(&payload, "path")?;
@@ -712,7 +874,16 @@ pub(crate) async fn desktop_rpc(
             }
             Ok(Value::Null)
         }
-        "FilesSaveFile" => handle_save_file(&app, &payload).await,
+        "FilesSaveFile" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                handle_save_file(&app, &payload).await
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Bool(false))
+            }
+        }
         "FilesOpenExternal" => {
             let url = str_field(&payload, "url")?;
             let _ = app.opener().open_url(url, None::<&str>);
@@ -724,41 +895,71 @@ pub(crate) async fn desktop_rpc(
             Ok(Value::Bool(ok))
         }
         "FilesOpenLocalFile" => {
-            let target = str_field(&payload, "url")?;
-            let decoded = decode_local_file_target(&target);
-            let _ = app.opener().open_path(decoded, None::<&str>);
+            #[cfg(not(target_os = "android"))]
+            {
+                let target = str_field(&payload, "url")?;
+                let decoded = decode_local_file_target(&target);
+                let _ = app.opener().open_path(decoded, None::<&str>);
+            }
             Ok(Value::Null)
         }
         "FilesOpenPath" => {
-            let path = str_field(&payload, "path")?;
-            let application = payload
-                .get("application")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            handle_open_path(&app, &path, application.as_deref()).await
+            #[cfg(not(target_os = "android"))]
+            {
+                let path = str_field(&payload, "path")?;
+                let application = payload
+                    .get("application")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                handle_open_path(&app, &path, application.as_deref()).await
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Null)
+            }
         }
         "FilesRevealPath" => {
-            let path = str_field(&payload, "path")?;
-            if !Path::new(&path).exists() {
-                return Ok(Value::Bool(false));
-            }
-            let ok = app.opener().reveal_item_in_dir(path).is_ok();
-            Ok(Value::Bool(ok))
-        }
-        "FilesReadClipboardImage" => handle_read_clipboard_image().await,
-        "FilesWriteClipboardText" => {
-            let text = str_field(&payload, "text")?;
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(text);
+            #[cfg(not(target_os = "android"))]
+            {
+                let path = str_field(&payload, "path")?;
+                if !Path::new(&path).exists() {
+                    return Ok(Value::Bool(false));
                 }
-            })
-            .await;
+                let ok = app.opener().reveal_item_in_dir(path).is_ok();
+                Ok(Value::Bool(ok))
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Bool(false))
+            }
+        }
+        "FilesReadClipboardImage" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                handle_read_clipboard_image().await
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Null)
+            }
+        }
+        "FilesWriteClipboardText" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                let text = str_field(&payload, "text")?;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        let _ = clipboard.set_text(text);
+                    }
+                })
+                .await;
+            }
             Ok(Value::Null)
         }
 
         // ---- Window & Menu ----
         "WindowThemeReady" | "WindowShow" => {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window") {
                 if win.is_minimized().unwrap_or(false) {
                     let _ = win.unminimize();
@@ -768,6 +969,7 @@ pub(crate) async fn desktop_rpc(
             Ok(Value::Null)
         }
         "WindowSetFocus" => {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window") {
                 if win.is_minimized().unwrap_or(false) {
                     let _ = win.unminimize();
@@ -777,25 +979,38 @@ pub(crate) async fn desktop_rpc(
             Ok(Value::Null)
         }
         "WindowGetFocused" => {
+            #[cfg(not(target_os = "android"))]
             let focused = app
                 .get_window("main-window")
                 .and_then(|w| w.is_focused().ok())
                 .unwrap_or(true);
+            #[cfg(target_os = "android")]
+            let focused = true;
             Ok(Value::Bool(focused))
         }
         "WindowGetFullscreen" => {
+            #[cfg(not(target_os = "android"))]
             let full = app
                 .get_window("main-window")
                 .and_then(|w| w.is_fullscreen().ok())
                 .unwrap_or(false);
+            #[cfg(target_os = "android")]
+            let full = false;
             Ok(Value::Bool(full))
         }
         "WindowRequestMicrophone" => {
-            let audio = Arc::clone(&state.audio);
-            let available = tokio::task::spawn_blocking(move || audio.has_input_device())
-                .await
-                .unwrap_or(false);
-            Ok(Value::Bool(available))
+            #[cfg(not(target_os = "android"))]
+            {
+                let audio = Arc::clone(&state.audio);
+                let available = tokio::task::spawn_blocking(move || audio.has_input_device())
+                    .await
+                    .unwrap_or(false);
+                Ok(Value::Bool(available))
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(Value::Bool(false))
+            }
         }
         "WindowSetVoiceCallActive" | "WindowSetTrafficLightsPosition" => Ok(Value::Null),
         "MenuRunAction" => {
@@ -816,6 +1031,7 @@ pub(crate) async fn desktop_rpc(
             if let Ok(mut g) = state.session.zoom_factor.lock() {
                 *g = factor;
             }
+            #[cfg(not(target_os = "android"))]
             if let Some(webview) = app.get_webview("main") {
                 let _ = webview.set_zoom(factor);
             }
@@ -853,6 +1069,7 @@ pub(crate) async fn desktop_rpc(
             Ok(Value::Null)
         }
         "WindowSetTitlebar" => {
+            #[cfg(not(target_os = "android"))]
             if let Some(mode) = payload
                 .get("theme")
                 .and_then(|t| t.get("mode"))
@@ -875,32 +1092,37 @@ pub(crate) async fn desktop_rpc(
             let method = str_field(&payload, "method")?;
             let input = payload.get("input").cloned().unwrap_or(Value::Null);
             match ipc.as_str() {
-                "vscode.pane" => {
-                    state
-                        .vscode
-                        .handle_call(&app, &state.embeds, &state.ssh, &method, input)
-                        .await
-                }
                 "ssh" => state.ssh.handle_call(&app, &method, input).await,
+                #[cfg(not(target_os = "android"))]
                 "wsl" => state.wsl.handle_call(&app, &method, input).await,
+                #[cfg(not(target_os = "android"))]
                 "desktop.capture" => state.capture.handle_call(&method, input).await,
+                #[cfg(not(target_os = "android"))]
                 "desktop.overlay" => state.overlay.handle_call(&app, &method, input).await,
+                #[cfg(not(target_os = "android"))]
                 "desktop.media" => {
                     state
                         .media
                         .handle_call(&app, &state.embeds, &state.audio, &method, input)
                         .await
                 }
+                #[cfg(not(target_os = "android"))]
                 "desktop.auth" => handle_desktop_auth_call(&app, &state, &method, &input).await,
+                #[cfg(not(target_os = "android"))]
                 "desktop.recording" => state.recording.handle_call(&app, &method, input),
+                #[cfg(not(target_os = "android"))]
                 "desktop.badge" => state.badge.handle_call(&app, &method, &input),
                 "desktop.secrets" => state.secrets.handle_call(&method, input).await,
+                #[cfg(not(target_os = "android"))]
+                "desktop.netProxy" => state.net_proxy.handle_call(&app, &method, input).await,
+                #[cfg(not(target_os = "android"))]
+                "desktop.video" => state.video.handle_call(&app, &method, input).await,
                 "desktop.plugins" => {
                     crate::plugins::handle_desktop_plugins_call(&app, &state, &method, input).await
                 }
                 other => Err(DesktopError::Plugin {
                     code: "unavailable".into(),
-                    message: format!("main plugin IPC `{other}` is not hosted in Tauri yet"),
+                    message: format!("main plugin IPC `{other}` is unavailable on this platform"),
                 }),
             }
         }
@@ -911,24 +1133,31 @@ pub(crate) async fn desktop_rpc(
                     "available": true,
                     "state": state.ssh.state_snapshot(),
                 })),
+                #[cfg(not(target_os = "android"))]
                 "wsl" => Ok(json!({
                     "available": true,
                     "state": state.wsl.state_snapshot(),
                 })),
-                "vscode.pane" | "desktop.capture" | "desktop.overlay" | "desktop.media"
-                | "desktop.auth" | "desktop.recording" | "desktop.badge" | "desktop.secrets"
-                | "desktop.plugins" => Ok(json!({ "available": true })),
+                #[cfg(not(target_os = "android"))]
+                "desktop.capture" | "desktop.overlay" | "desktop.media" | "desktop.auth"
+                | "desktop.recording" | "desktop.badge" | "desktop.netProxy" | "desktop.video" => {
+                    Ok(json!({ "available": true }))
+                }
+                "desktop.secrets" | "desktop.plugins" => Ok(json!({ "available": true })),
                 _ => Ok(json!({ "available": false })),
             }
         }
         "PluginEmbed" => {
-            #[derive(Deserialize)]
-            struct Req {
-                id: String,
-                layout: Option<EmbedLayout>,
+            #[cfg(not(target_os = "android"))]
+            {
+                #[derive(Deserialize)]
+                struct Req {
+                    id: String,
+                    layout: Option<EmbedLayout>,
+                }
+                let req: Req = serde_json::from_value(payload)?;
+                state.embeds.set_layout(&app, &req.id, req.layout)?;
             }
-            let req: Req = serde_json::from_value(payload)?;
-            state.embeds.set_layout(&app, &req.id, req.layout)?;
             Ok(Value::Null)
         }
         "PluginCapture" => Ok(Value::Null),
@@ -968,6 +1197,7 @@ fn emit_event(app: &AppHandle, event: Value) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_desktop_auth_call(
     app: &AppHandle,
     state: &AppState,
@@ -1099,6 +1329,7 @@ fn decode_bytes_field(payload: &Value, key: &str) -> DesktopResult<Vec<u8>> {
     )))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_directory_picker(app: &AppHandle, payload: &Value) -> DesktopResult<Value> {
     let options = payload.get("options");
     let multiple = options
@@ -1158,6 +1389,7 @@ async fn handle_directory_picker(app: &AppHandle, payload: &Value) -> DesktopRes
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_file_picker(
     app: &AppHandle,
     state: &AppState,
@@ -1237,6 +1469,7 @@ async fn handle_file_picker(
     Ok(json!({ "token": token, "files": files_meta }))
 }
 
+#[cfg(not(target_os = "android"))]
 fn normalize_picker_extensions<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out = Vec::new();
     for item in raw {
@@ -1268,6 +1501,7 @@ fn escape_applescript_string(input: &str) -> String {
     out
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_save_file(app: &AppHandle, payload: &Value) -> DesktopResult<Value> {
     let content = str_field(payload, "content")?;
     let options = payload.get("options");
@@ -1310,6 +1544,7 @@ async fn handle_save_file(app: &AppHandle, payload: &Value) -> DesktopResult<Val
     Ok(Value::Bool(true))
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_installed_app_path(app_name: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         let bundle = if Path::new(app_name)
@@ -1345,6 +1580,7 @@ fn resolve_installed_app_path(app_name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn decode_local_file_target(target: &str) -> String {
     if target.starts_with("file://")
         && let Ok(parsed) = url::Url::parse(target)
@@ -1355,6 +1591,7 @@ fn decode_local_file_target(target: &str) -> String {
     target.strip_prefix("file://").unwrap_or(target).to_owned()
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_windows_app_path(app_name: &str) -> Option<PathBuf> {
     let mut cmd = Command::new("where");
     cmd.arg(app_name)
@@ -1405,12 +1642,14 @@ fn resolve_windows_app_path(app_name: &str) -> Option<PathBuf> {
     paths.into_iter().next()
 }
 
+#[cfg(not(target_os = "android"))]
 fn has_ext(path: &Path, expected: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(expected))
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_exe_from_cmd_wrapper(wrapper_file: &Path, content: &str) -> Option<PathBuf> {
     let base = wrapper_file.parent()?;
     for token in content.split('"').map(str::trim) {
@@ -1445,6 +1684,7 @@ fn resolve_exe_from_cmd_wrapper(wrapper_file: &Path, content: &str) -> Option<Pa
     None
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_open_path(
     app: &AppHandle,
     target: &str,
@@ -1548,6 +1788,7 @@ async fn handle_open_path(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_read_clipboard_image() -> DesktopResult<Value> {
     let encoded = tokio::task::spawn_blocking(|| -> Option<Value> {
         let mut clipboard = arboard::Clipboard::new().ok()?;
@@ -1606,6 +1847,7 @@ fn apply_zoom_level(app: &AppHandle, state: &AppState, level: f64) {
     if let Err(err) = state.storage.update(SHELL_PREFS_NAMESPACE, &insert, &[]) {
         debug!("failed to persist zoom level: {err}");
     }
+    #[cfg(not(target_os = "android"))]
     if let Some(webview) = app.get_webview("main") {
         let _ = webview.set_zoom(snapped);
     }
@@ -1617,24 +1859,46 @@ fn apply_zoom_level(app: &AppHandle, state: &AppState, level: f64) {
 
 pub(crate) fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str) {
     match action {
-        "app.relaunch" => app.restart(),
+        "app.relaunch" => {
+            #[cfg(not(target_os = "android"))]
+            {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::shutdown_all_async(&app_clone).await;
+                    app_clone.restart();
+                });
+            }
+            #[cfg(target_os = "android")]
+            if let Some(webview) = app.get_webview_window("main") {
+                let _ = webview.eval("window.location.reload()");
+            }
+        }
         "app.installCli" => {
-            let res_dir = app.path().resource_dir().ok();
-            tokio::spawn(async move {
-                match install_cli_binary(res_dir.as_deref()) {
-                    Ok(dest) => info!(path = %dest.display(), "installed Pigu CLI binary"),
-                    Err(err) => warn!(error = %err, "failed installing Pigu CLI binary"),
-                }
-            });
+            #[cfg(not(target_os = "android"))]
+            {
+                let res_dir = app.path().resource_dir().ok();
+                tokio::spawn(async move {
+                    match install_cli_binary(res_dir.as_deref()) {
+                        Ok(dest) => info!(path = %dest.display(), "installed Pigu CLI binary"),
+                        Err(err) => warn!(error = %err, "failed installing Pigu CLI binary"),
+                    }
+                });
+            }
         }
         "view.reload" => {
+            crate::reset_main_window_surfaces(app);
+            #[cfg(not(target_os = "android"))]
             if let Some(webview) = app.get_webview("main") {
+                let _ = webview.eval("window.location.reload()");
+            }
+            #[cfg(target_os = "android")]
+            if let Some(webview) = app.get_webview_window("main") {
                 let _ = webview.eval("window.location.reload()");
             }
         }
         "view.toggleDevTools" =>
         {
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
             if let Some(webview) = app.get_webview("main") {
                 if webview.is_devtools_open() {
                     webview.close_devtools();
@@ -1652,7 +1916,12 @@ pub(crate) fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str
                 "edit.paste" => "paste",
                 _ => "selectAll",
             };
+            #[cfg(not(target_os = "android"))]
             if let Some(webview) = app.get_webview("main") {
+                let _ = webview.eval(format!("document.execCommand('{cmd}')"));
+            }
+            #[cfg(target_os = "android")]
+            if let Some(webview) = app.get_webview_window("main") {
                 let _ = webview.eval(format!("document.execCommand('{cmd}')"));
             }
         }
@@ -1677,23 +1946,29 @@ pub(crate) fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str
             apply_zoom_level(app, state, next);
         }
         "view.toggleFullscreen" => {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window")
                 && let Ok(full) = win.is_fullscreen()
             {
                 let _ = win.set_fullscreen(!full);
             }
         }
-        "window.close" => {
+        "window.close" =>
+        {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window") {
                 let _ = win.close();
             }
         }
-        "window.minimize" => {
+        "window.minimize" =>
+        {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window") {
                 let _ = win.minimize();
             }
         }
         "window.toggleMaximize" => {
+            #[cfg(not(target_os = "android"))]
             if let Some(win) = app.get_window("main-window")
                 && let Ok(max) = win.is_maximized()
             {
@@ -1711,7 +1986,7 @@ pub(crate) fn handle_menu_action(app: &AppHandle, state: &AppState, action: &str
 fn collect_debug_logs(
     app_data_dir: Option<&Path>,
     ssh_state: &crate::ssh::SshStatePayload,
-    update_state: &crate::updater::SelfUpdateState,
+    update_state_json: Option<&str>,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1724,7 +1999,7 @@ fn collect_debug_logs(
         std::env::consts::ARCH
     );
     let _ = writeln!(out, "Packaged: {}", !cfg!(debug_assertions));
-    if let Ok(upd) = serde_json::to_string_pretty(update_state) {
+    if let Some(upd) = update_state_json {
         let _ = writeln!(out, "\n--- Updater State ---\n{upd}");
     }
     if let Ok(ssh) = serde_json::to_string_pretty(ssh_state) {
@@ -1735,7 +2010,7 @@ fn collect_debug_logs(
         log_dirs.push(dir.join("logs"));
         log_dirs.push(dir.to_path_buf());
     }
-    if let Some(home) = crate::vscode_bridge::resolve_user_home_dir() {
+    if let Some(home) = crate::resolve_user_home_dir() {
         log_dirs.push(home.join(".local").join("share").join("pigu").join("logs"));
         log_dirs.push(home.join(".pigu").join("logs"));
     }
@@ -1771,6 +2046,7 @@ fn collect_debug_logs(
     out
 }
 
+#[cfg(not(target_os = "android"))]
 fn install_cli_binary(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
     let bin_name = if cfg!(windows) { "pigu.exe" } else { "pigu" };
     let mut candidates = Vec::new();
@@ -1787,7 +2063,7 @@ fn install_cli_binary(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| format!("bundled `{bin_name}` sidecar not found"))?;
-    let home = crate::vscode_bridge::resolve_user_home_dir()
+    let home = crate::resolve_user_home_dir()
         .ok_or_else(|| "cannot resolve user home directory".to_owned())?;
     let dest_dir = home.join(".pigu").join("bin");
     std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
@@ -1803,6 +2079,7 @@ fn install_cli_binary(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+#[cfg(not(target_os = "android"))]
 fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
     let clean = hex.trim().trim_start_matches('#');
     if clean.len() != 6 {

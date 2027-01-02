@@ -250,6 +250,17 @@ describe("file content machine", () => {
   const ready = replay([requested(), succeeded(1, before)]).state
   const refreshing = replay([requested(), succeeded(1, before), requested(true)]).state
 
+  test("content.written stores the new text immediately and settles any waiter", () => {
+    const initial = replay([requested(), succeeded(1, before)]).state
+    const written = transitionFileContent(initial, { type: "content.written", path: "a.ts", content: after })
+
+    expect(entry(written.state)).toEqual({ status: "ready", content: after, stale: false })
+    expect(written.effects).toEqual([
+      { type: "cache.store", path: "a.ts", content: after },
+      { type: "settle", path: "a.ts" },
+    ])
+  })
+
   test.each<{ name: string; state: FileContentState; event: FileContentEvent }>([
     { name: "an empty path", state: ready, event: requested(true, false, "") },
     { name: "a reply to an older read", state: refreshing, event: succeeded(1, after) },

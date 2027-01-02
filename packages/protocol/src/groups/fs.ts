@@ -3,7 +3,12 @@ import { Location } from "@opencode/schema/location"
 import { PositiveInt } from "@opencode/schema/schema"
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { FileNotFoundError, ServiceUnavailableError } from "../errors.js"
+import {
+  ConflictError,
+  FileNotFoundError,
+  InvalidRequestError,
+  ServiceUnavailableError,
+} from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
 
 const ListQuery = Schema.Struct({
@@ -18,6 +23,23 @@ const WriteQuery = Schema.Struct({
   path: Schema.String.annotate({
     description:
       "An absolute path or a path relative to the requested location. Missing parent directories are created.",
+  }),
+})
+
+const PathQuery = Schema.Struct({
+  ...LocationQuery.fields,
+  path: Schema.String.annotate({
+    description: "A path relative to the requested location.",
+  }),
+})
+
+const RenameQuery = Schema.Struct({
+  ...LocationQuery.fields,
+  from: Schema.String.annotate({
+    description: "The existing source path relative to the requested location.",
+  }),
+  to: Schema.String.annotate({
+    description: "The target destination path relative to the requested location.",
   }),
 })
 
@@ -92,6 +114,54 @@ export const FileSystemGroup = HttpApiGroup.make("server.fs")
           summary: "Write file",
           description:
             "Write the raw request body to an absolute path or a path relative to the requested location, creating parent directories, and return the resolved absolute path. Unlike read, the target is not confined to the location. Experimental: may change without compatibility guarantees.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.post("fs.mkdir", "/api/experimental/fs/mkdir", {
+      query: PathQuery,
+      success: Location.response(FileSystem.Write),
+      error: [InvalidRequestError],
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.fs.mkdir",
+          summary: "Create directory",
+          description:
+            "Create a directory and any missing parent directories strictly inside the requested location. Experimental: may change without compatibility guarantees.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.delete("fs.remove", "/api/experimental/fs/remove", {
+      query: PathQuery,
+      success: Location.response(FileSystem.Write),
+      error: [InvalidRequestError, FileNotFoundError],
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.fs.remove",
+          summary: "Remove file or directory",
+          description:
+            "Remove a file, symlink, or directory recursively strictly inside the requested location. Experimental: may change without compatibility guarantees.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.post("fs.rename", "/api/experimental/fs/rename", {
+      query: RenameQuery,
+      success: Location.response(FileSystem.Write),
+      error: [InvalidRequestError, FileNotFoundError, ConflictError],
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.fs.rename",
+          summary: "Rename or move entry",
+          description:
+            "Rename or move a file, symlink, or directory strictly inside the requested location. Experimental: may change without compatibility guarantees.",
         }),
       ),
   )

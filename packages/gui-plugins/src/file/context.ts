@@ -2,9 +2,15 @@ import { createContext, useContext, type Accessor } from "solid-js"
 import type { Browser } from "@opencode/plugin/gui/browser"
 import type { Changes } from "@opencode/plugin/gui/review"
 import type { LineRange, Live, MountedSession, OpenOptions } from "@opencode/plugin/gui"
-import type { VsCodeService } from "../vscode/contract"
 import type { OpenApp } from "./apps"
+import type { FileDraftEntry } from "./draft-store"
 import type { PickerView } from "./picker-machine"
+import type { PyodideManager } from "./pyodide-runtime"
+
+export type FileEditActions = {
+  toggleEdit(): void
+  save(): void
+}
 
 /** An open-in-app request in flight: the app it opens, or undefined while none is. */
 export interface OpenRequest {
@@ -16,7 +22,6 @@ export interface OpenRequest {
 export interface FileShared {
   readonly changes: Accessor<Live<Changes>>
   readonly browser: Accessor<Live<Browser>>
-  readonly vscode: Accessor<Live<VsCodeService>>
   /** The file browser's per-session filter state and its filter input's focus request. */
   readonly filter: {
     get(session: string): string
@@ -44,6 +49,30 @@ export interface FileShared {
     register(session: string, path: string, run: () => void): () => void
     run(session: string, path: string): void
   }
+  /** Per-session, per-file editing mode and unsaved draft state. */
+  readonly drafts: {
+    get(session: string, path: string): FileDraftEntry | undefined
+    dirty(session: string, path: string): boolean
+    editing(session: string, path: string): boolean
+    enter(session: string, path: string, diskContent: string): void
+    exit(session: string, path: string): void
+    update(session: string, path: string, diskContent: string, nextDraft: string): void
+    setSaving(session: string, path: string, saving: boolean): void
+    markSaved(session: string, path: string, savedContent: string): void
+    external(session: string, path: string, diskContent: string): void
+    acceptExternal(session: string, path: string): void
+    keepLocal(session: string, path: string): void
+    discard(session: string, path: string, keepEditing?: boolean): void
+    rename(session: string, fromPath: string, toPath: string): void
+    removePrefix(session: string, path: string): void
+  }
+  /** Registers imperative edit/save handlers for mounted file views so commands can target the active tab. */
+  readonly editActions: {
+    register(session: string, path: string, actions: FileEditActions): () => void
+    get(session: string, path: string): FileEditActions | undefined
+  }
+  /** Per-window Pyodide WASM Python worker manager (disposed on plugin cleanup). */
+  readonly pyodide: PyodideManager
   /** The tab is the session's selected side tab. */
   active(session: MountedSession, id: string): boolean
   open(session: MountedSession, path: string, options?: OpenOptions): void

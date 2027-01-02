@@ -75,6 +75,8 @@ impl Tool for ShellTool {
         let mut cmd = {
             let mut c = Command::new("sh");
             c.args(["-lc", &command]);
+            #[cfg(unix)]
+            c.process_group(0);
             c
         };
 
@@ -84,30 +86,57 @@ impl Tool for ShellTool {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             ToolError::Execution(format!("failed to spawn shell for `{command}`: {e}"))
         })?;
+        let mut stdout_opt = child.stdout.take();
+        let mut stderr_opt = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stdout_opt.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = reader.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stderr_opt.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = reader.read_to_end(&mut buf).await;
+            }
+            buf
+        });
 
-        let output_res = tokio::select! {
-            () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()) => {
+        let status = tokio::select! {
+            () = ctx.cancel.cancelled() => {
+                kill_shell_process_tree(&mut child).await;
+                return Err(ToolError::Cancelled);
+            }
+            res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
                 match res {
-                    Ok(inner) => inner.map_err(|e| ToolError::Execution(format!("shell io error: {e}")))?,
-                    Err(_) => return Err(ToolError::Execution(format!("command timed out after {timeout_ms}ms"))),
+                    Ok(Ok(st)) => st,
+                    Ok(Err(e)) => return Err(ToolError::Execution(format!("shell io error: {e}"))),
+                    Err(_) => {
+                        kill_shell_process_tree(&mut child).await;
+                        return Err(ToolError::Execution(format!("command timed out after {timeout_ms}ms")));
+                    }
                 }
             }
         };
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
 
-        let exit_code = output_res.status.code().unwrap_or(-1);
+        let exit_code = status.code().unwrap_or(-1);
         let mut combined = String::new();
-        if !output_res.stdout.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output_res.stdout));
+        if !stdout_bytes.is_empty() {
+            combined.push_str(&String::from_utf8_lossy(&stdout_bytes));
         }
-        if !output_res.stderr.is_empty() {
+        if !stderr_bytes.is_empty() {
             if !combined.is_empty() && !combined.ends_with('\n') {
                 combined.push('\n');
             }
-            combined.push_str(&String::from_utf8_lossy(&output_res.stderr));
+            combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
         }
 
         let truncated = combined.len() > MAX_OUTPUT_BYTES;
@@ -128,10 +157,36 @@ impl Tool for ShellTool {
         Ok(ToolOutput::text_with_meta(
             combined,
             json!({
+                "exit": exit_code,
                 "exitCode": exit_code,
                 "truncated": truncated,
                 "cwd": cwd.display().to_string(),
             }),
         ))
     }
+}
+
+async fn kill_shell_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = killer.status().await;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let mut killer = Command::new("kill");
+        killer
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = killer.status().await;
+    }
+    let _ = child.kill().await;
 }

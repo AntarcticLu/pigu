@@ -269,6 +269,13 @@ pub enum ApiErrorBody {
         /// Human-readable error message.
         message: String,
     },
+    /// Interactive form already answered or cancelled (409).
+    FormAlreadySettledError {
+        /// Already-settled form ID.
+        id: String,
+        /// Human-readable error message.
+        message: String,
+    },
     /// Operation cannot run while session is busy (409).
     SessionBusyError {
         /// Busy session ID.

@@ -1,5 +1,4 @@
 import { Swarm } from "@opencode/schema/swarm"
-import { AppIcon } from "@opencode/ui/app-icon"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
@@ -12,7 +11,6 @@ import { showToast } from "@opencode/ui/toast"
 import { createMemo, createSignal, For, Match, Show, Switch, type Accessor } from "solid-js"
 import { createKeyed, usePlugin, type MountedSession, type ServerRef, type SessionScreen } from "@opencode/plugin/gui"
 import { builtinContext } from "@opencode/plugin/gui/builtin"
-import { VsCode } from "../vscode/contract"
 import type SwarmPluginDefinition from "./index"
 
 const DEFAULT_VARIANT_VALUE = "__default__"
@@ -175,7 +173,6 @@ export default function SwarmPanelView(props: {
 }) {
   const ctx = usePlugin<typeof SwarmPluginDefinition>()
   const builtin = builtinContext(ctx)
-  const vscode = ctx.use(VsCode)
   const dialog = useDialog()
 
   const [selectedName, setSelectedName] = createSignal<string>(Swarm.LEADER_NAME)
@@ -1143,67 +1140,6 @@ export default function SwarmPanelView(props: {
                             </Menu.Content>
                           </Menu.Portal>
                         </Menu>
-                      </Show>
-
-                      <Show
-                        when={
-                          vscode().status === "active" &&
-                          ((target()?.serverKey.startsWith("ssh:") && targetOnline()) ||
-                            (!target() &&
-                              Boolean(member().worktree?.directory) &&
-                              (props.session.server.local || props.session.server.id.startsWith("ssh:"))))
-                        }
-                      >
-                        <Button
-                          type="button"
-                          data-action={`swarm-open-vscode-${member().name}`}
-                          variant="ghost-muted"
-                          size="normal"
-                          style={{ height: "28px" }}
-                          class="gap-1.5 ![font-weight:440]"
-                          onClick={() => {
-                            const live = vscode()
-
-                            if (live.status !== "active") return
-                            const currentTarget = target()
-
-                            if (currentTarget) {
-                              const preferredRemoteProject =
-                                remoteProjects().find(
-                                  (item) =>
-                                    !item.canonical.startsWith("/tmp") && !item.canonical.startsWith("/private/tmp"),
-                                )?.canonical ?? remoteProjects()[0]?.canonical
-
-                              const dir =
-                                currentTarget.directory?.trim() ||
-                                preferredRemoteProject ||
-                                targetServer()?.data.location.default()?.directory ||
-                                "~"
-
-                              live.value.openWorkspace(props.session, {
-                                serverKey: currentTarget.serverKey,
-                                serverName: targetHostLabel(currentTarget),
-                                directory: dir,
-                              })
-
-                              return
-                            }
-
-                            const worktreeDir = member().worktree?.directory
-
-                            if (worktreeDir) {
-                              live.value.openWorkspace(props.session, {
-                                serverKey: props.session.server.local ? "local" : props.session.server.id,
-                                serverName: props.session.server.local ? undefined : props.session.server.name,
-                                label: member().name,
-                                directory: worktreeDir,
-                              })
-                            }
-                          }}
-                        >
-                          <AppIcon id="vscode" class="size-3.5 shrink-0" />
-                          <span>VS Code</span>
-                        </Button>
                       </Show>
                     </div>
                   </Show>

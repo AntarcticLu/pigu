@@ -107,7 +107,6 @@ import { MemoryPlugin } from "./memory.js"
 import { SandboxPlugin } from "./sandbox.js"
 import { SubagentConfigPlugin } from "./subagent-config.js"
 import { SwarmPlugin } from "./swarm.js"
-import { VsCodePlugin } from "./vscode.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -297,7 +296,6 @@ const post = [
   SubagentConfigPlugin.Plugin,
   SwarmPlugin.Plugin,
   BrowserPlugin,
-  VsCodePlugin.Plugin,
   ConfigCommandPlugin.Plugin,
   ConfigCompactionPlugin.Plugin,
   ConfigFormatterPlugin.Plugin,

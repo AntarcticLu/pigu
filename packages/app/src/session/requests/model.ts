@@ -182,7 +182,7 @@ export function createSessionRequestModel() {
     if (store.responding === perm.id) return
 
     setStore("responding", perm.id)
-    serverSDK.api.permission
+    data.session.permission
       .reply({ sessionID: perm.sessionID, requestID: perm.id, decision: response })
       .catch((error) => {
         showToast({

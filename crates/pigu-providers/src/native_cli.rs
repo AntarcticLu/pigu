@@ -521,6 +521,8 @@ pub struct NativeCliInvocationOptions<'a> {
     pub plan_mode: bool,
     /// Optional workspace directory for Claude `--add-dir` / Codex `/review` git ref detection.
     pub cwd: Option<&'a Path>,
+    /// Optional extra directory readable by Claude `--add-dir` (e.g. session-context JSONL dir).
+    pub context_dir: Option<&'a Path>,
     /// Optional temporary YAML patch file for `DeepSeekHarness` `--patch <path>`.
     pub dsh_patch_file: Option<&'a Path>,
     /// When `true`, prepend `agent` subcommand for `Cursor` (when resolved binary is `cursor`).
@@ -597,6 +599,10 @@ pub fn build_cli_invocation(
             if let Some(dir) = opts.cwd.filter(|p| !p.as_os_str().is_empty()) {
                 args.push("--add-dir".to_owned());
                 args.push(dir.display().to_string());
+            }
+            if let Some(ctx_dir) = opts.context_dir.filter(|p| !p.as_os_str().is_empty()) {
+                args.push("--add-dir".to_owned());
+                args.push(ctx_dir.display().to_string());
             }
             if let Some(cfg) = opts.claude_mcp_config {
                 args.push("--mcp-config".to_owned());
@@ -959,20 +965,81 @@ fn latest_user_prompt(request: &ChatRequest) -> String {
     String::new()
 }
 
-/// Builds the prompt fed to a native CLI subprocess.
+fn write_fallback_context_jsonl(
+    home_dir: Option<&Path>,
+    session_id: &str,
+    prior_turns: &[(String, String)],
+) -> Option<PathBuf> {
+    if prior_turns.is_empty() {
+        return None;
+    }
+    let dir = home_dir.map_or_else(
+        || std::env::temp_dir().join("pigu-session-context"),
+        |home| home.join(".cache").join("pigu").join("session-context"),
+    );
+    std::fs::create_dir_all(&dir).ok()?;
+    let safe_id: String = session_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = if safe_id.is_empty() {
+        "temp.jsonl".to_owned()
+    } else {
+        format!("{safe_id}.jsonl")
+    };
+    let file_path = dir.join(filename);
+    let mut content = String::new();
+    for (idx, (role, text)) in prior_turns.iter().enumerate() {
+        if let Ok(line) = serde_json::to_string(&json!({
+            "seq": idx + 1,
+            "role": role,
+            "content": text,
+        })) {
+            content.push_str(&line);
+            content.push('\n');
+        }
+    }
+    std::fs::write(&file_path, content).ok()?;
+    Some(file_path)
+}
+
+fn slice_utf8_tail_chars(text: &str, max_chars: usize) -> &str {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    match text.char_indices().nth(skip) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => text,
+    }
+}
+
+/// Builds the prompt fed to a native CLI subprocess along with an optional JSONL handoff file path.
 ///
 /// When resuming an upstream native session (`native_session_id.is_some()`), only the latest user
 /// message is forwarded because the upstream engine owns its thread history. When no upstream
-/// session exists yet (`native_session_id.is_none()`, e.g. fallback compaction or cross-engine
-/// handoff) and prior turns exist in `request.messages`, serializes those prior turns into a
-/// `<conversation_history>` block so the CLI never runs blind.
-fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
+/// session exists yet (`native_session_id.is_none()`, e.g. cross-model/cross-engine switch,
+/// return from a Cloud API turn, or post-compaction handoff) and prior turns exist in
+/// `request.messages`, writes the full prior transcript to `~/.cache/pigu/session-context/<id>.jsonl`
+/// and wraps a recent inline excerpt + file pointer in `<conversation_context>` so the new model
+/// seamlessly continues the conversation (and can directly read the full JSONL file if needed).
+fn build_cli_prompt_with_handoff(
+    request: &ChatRequest,
+    home_dir: Option<&Path>,
+) -> (String, Option<PathBuf>) {
     let latest = latest_user_prompt(request);
     if request.native_session_id.is_some()
         || request.messages.len() <= 1
         || latest.trim_start().starts_with('/')
     {
-        return latest;
+        return (latest, None);
     }
 
     let last_user_idx = request
@@ -982,12 +1049,11 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
     let prior_end = last_user_idx.unwrap_or(request.messages.len());
     let prior = &request.messages[..prior_end];
     if prior.is_empty() {
-        return latest;
+        return (latest, None);
     }
 
-    let start = prior.len().saturating_sub(24);
-    let mut transcript = String::new();
-    for msg in &prior[start..] {
+    let mut prior_turns: Vec<(String, String)> = Vec::new();
+    for msg in prior {
         let (role, body) = match msg {
             ChatMessage::User(parts) => {
                 let text = parts
@@ -999,7 +1065,7 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                ("User", text)
+                ("user", text)
             }
             ChatMessage::Assistant(blocks) => {
                 let text = blocks
@@ -1012,7 +1078,7 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                ("Assistant", text)
+                ("assistant", text)
             }
             ChatMessage::ToolResult { .. } => continue,
         };
@@ -1020,22 +1086,47 @@ fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        if transcript.len() > 24_000 {
-            break;
-        }
-        transcript.push_str(role);
-        transcript.push_str(": ");
-        transcript.push_str(trimmed);
-        transcript.push_str("\n\n");
+        prior_turns.push((role.to_owned(), trimmed.to_owned()));
     }
 
-    if transcript.is_empty() {
-        return latest;
+    if prior_turns.is_empty() {
+        return (latest, None);
     }
-    format!(
-        "<conversation_history>\n{}</conversation_history>\n\n{latest}",
-        transcript.trim_end()
-    )
+
+    let context_file = write_fallback_context_jsonl(home_dir, &request.session_id, &prior_turns);
+    let recent_start = prior_turns.len().saturating_sub(12);
+    let mut inline = String::new();
+    for (role, text) in &prior_turns[recent_start..] {
+        if !inline.is_empty() {
+            inline.push_str("\n\n");
+        }
+        let label = if role == "user" { "用户" } else { "助手" };
+        inline.push('[');
+        inline.push_str(label);
+        inline.push_str("]: ");
+        inline.push_str(text);
+    }
+    let inline_trimmed = slice_utf8_tail_chars(&inline, 8_000);
+
+    let header = context_file.as_ref().map_or_else(
+        || "以下是此前由其他模型或会话产生的对话上下文：".to_owned(),
+        |path| {
+            format!(
+                "以下是此前由其他模型或会话产生的对话上下文（完整历史 JSONL 位于 {}，如需回溯更早细节可直接读取该文件）：",
+                path.display()
+            )
+        },
+    );
+
+    let prompt = format!(
+        "<conversation_context>\n{header}\n{inline_trimmed}\n</conversation_context>\n\n{latest}"
+    );
+    (prompt, context_file)
+}
+
+#[cfg(test)]
+fn build_cli_prompt_from_request(request: &ChatRequest) -> String {
+    build_cli_prompt_with_handoff(request, None).0
 }
 
 /// Streaming [`LlmProvider`] implementation backed by one of the 9 native CLI agent binaries.
@@ -1202,6 +1293,18 @@ async fn terminate_cli_child(child: &mut tokio::process::Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
+        let _ = killer.status().await;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // Signal the entire process group (created via `process_group(0)`) so grandchild
+        // processes spawned by the CLI do not survive cancellation.
+        let mut killer = Command::new("kill");
+        killer
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let _ = killer.status().await;
     }
     let _ = child.kill().await;
@@ -1469,7 +1572,13 @@ impl LlmProvider for NativeCliProvider {
             .collect();
         let image_paths: Vec<PathBuf> = image_guards.iter().map(|(g, _)| g.0.clone()).collect();
 
-        let raw_prompt = build_cli_prompt_from_request(&request);
+        let home_dir = resolve_user_home_dir();
+        let (raw_prompt, handoff_file) =
+            build_cli_prompt_with_handoff(&request, home_dir.as_deref());
+        let handoff_dir = handoff_file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         let prompt = format_cli_prompt(
             self.engine,
             &raw_prompt,
@@ -1537,6 +1646,7 @@ impl LlmProvider for NativeCliProvider {
             image_paths: &image_paths,
             plan_mode: request.native_context.as_ref().is_some_and(|c| c.plan_mode),
             cwd: Some(request.cwd.as_path()),
+            context_dir: handoff_dir.as_deref(),
             dsh_patch_file: dsh_patch_guard.as_ref().map(|g| g.0.as_path()),
             cursor_use_agent_subcommand,
         };
@@ -1590,6 +1700,10 @@ impl LlmProvider for NativeCliProvider {
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().map_err(|e| ProviderError::NativeCli {
             engine: self.engine.as_str().to_owned(),
@@ -1618,11 +1732,12 @@ impl LlmProvider for NativeCliProvider {
                 let mut reader = BufReader::new(err);
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    buf.push_str(&line);
-                    line.clear();
-                    if buf.len() > 16_384 {
-                        break;
+                    // Keep draining stderr until EOF so closing the read pipe early never
+                    // triggers SIGPIPE/EPIPE in verbose CLI runs; cap retained buffer to 16 KB.
+                    if buf.len() < 16_384 {
+                        buf.push_str(&line);
                     }
+                    line.clear();
                 }
             }
             buf
@@ -1669,7 +1784,7 @@ impl LlmProvider for NativeCliProvider {
         };
         let stderr_text = stderr_handle.await.unwrap_or_default();
 
-        if (!status.success() || parse_state.had_error) && !parse_state.emitted_text {
+        if !status.success() || parse_state.had_error {
             let detail = if let Some(err) = parse_state.error_message {
                 err
             } else if stderr_text.trim().is_empty() {
@@ -2244,7 +2359,13 @@ async fn parse_cli_json_line(
     // Capture upstream native session / thread / conversation IDs for future resume unless this
     // step is an ephemeral subcommand (e.g. `codex exec review --ephemeral`).
     if !state.preserve_session_id {
-        for key in ["session_id", "sessionId", "thread_id", "conversation_id"] {
+        for key in [
+            "session_id",
+            "sessionId",
+            "sessionID",
+            "thread_id",
+            "conversation_id",
+        ] {
             if let Some(sid) = row.get(key).and_then(Value::as_str)
                 && !sid.is_empty()
             {
@@ -2607,11 +2728,12 @@ async fn parse_codex_json_line(
         return;
     }
 
-    if kind == "turn.failed" {
+    if kind == "turn.failed" || kind == "error" {
         state.had_error = true;
         if let Some(msg) = row
             .get("error")
             .and_then(|e| e.get("message").or(Some(e)))
+            .or_else(|| row.get("message"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3056,11 +3178,13 @@ async fn parse_claude_or_generic_json_line(
         return;
     }
 
-    // Claude / Cursor `assistant` message block
+    // Claude / Cursor `assistant` message block (ignore internal subagent frames whose
+    // parent_tool_use_id is non-null so subagent output/tools never leak into the parent turn).
     if let Some(msg) = row.get("message") {
-        if row.get("parent_tool_use_id").is_none_or(Value::is_null)
-            && let Some(usage) = msg.get("usage").and_then(Value::as_object)
-        {
+        if row.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
             emit_usage_from_camel_or_snake(usage, tx).await;
         }
         let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -4040,6 +4164,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_img".to_owned(),
             native_session_id: None,
@@ -4440,7 +4565,8 @@ mod tests {
     }
 
     #[test]
-    fn includes_prior_history_when_native_session_id_is_missing() {
+    fn includes_prior_history_when_native_session_id_is_missing() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
         let req = ChatRequest {
             model: pigu_schema::provider::ModelRef {
                 id: "agy/gemini-4-neon".to_owned(),
@@ -4458,17 +4584,67 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
-            session_id: "ses_1".to_owned(),
+            session_id: "ses_handoff_1".to_owned(),
             native_session_id: None,
             mcp_bridge: None,
             native_context: None,
         };
-        let prompt = build_cli_prompt_from_request(&req);
-        assert!(prompt.contains("<conversation_history>"));
+        let (prompt, handoff_path) = build_cli_prompt_with_handoff(&req, Some(home.path()));
+        assert!(
+            handoff_path.is_some(),
+            "JSONL handoff file must be written on disk"
+        );
+        if let Some(handoff_file) = handoff_path {
+            assert!(handoff_file.is_file());
+            let jsonl = std::fs::read_to_string(&handoff_file)?;
+            assert!(jsonl.contains(r#""role":"user""#) && jsonl.contains("Remember token ABC"));
+            assert!(jsonl.contains(r#""role":"assistant""#) && jsonl.contains("OK ABC"));
+            assert!(prompt.contains(&handoff_file.display().to_string()));
+        }
+        assert!(prompt.contains("<conversation_context>"));
         assert!(prompt.contains("Remember token ABC"));
         assert!(prompt.contains("OK ABC"));
         assert!(prompt.ends_with("Summarize so far"));
+
+        // Verify test wrapper still produces a valid prompt.
+        let prompt_default = build_cli_prompt_from_request(&req);
+        assert!(prompt_default.contains("<conversation_context>"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignores_claude_subagent_assistant_messages_and_captures_codex_top_level_error() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::Claude,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_parent","message":{"id":"msg_sub","content":[{"type":"text","text":"subagent leak"},{"type":"tool_use","id":"toolu_sub","name":"Bash","input":{"command":"ls"}}]}}"#,
+            &mut state,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        assert!(
+            rx.recv().await.is_none(),
+            "Claude subagent assistant frames must not leak text or tool cards into parent turn"
+        );
+
+        let (tx2, _rx2) = mpsc::channel(16);
+        let mut codex_state = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::Codex,
+            r#"{"type":"error","message":"rate limit exceeded"}"#,
+            &mut codex_state,
+            &tx2,
+        )
+        .await;
+        assert!(codex_state.had_error);
+        assert_eq!(
+            codex_state.error_message.as_deref(),
+            Some("rate limit exceeded")
+        );
     }
 
     #[test]
@@ -4487,5 +4663,31 @@ mod tests {
                 .is_some_and(|p| p.ends_with("transcript_full.jsonl"))
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn captures_opencode_uppercase_session_id_key() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = CliStreamParseState::default();
+        parse_cli_json_line(
+            ExternalSourceApp::OpenCode,
+            r#"{"type":"text","sessionID":"ses_opencode_42","part":{"text":"hello"}}"#,
+            &mut state,
+            &tx,
+        )
+        .await;
+        drop(tx);
+
+        let mut sid = None;
+        let mut text = String::new();
+        while let Some(Ok(chunk)) = rx.recv().await {
+            match chunk {
+                StreamChunk::NativeSessionId(s) => sid = Some(s),
+                StreamChunk::TextDelta(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(sid.as_deref(), Some("ses_opencode_42"));
+        assert_eq!(text, "hello");
     }
 }

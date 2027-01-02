@@ -110,7 +110,7 @@
                 "message": "GUI plugins never import app internals. Use the SDK."
               },
               {
-                "group": ["../*/*", "!../*/contract"],
+                "group": ["../*/*", "!../*/contract", "!../shared/*"],
                 "message": "Import another built-in plugin only through its contract.ts."
               },
               {

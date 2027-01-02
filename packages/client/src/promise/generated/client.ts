@@ -201,6 +201,12 @@ import type {
   FileFindOutput,
   ExperimentalFileWriteInput,
   ExperimentalFileWriteOutput,
+  ExperimentalFileMkdirInput,
+  ExperimentalFileMkdirOutput,
+  ExperimentalFileRemoveInput,
+  ExperimentalFileRemoveOutput,
+  ExperimentalFileRenameInput,
+  ExperimentalFileRenameOutput,
   ExperimentalFileWatchInput,
   ExperimentalFileWatchOutput,
   ExperimentalFileUnwatchInput,
@@ -1377,6 +1383,42 @@ export function make(options: ClientOptions) {
               declaredStatuses: [400, 401, 404],
               empty: false,
               binaryBody: true,
+            },
+            requestOptions,
+          ),
+        mkdir: (input: ExperimentalFileMkdirInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalFileMkdirOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/fs/mkdir`,
+              query: { location: input["location"], path: input["path"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        remove: (input: ExperimentalFileRemoveInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalFileRemoveOutput>(
+            {
+              method: "DELETE",
+              path: `/api/experimental/fs/remove`,
+              query: { location: input["location"], path: input["path"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        rename: (input: ExperimentalFileRenameInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalFileRenameOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/fs/rename`,
+              query: { location: input["location"], from: input["from"], to: input["to"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 409],
+              empty: false,
             },
             requestOptions,
           ),
@@ -3008,6 +3050,12 @@ export function make(options: ClientOptions) {
       ...client.file,
       /** @deprecated Use `client.experimental.file.write`. Removed in the next minor. */
       write: client.experimental.file.write,
+      /** @deprecated Use `client.experimental.file.mkdir`. Removed in the next minor. */
+      mkdir: client.experimental.file.mkdir,
+      /** @deprecated Use `client.experimental.file.remove`. Removed in the next minor. */
+      remove: client.experimental.file.remove,
+      /** @deprecated Use `client.experimental.file.rename`. Removed in the next minor. */
+      rename: client.experimental.file.rename,
       /** @deprecated Use `client.experimental.file.watch`. Removed in the next minor. */
       watch: client.experimental.file.watch,
       /** @deprecated Use `client.experimental.file.unwatch`. Removed in the next minor. */

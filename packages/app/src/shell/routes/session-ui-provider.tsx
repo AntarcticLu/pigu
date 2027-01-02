@@ -131,6 +131,20 @@ export function SessionUIProvider(
     session_diff: {},
   }))
 
+  const readMedia = (uri: string, mime: string, signal?: AbortSignal) => serverSDK.media.load(uri, mime, signal)
+
+  const sendPrompt = (text: string) => {
+    const trimmed = text.trim()
+
+    if (!trimmed || !params.id) return
+    void data.session.prompt({
+      sessionID: params.id,
+      delivery: "steer",
+      text: trimmed,
+      metadata: { displayText: trimmed },
+    })
+  }
+
   return (
     <LocalProvider>
       <DataProvider
@@ -140,14 +154,20 @@ export function SessionUIProvider(
         agents={settings.visibility.customAgents()}
         shellRunning={(id) => !!data.shell.get(id)}
         shellOutput={(input) => serverSDK.api.shell.output(input)}
-        readMedia={(uri, mime, signal) => serverSDK.media.load(uri, mime, signal)}
+        readMedia={readMedia}
         peekMedia={(uri, mime) => serverSDK.media.peek(uri, mime)}
+        onSendPrompt={sendPrompt}
         turnDiff={turnDiff()}
         onNavigateToSession={navigateToSession}
         onSessionHref={href}
         backgroundCompaction={backgroundCompaction()}
       >
-        <MarkdownProvider readImage={readImage()} openSession={openReferencedSession} sessionTitle={sessionTitle}>
+        <MarkdownProvider
+          readImage={readImage()}
+          readMedia={readMedia}
+          openSession={openReferencedSession}
+          sessionTitle={sessionTitle}
+        >
           {props.children}
         </MarkdownProvider>
       </DataProvider>

@@ -7,9 +7,10 @@ use pigu_schema::api::LocationRef;
 use pigu_schema::permission::{PermissionRule, PermissionSaved};
 use pigu_schema::provider::ModelRef;
 use pigu_schema::session::{
-    AssistantContent, CreatedTime, InboxDelivery, SessionCreateInput, SessionForkBoundary,
-    SessionForkRef, SessionInfo, SessionMessage, SessionOutcome, SessionRevert, SessionTime,
-    SessionUpdateInput, StepSnapshot, TokenCacheUsage, TokenUsage, ToolCallState, ToolTime,
+    AssistantContent, CreatedTime, ExternalSourceApp, InboxDelivery, SessionCreateInput,
+    SessionForkBoundary, SessionForkRef, SessionInfo, SessionMessage, SessionOutcome,
+    SessionRevert, SessionTime, SessionUpdateInput, StepSnapshot, TokenCacheUsage, TokenUsage,
+    ToolCallState, ToolTime,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
 use crate::migrate::now_millis;
-use crate::store::{PiguDb, ensure_project_for_directory};
+use crate::store::{PiguDb, ensure_project_for_directory, record_owned_native_session};
 
 const BASE62_CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -87,6 +88,8 @@ pub struct TurnSnapshotRange {
 pub struct SessionListFilter {
     /// Filter by owning project ID.
     pub project_id: Option<String>,
+    /// Filter by exact multi-tenant / user isolation namespace.
+    pub namespace: Option<String>,
     /// Filter by exact workspace directory path.
     pub directory: Option<String>,
     /// Filter by parent session ID (`Some(id)` for children of `id`).
@@ -95,11 +98,12 @@ pub struct SessionListFilter {
     pub roots_only: bool,
     /// Case-insensitive substring search across title and directory.
     pub search: Option<String>,
-    /// Include archived sessions when `true`.
-    pub include_archived: bool,
+    /// Archive filter: `Some(true)` returns archived sessions only; `Some(false)` or `None`
+    /// returns active (non-archived) sessions only.
+    pub archived: Option<bool>,
     /// Sort oldest-first when `true` (default `false` = newest-first).
     pub ascending: bool,
-    /// Maximum rows to return (default 50, capped at 500).
+    /// Maximum rows to return (default 50, capped at 5000).
     pub limit: usize,
     /// Offset for cursor pagination.
     pub offset: usize,
@@ -151,17 +155,28 @@ impl PiguDb {
                 return Ok(existing);
             }
 
-            let (directory, parent_project_id) = if let Some(parent_id) = input.parent_id.as_deref()
-            {
-                let parent = get_session_inner(conn, parent_id)?
-                    .ok_or_else(|| DbError::SessionNotFound(parent_id.to_owned()))?;
-                (parent.location.directory, Some(parent.project_id))
-            } else if let Some(loc) = &input.location {
-                (loc.directory.clone(), None)
-            } else {
-                (fallback_directory.to_owned(), None)
-            };
+            let (directory, parent_project_id, parent_namespace) =
+                if let Some(parent_id) = input.parent_id.as_deref() {
+                    let parent = get_session_inner(conn, parent_id)?
+                        .ok_or_else(|| DbError::SessionNotFound(parent_id.to_owned()))?;
+                    (
+                        parent.location.directory,
+                        Some(parent.project_id),
+                        parent.namespace,
+                    )
+                } else if let Some(loc) = &input.location {
+                    (loc.directory.clone(), None, None)
+                } else {
+                    (fallback_directory.to_owned(), None, None)
+                };
             let workspace_id: Option<&str> = None;
+            let namespace = input
+                .namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(parent_namespace);
 
             let project_id = match parent_project_id {
                 Some(pid) => pid,
@@ -193,8 +208,8 @@ impl PiguDb {
             conn.execute(
                 "INSERT INTO session_v2 (
                     id, project_id, workspace_id, parent_id, slug, directory, title, version,
-                    metadata, permission, agent, model, time_created, time_updated
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    metadata, permission, agent, model, time_created, time_updated, namespace
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)",
                 params![
                     id,
                     project_id,
@@ -209,6 +224,7 @@ impl PiguDb {
                     input.agent,
                     model_json,
                     now,
+                    namespace,
                 ],
             )?;
 
@@ -227,7 +243,7 @@ impl PiguDb {
         &self,
         filter: &SessionListFilter,
     ) -> DbResult<(Vec<SessionInfo>, bool)> {
-        let limit = filter.limit.clamp(1, 500);
+        let limit = filter.limit.clamp(1, 5_000);
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(51);
         let offset = i64::try_from(filter.offset).unwrap_or(0);
 
@@ -235,12 +251,20 @@ impl PiguDb {
             let mut clauses = Vec::new();
             let mut bound: Vec<String> = Vec::new();
 
-            if !filter.include_archived {
+            if filter.archived == Some(true) {
+                clauses.push("time_archived IS NOT NULL".to_owned());
+            } else {
                 clauses.push("time_archived IS NULL".to_owned());
             }
             if let Some(pid) = &filter.project_id {
                 bound.push(pid.clone());
                 clauses.push(format!("project_id = ?{}", bound.len()));
+            }
+            if let Some(ns) = &filter.namespace
+                && !ns.trim().is_empty()
+            {
+                bound.push(ns.trim().to_owned());
+                clauses.push(format!("namespace = ?{}", bound.len()));
             }
             if let Some(dir) = &filter.directory
                 && !dir.trim().is_empty()
@@ -421,6 +445,45 @@ impl PiguDb {
         })
     }
 
+    /// Returns `session_id` followed by all descendant child session IDs (`parent_id` tree).
+    pub fn list_session_tree_ids(&self, session_id: &str) -> DbResult<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE tree(id, directory) AS (
+                    SELECT id, directory FROM session_v2 WHERE id = ?1
+                    UNION ALL
+                    SELECT s.id, s.directory FROM session_v2 s
+                    JOIN tree t ON s.parent_id = t.id
+                 )
+                 SELECT id, directory FROM tree",
+            )?;
+            let rows = stmt.query_map(params![session_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Deletes a batch of sessions in a single transaction.
+    pub fn remove_sessions(&self, session_ids: &[String]) -> DbResult<usize> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_conn_mut(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut total = 0_usize;
+            for sid in session_ids {
+                total += tx.execute("DELETE FROM session_v2 WHERE id = ?1", params![sid])?;
+            }
+            tx.commit()?;
+            Ok(total)
+        })
+    }
+
     /// Adds step usage and cost to the session totals.
     pub fn record_session_usage(
         &self,
@@ -531,6 +594,49 @@ impl PiguDb {
                  ORDER BY time_suspended ASC",
             )?;
             let rows = stmt.query_map(params![max_i64], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Returns top-level session IDs whose recovery attempts exceeded `max_attempts`.
+    pub fn list_exhausted_claimed_top_level_sessions(
+        &self,
+        max_attempts: u32,
+    ) -> DbResult<Vec<String>> {
+        let max_i64 = i64::from(max_attempts);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id
+                 FROM session_v2
+                 WHERE parent_id IS NULL
+                   AND time_suspended IS NOT NULL
+                   AND resume_attempts > ?1
+                 ORDER BY time_suspended ASC",
+            )?;
+            let rows = stmt.query_map(params![max_i64], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Returns child session IDs (`parent_id IS NOT NULL`) carrying stale execution claims.
+    pub fn list_claimed_child_sessions(&self) -> DbResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id
+                 FROM session_v2
+                 WHERE parent_id IS NOT NULL
+                   AND time_suspended IS NOT NULL
+                 ORDER BY time_suspended ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -1567,10 +1673,20 @@ impl PiguDb {
             )?;
 
             // Detach upstream native CLI session ID so Codex/Claude/Agy/DSH/Cursor/OpenCode
-            // never resume a stale un-reverted upstream thread on the next turn.
+            // never resume a stale un-reverted upstream thread on the next turn, while retaining
+            // ownership in `ownedNativeSessions` so external sync does not resurface it as a
+            // duplicate `ses_ext_*` session.
             let mut meta = session.metadata.unwrap_or_else(|| json!({}));
             if let Some(obj) = meta.as_object_mut() {
-                obj.remove("nativeSessionID");
+                let prev_source = obj
+                    .remove("nativeSessionSource")
+                    .and_then(|v| v.as_str().and_then(ExternalSourceApp::from_slug));
+                if let Some(prev_nsid) = obj
+                    .remove("nativeSessionID")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                {
+                    record_owned_native_session(obj, prev_source, &prev_nsid);
+                }
                 obj.insert("nativeSessionDetached".to_owned(), Value::Bool(true));
             }
             let meta_json = serde_json::to_string(&meta)?;
@@ -1685,6 +1801,8 @@ impl PiguDb {
             let mut meta = source.metadata.unwrap_or_else(|| json!({}));
             if let Some(obj) = meta.as_object_mut() {
                 obj.remove("nativeSessionID");
+                obj.remove("nativeSessionSource");
+                obj.remove("ownedNativeSessions");
                 obj.remove("externalID");
                 obj.remove("filePath");
                 obj.remove("syncedFileSize");
@@ -1711,8 +1829,8 @@ impl PiguDb {
                 "INSERT INTO session_v2 (
                     id, project_id, workspace_id, parent_id, fork_session_id, fork_boundary,
                     slug, directory, path, title, version, metadata, permission, agent, model,
-                    time_created, time_updated, time_idle, idle_outcome
-                ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?14, 'succeeded')",
+                    time_created, time_updated, time_idle, idle_outcome, namespace
+                ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?14, 'succeeded', ?15)",
                 params![
                     new_id,
                     source.project_id,
@@ -1728,6 +1846,7 @@ impl PiguDb {
                     source.agent,
                     model_json,
                     now,
+                    source.namespace,
                 ],
             )?;
 
@@ -1756,7 +1875,8 @@ const SESSION_COLUMNS: &str = "
     metadata, cost, tokens_input, tokens_output, tokens_reasoning,
     tokens_cache_read, tokens_cache_write, permission, agent, model,
     time_created, time_updated, time_busy, time_idle, time_viewed,
-    idle_outcome, time_archived, revert, fork_session_id, fork_boundary
+    idle_outcome, time_archived, revert, fork_session_id, fork_boundary,
+    namespace
 ";
 
 fn get_session_inner(conn: &Connection, session_id: &str) -> DbResult<Option<SessionInfo>> {
@@ -1775,6 +1895,7 @@ fn map_session_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo
     let revert_raw: Option<String> = row.get(25)?;
     let fork_session_id: Option<String> = row.get(26)?;
     let fork_boundary_raw: Option<String> = row.get(27)?;
+    let namespace: Option<String> = row.get(28)?;
 
     let metadata: Option<Value> = metadata_raw
         .as_deref()
@@ -1813,6 +1934,7 @@ fn map_session_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo
     Ok(SessionInfo {
         id: row.get(0)?,
         project_id: row.get(1)?,
+        namespace,
         parent_id: row.get(3)?,
         fork,
         slug: row.get(4)?,
@@ -2369,6 +2491,8 @@ mod tests {
         );
         let fork_meta = forked.metadata.unwrap();
         assert!(fork_meta.get("nativeSessionID").is_none());
+        assert!(fork_meta.get("nativeSessionSource").is_none());
+        assert!(fork_meta.get("ownedNativeSessions").is_none());
         assert_eq!(fork_meta["nativeSessionDetached"], json!(true));
         let (fork_msgs, _) = db.list_messages(&forked.id, 10, 0, false).unwrap();
         assert_eq!(fork_msgs.len(), 1);
@@ -2398,7 +2522,8 @@ mod tests {
         assert_eq!(ctx_staged.len(), 1);
         assert_eq!(ctx_staged[0].id(), id1);
 
-        // Commit revert truncates turn 2 + assistant and detaches nativeSessionID.
+        // Commit revert truncates turn 2 + assistant, detaches nativeSessionID,
+        // and retains ownership in ownedNativeSessions so external sync won't resurrect it.
         let committed = db.commit_session_revert(&session.id).unwrap().unwrap();
         assert_eq!(committed.boundary_message_id, id2);
         assert_eq!(committed.deleted_messages, 2);
@@ -2407,6 +2532,18 @@ mod tests {
         let after_meta = after.metadata.unwrap();
         assert!(after_meta.get("nativeSessionID").is_none());
         assert_eq!(after_meta["nativeSessionDetached"], json!(true));
+        let owned_list = after_meta["ownedNativeSessions"].as_array().unwrap();
+        assert!(
+            owned_list
+                .iter()
+                .any(|item| item["sessionId"] == json!("thread-live-1")),
+            "detached nativeSessionID must stay recorded in ownedNativeSessions"
+        );
+        let (owned_ids, _) = db.list_owned_external_child_refs().unwrap();
+        assert!(
+            !owned_ids.is_empty(),
+            "reverted upstream thread must stay owned so external sync skips it"
+        );
         let (remaining, _) = db.list_messages(&session.id, 10, 0, false).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id(), id1);

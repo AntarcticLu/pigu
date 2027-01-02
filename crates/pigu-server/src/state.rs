@@ -1,16 +1,19 @@
 //! Shared state and configuration for `pigu-server`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pigu_core::{SessionEngine, SessionEngineConfig};
 use pigu_db::{EXTERNAL_PARSER_VERSION, ExternalSessionUpsert, OpenOptions, PiguDb, PiguPaths};
 use pigu_mobile::{MobileManager, MobileManagerConfig};
 use pigu_providers::ProviderRegistry;
-use pigu_pty::external::{discover_external_sessions, refresh_single_external_session};
+use pigu_pty::external::{
+    ExternalTombstones, discover_external_sessions, make_external_session_id,
+    refresh_single_external_session,
+};
 use pigu_pty::memory::{MemoryStore, MemoryStoreConfig};
 use pigu_pty::pty::{PtyManager, TicketStore};
 use pigu_pty::skill::SkillDiscoveryConfig;
@@ -19,7 +22,20 @@ use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
 use pigu_tools::McpManager;
 use tracing::{info, warn};
 
-const EXTERNAL_SYNC_COOLDOWN_MS: i64 = 15_000;
+use crate::notebook::NotebookKernelManager;
+
+const SINGLE_SESSION_REFRESH_COOLDOWN_MS: i64 = 15_000;
+const BACKGROUND_FULL_SYNC_MIN_COOLDOWN_MS: i64 = 300_000;
+const BACKGROUND_FULL_SYNC_MAX_COOLDOWN_MS: i64 = 900_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncedSessionFingerprint {
+    updated_at: i64,
+    file_size: u64,
+    entry_count: usize,
+    cwd: String,
+    title: String,
+}
 
 /// Configuration used to initialize [`PiguServerState`].
 #[derive(Debug, Clone)]
@@ -37,6 +53,8 @@ pub struct PiguServerConfig {
     pub advertised_urls: Vec<String>,
     /// Optional password protecting standalone HTTP routes via HTTP Basic Auth.
     pub password: Option<String>,
+    /// Additional explicitly allowed browser CORS origins beyond local/Tauri defaults.
+    pub cors_origins: Vec<String>,
 }
 
 impl PiguServerConfig {
@@ -51,6 +69,7 @@ impl PiguServerConfig {
             memory_data_dir: paths.data_dir.clone(),
             advertised_urls: Vec::new(),
             password: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -99,11 +118,15 @@ struct PiguServerInner {
     swarms: Option<SwarmManager>,
     mobile: Option<MobileManager>,
     pty: PtyManager,
+    notebooks: NotebookKernelManager,
     tickets: TicketStore,
     memory: MemoryStore,
     skill_config: SkillDiscoveryConfig,
     external_sync_in_flight: Arc<AtomicBool>,
     last_external_sync_ms: Arc<AtomicI64>,
+    next_external_sync_cooldown_ms: Arc<AtomicI64>,
+    synced_session_fingerprints: Arc<Mutex<HashMap<String, SyncedSessionFingerprint>>>,
+    external_refresh_cooldown: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl PiguServerState {
@@ -129,11 +152,17 @@ impl PiguServerState {
                 swarms: None,
                 mobile: None,
                 pty: PtyManager::new(),
+                notebooks: NotebookKernelManager::new(),
                 tickets: TicketStore::new(),
                 memory,
                 skill_config,
                 external_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 last_external_sync_ms: Arc::new(AtomicI64::new(0)),
+                next_external_sync_cooldown_ms: Arc::new(AtomicI64::new(
+                    BACKGROUND_FULL_SYNC_MIN_COOLDOWN_MS,
+                )),
+                synced_session_fingerprints: Arc::new(Mutex::new(HashMap::new())),
+                external_refresh_cooldown: Arc::new(Mutex::new(HashMap::new())),
             }),
         }
     }
@@ -287,6 +316,7 @@ impl PiguServerState {
                 config_dir: config.config_dir.clone(),
                 memory_data_dir: config.memory_data_dir.clone(),
                 auto_approve_permissions,
+                ..SessionEngineConfig::default()
             },
             db.clone(),
             providers,
@@ -332,11 +362,17 @@ impl PiguServerState {
                 swarms: Some(swarms),
                 mobile: Some(mobile),
                 pty: PtyManager::new(),
+                notebooks: NotebookKernelManager::new(),
                 tickets: TicketStore::new(),
                 memory,
                 skill_config,
                 external_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 last_external_sync_ms: Arc::new(AtomicI64::new(0)),
+                next_external_sync_cooldown_ms: Arc::new(AtomicI64::new(
+                    BACKGROUND_FULL_SYNC_MIN_COOLDOWN_MS,
+                )),
+                synced_session_fingerprints: Arc::new(Mutex::new(HashMap::new())),
+                external_refresh_cooldown: Arc::new(Mutex::new(HashMap::new())),
             }),
         }
     }
@@ -458,12 +494,17 @@ impl PiguServerState {
         self.spawn_external_sync_task(true);
     }
 
-    /// Triggers a non-blocking background external session sync at most once per cooldown interval
-    /// (called from `GET /api/session` so sidebar polling stays live without blocking HTTP latency).
+    /// Triggers a non-blocking background external session sync at most once per adaptive cooldown
+    /// interval (called from `GET /api/session` so sidebar polling stays live without thrashing disk).
     pub fn maybe_trigger_background_external_sync(&self) {
         let now = now_epoch_ms();
         let last = self.inner.last_external_sync_ms.load(Ordering::Relaxed);
-        if last > 0 && now.saturating_sub(last) < EXTERNAL_SYNC_COOLDOWN_MS {
+        let cooldown = self
+            .inner
+            .next_external_sync_cooldown_ms
+            .load(Ordering::Relaxed)
+            .max(BACKGROUND_FULL_SYNC_MIN_COOLDOWN_MS);
+        if last > 0 && now.saturating_sub(last) < cooldown {
             return;
         }
         self.spawn_external_sync_task(false);
@@ -485,10 +526,27 @@ impl PiguServerState {
         let legacy_db = PiguPaths::resolve().legacy_db_path;
         let in_flight = Arc::clone(&self.inner.external_sync_in_flight);
         let last_sync = Arc::clone(&self.inner.last_external_sync_ms);
+        let next_cooldown = Arc::clone(&self.inner.next_external_sync_cooldown_ms);
+        let fingerprints = Arc::clone(&self.inner.synced_session_fingerprints);
 
         tokio::task::spawn_blocking(move || {
-            let outcome = run_external_sync_and_repair(&db, &home_dir, legacy_db.as_deref());
+            let outcome = run_external_sync_internal(
+                &db,
+                &home_dir,
+                legacy_db.as_deref(),
+                is_startup,
+                Some(&fingerprints),
+            );
             last_sync.store(now_epoch_ms(), Ordering::SeqCst);
+            if let Ok(report) = &outcome {
+                let adaptive = i64::try_from(report.duration_ms.saturating_mul(10))
+                    .unwrap_or(BACKGROUND_FULL_SYNC_MAX_COOLDOWN_MS)
+                    .clamp(
+                        BACKGROUND_FULL_SYNC_MIN_COOLDOWN_MS,
+                        BACKGROUND_FULL_SYNC_MAX_COOLDOWN_MS,
+                    );
+                next_cooldown.store(adaptive, Ordering::Relaxed);
+            }
             in_flight.store(false, Ordering::SeqCst);
             match outcome {
                 Ok(report) => {
@@ -517,6 +575,27 @@ impl PiguServerState {
     pub async fn refresh_external_session_on_demand(&self, session_id: &str) {
         if !session_id.starts_with("ses_ext_") {
             return;
+        }
+        if let Some(engine) = &self.inner.engine
+            && engine.is_active(session_id).await
+        {
+            return;
+        }
+        let now = now_epoch_ms();
+        {
+            if let Ok(mut guard) = self.inner.external_refresh_cooldown.lock() {
+                if guard.get(session_id).is_some_and(|&last| {
+                    now.saturating_sub(last) < SINGLE_SESSION_REFRESH_COOLDOWN_MS
+                }) {
+                    return;
+                }
+                guard.insert(session_id.to_owned(), now);
+                if guard.len() > 512 {
+                    guard.retain(|_, &mut ts| {
+                        now.saturating_sub(ts) < SINGLE_SESSION_REFRESH_COOLDOWN_MS
+                    });
+                }
+            }
         }
         let Some(db) = self.inner.db.clone() else {
             return;
@@ -559,7 +638,7 @@ impl PiguServerState {
                 return;
             }
 
-            if let Some(summary) = refresh_single_external_session(
+            if let Some(mut summary) = refresh_single_external_session(
                 &home_dir,
                 target.source,
                 &target.external_id,
@@ -567,6 +646,10 @@ impl PiguServerState {
                 &target.directory,
                 target.title.as_deref(),
             ) {
+                // Always preserve the existing canonical session ID (`sid`) so sources whose
+                // discovery ID was hashed from relative path (Cursor/WorkBuddy/Grok/OpenCode
+                // JSONL) update in place instead of minting a duplicate `ses_ext_*` row.
+                summary.id.clone_from(&sid);
                 let payload = ExternalSessionUpsert::from_summary(&summary);
                 if let Err(err) = db.upsert_external_session(&payload) {
                     warn!(
@@ -580,12 +663,13 @@ impl PiguServerState {
         .await;
     }
 
-    /// Cleanly terminates all active native PTY processes synchronously.
+    /// Cleanly terminates all active native PTY and notebook kernel processes synchronously.
     pub fn shutdown(&self) {
         self.inner.pty.shutdown_all();
+        self.inner.notebooks.shutdown_all();
     }
 
-    /// Gracefully shuts down mobile bots, active session drains, MCP subprocesses, and PTYs.
+    /// Gracefully shuts down mobile bots, active session drains, MCP subprocesses, notebooks, and PTYs.
     pub async fn shutdown_async(&self) {
         if let Some(mobile) = &self.inner.mobile {
             mobile.shutdown_all().await;
@@ -594,6 +678,13 @@ impl PiguServerState {
             engine.shutdown().await;
         }
         self.inner.pty.shutdown_all();
+        self.inner.notebooks.shutdown_all();
+    }
+
+    /// Persistent Jupyter/Python notebook kernel manager.
+    #[must_use]
+    pub fn notebooks(&self) -> &NotebookKernelManager {
+        &self.inner.notebooks
     }
 }
 
@@ -605,21 +696,34 @@ pub fn run_external_sync_and_repair(
     home_dir: &Path,
     legacy_db_path: Option<&Path>,
 ) -> pigu_pty::HostResult<ExternalSyncReport> {
+    run_external_sync_internal(db, home_dir, legacy_db_path, true, None)
+}
+
+fn run_external_sync_internal(
+    db: &PiguDb,
+    home_dir: &Path,
+    legacy_db_path: Option<&Path>,
+    run_startup_repairs: bool,
+    fingerprints: Option<&Arc<Mutex<HashMap<String, SyncedSessionFingerprint>>>>,
+) -> pigu_pty::HostResult<ExternalSyncReport> {
     let started = Instant::now();
-    match db.repair_windows_verbatim_paths() {
-        Ok(repaired) if repaired > 0 => {
-            info!(
-                repaired,
-                "cleaned Windows verbatim path prefixes in pigu.db"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(error = %err, "Windows verbatim path cleanup encountered an error");
+    if run_startup_repairs {
+        match db.repair_windows_verbatim_paths() {
+            Ok(repaired) if repaired > 0 => {
+                info!(
+                    repaired,
+                    "cleaned Windows verbatim path prefixes in pigu.db"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "Windows verbatim path cleanup encountered an error");
+            }
         }
     }
 
     let discovered = discover_external_sessions(home_dir)?;
+    let tombstones = ExternalTombstones::load(home_dir);
     let (owned_ids, owned_paths) = db.list_owned_external_child_refs().unwrap_or_default();
 
     let mut valid_ids = HashSet::with_capacity(discovered.len());
@@ -627,17 +731,55 @@ pub fn run_external_sync_and_repair(
     let mut skipped = 0_usize;
 
     for summary in &discovered {
+        let owns_external_id = !summary.external_id.is_empty()
+            && owned_ids.contains(&make_external_session_id(
+                summary.source,
+                &summary.external_id,
+            ));
         if owned_ids.contains(&summary.id)
+            || owns_external_id
             || (!summary.file_path.is_empty() && owned_paths.contains(&summary.file_path))
+            || tombstones.is_tombstoned(&summary.id, &summary.cwd, summary.updated_at)
         {
             skipped += 1;
             continue;
         }
         valid_ids.insert(summary.id.clone());
+
+        let fp = SyncedSessionFingerprint {
+            updated_at: summary.updated_at,
+            file_size: summary.file_size,
+            entry_count: summary.entries.len(),
+            cwd: summary.cwd.clone(),
+            title: summary.title.clone(),
+        };
+        if !run_startup_repairs
+            && let Some(cache) = fingerprints
+            && let Ok(guard) = cache.lock()
+            && guard.get(&summary.id).is_some_and(|prev| *prev == fp)
+        {
+            skipped += 1;
+            continue;
+        }
+
         let payload = ExternalSessionUpsert::from_summary(summary);
         match db.upsert_external_session(&payload) {
-            Ok(true) => upserted += 1,
-            Ok(false) => skipped += 1,
+            Ok(true) => {
+                upserted += 1;
+                if let Some(cache) = fingerprints
+                    && let Ok(mut guard) = cache.lock()
+                {
+                    guard.insert(summary.id.clone(), fp);
+                }
+            }
+            Ok(false) => {
+                skipped += 1;
+                if let Some(cache) = fingerprints
+                    && let Ok(mut guard) = cache.lock()
+                {
+                    guard.insert(summary.id.clone(), fp);
+                }
+            }
             Err(err) => {
                 warn!(
                     session_id = %summary.id,
@@ -650,22 +792,42 @@ pub fn run_external_sync_and_repair(
         }
     }
 
-    match db.repair_v120_corrupted_external_sessions(&valid_ids, legacy_db_path) {
-        Ok(repair)
-            if repair.deleted_ghosts > 0
-                || repair.repaired_rows > 0
-                || repair.cleaned_projects > 0 =>
-        {
-            info!(
-                deleted_ghosts = repair.deleted_ghosts,
-                repaired_rows = repair.repaired_rows,
-                cleaned_projects = repair.cleaned_projects,
-                "healed v1.2.0 corrupted external session rows"
-            );
+    if run_startup_repairs || upserted > 0 {
+        match db.prune_owned_external_duplicate_sessions(&owned_ids, &owned_paths) {
+            Ok(pruned) if !pruned.is_empty() => {
+                info!(
+                    pruned = pruned.len(),
+                    "pruned duplicate external CLI sessions owned by Pigu sessions"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "owned external session duplicate cleanup encountered an error"
+                );
+            }
         }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(error = %err, "v1.2.0 external session self-healing pass encountered an error");
+    }
+
+    if run_startup_repairs {
+        match db.repair_v120_corrupted_external_sessions(&valid_ids, legacy_db_path) {
+            Ok(repair)
+                if repair.deleted_ghosts > 0
+                    || repair.repaired_rows > 0
+                    || repair.cleaned_projects > 0 =>
+            {
+                info!(
+                    deleted_ghosts = repair.deleted_ghosts,
+                    repaired_rows = repair.repaired_rows,
+                    cleaned_projects = repair.cleaned_projects,
+                    "healed v1.2.0 corrupted external session rows"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "v1.2.0 external session self-healing pass encountered an error");
+            }
         }
     }
 

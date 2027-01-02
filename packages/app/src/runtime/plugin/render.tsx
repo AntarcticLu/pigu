@@ -21,6 +21,7 @@ import {
   type MarkdownCodeBlock,
   type MarkdownCodeBlocks,
 } from "@opencode/session-ui/context/markdown"
+import { HtmlWidget } from "@opencode/session-ui/html-widget"
 import { SourcesProvider } from "@opencode/session-ui/context/sources"
 import { sourcesExperiment } from "@opencode/session-ui/sources/experiment"
 import { useTheme } from "@opencode/ui/theme/context"
@@ -212,6 +213,7 @@ export function PluginLinks(
   const Links = (inner: ParentProps<{ codeBlocks: MarkdownCodeBlocks | false }>) => (
     <MarkdownProvider
       readImage={markdown?.readImage}
+      readMedia={markdown?.readMedia}
       openLocalFile={openLocalFile}
       localFileExists={localFileExists}
       codeBlocks={inner.codeBlocks}
@@ -244,6 +246,8 @@ export function PluginLinks(
 }
 
 const BUILTIN_CARD_LANGUAGES = ["pigu-card", "mcp-app"] as const
+const BUILTIN_HTML_LANGUAGES = ["pigu-widget", "html-preview", "html", "svg"] as const
+const BUILTIN_HTML_LANGUAGE_SET = new Set<string>(BUILTIN_HTML_LANGUAGES)
 
 /**
  * The `CodeBlock`, `InlineCard` renderers and `CodeBlockAction` buttons for the session's Markdown, by language.
@@ -273,7 +277,7 @@ function createCodeBlocks(
         }),
       )
       const cards = host.items(InlineCard).toSorted((a, b) => (a.value.order ?? 0) - (b.value.order ?? 0))
-      const cardLanguages = new Set<string>(BUILTIN_CARD_LANGUAGES)
+      const cardLanguages = new Set<string>([...BUILTIN_CARD_LANGUAGES, ...BUILTIN_HTML_LANGUAGES])
       cards.forEach((item) => item.value.kinds.forEach((kind) => cardLanguages.add(kind.toLowerCase())))
       const actions = host.items(CodeBlockAction).toSorted((a, b) => (a.value.order ?? 0) - (b.value.order ?? 0))
 
@@ -409,27 +413,42 @@ function createCodeBlocks(
       const item = snapshot.renderers.get(block.language)
       const blockInput = input(block)
 
-      if (!item || !blockInput) return
+      if (item && blockInput) {
+        return runWithOwner(owner, () =>
+          render(
+            () => (
+              <Provider codeBlocks={false}>
+                <Contribution plugin={item.plugin} failed={fallback}>
+                  {() => {
+                    const view = item.value.render(blockInput)
 
-      return runWithOwner(owner, () =>
-        render(
-          () => (
-            <Provider codeBlocks={false}>
-              <Contribution plugin={item.plugin} failed={fallback}>
-                {() => {
-                  const view = item.value.render(blockInput)
+                    // Declined: markdown shows the code again once this render returns.
+                    if (view === undefined || view === null) queueMicrotask(fallback)
 
-                  // Declined: markdown shows the code again once this render returns.
-                  if (view === undefined || view === null) queueMicrotask(fallback)
-
-                  return view
-                }}
-              </Contribution>
-            </Provider>
+                    return view
+                  }}
+                </Contribution>
+              </Provider>
+            ),
+            target,
           ),
-          target,
-        ),
-      )
+        )
+      }
+
+      if (BUILTIN_HTML_LANGUAGE_SET.has(block.language) && block.code.trim()) {
+        return runWithOwner(owner, () =>
+          render(
+            () => (
+              <Provider codeBlocks={false}>
+                <HtmlWidget code={block.code} language={block.language} onSendPrompt={sendReply} />
+              </Provider>
+            ),
+            target,
+          ),
+        )
+      }
+
+      return
     },
     actions: (language) =>
       current()

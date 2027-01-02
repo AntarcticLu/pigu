@@ -144,6 +144,9 @@ pub struct MemorySnapshotInput {
     /// Optional flag to include all projects.
     #[serde(rename = "includeAllProjects", default)]
     pub include_all_projects: Option<bool>,
+    /// Optional multi-tenant / user isolation namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// Request payload for Memory `upsert` RPC.
@@ -185,6 +188,9 @@ pub struct MemoryUpsertInput {
     /// Optional originating session ID.
     #[serde(rename = "sessionID", default)]
     pub session_id: Option<String>,
+    /// Optional multi-tenant / user isolation namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// Request payload for Memory `toggle` RPC.
@@ -198,6 +204,9 @@ pub struct MemoryToggleInput {
     /// Optional new pinned value.
     #[serde(default)]
     pub pinned: Option<bool>,
+    /// Optional multi-tenant / user isolation namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// Request payload for Memory `remove` RPC.
@@ -205,6 +214,9 @@ pub struct MemoryToggleInput {
 pub struct MemoryRemoveInput {
     /// Target memory ID.
     pub id: String,
+    /// Optional multi-tenant / user isolation namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// Request payload for Memory `saveExternalFile` RPC.

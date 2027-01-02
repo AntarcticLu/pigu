@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 /**
@@ -47,14 +48,32 @@ public final class PiguRpc implements AutoCloseable {
         return t;
     });
 
+    private final BiFunction<String, Map<String, Object>, Map<String, Object>> beforePromptHook;
+    private final Consumer<Map<String, Object>> afterTurnHook;
+    private final Consumer<Map<String, Object>> onToolCallHook;
+
+    private final RpcConfigNamespace config = new RpcConfigNamespace();
     private final RpcAgentsNamespace agents = new RpcAgentsNamespace();
     private final RpcToolsNamespace tools = new RpcToolsNamespace();
     private final RpcSessionsNamespace sessions = new RpcSessionsNamespace();
+    private final RpcMemoryNamespace memory = new RpcMemoryNamespace();
+    private final RpcMcpNamespace mcp = new RpcMcpNamespace();
+    private final RpcFsNamespace fs = new RpcFsNamespace();
+    private final RpcVcsNamespace vcs = new RpcVcsNamespace();
+    private final RpcWebsearchNamespace websearch = new RpcWebsearchNamespace();
 
-    private PiguRpc(Process process, long requestTimeoutMs) {
+    private PiguRpc(
+            Process process,
+            long requestTimeoutMs,
+            BiFunction<String, Map<String, Object>, Map<String, Object>> beforePromptHook,
+            Consumer<Map<String, Object>> afterTurnHook,
+            Consumer<Map<String, Object>> onToolCallHook) {
         this.process = process;
         this.stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
         this.requestTimeoutMs = requestTimeoutMs;
+        this.beforePromptHook = beforePromptHook;
+        this.afterTurnHook = afterTurnHook;
+        this.onToolCallHook = onToolCallHook;
 
         Thread stdoutThread = new Thread(this::readStdoutLoop, "pigu-rpc-stdout");
         stdoutThread.setDaemon(true);
@@ -67,11 +86,7 @@ public final class PiguRpc implements AutoCloseable {
 
     public static PiguRpc spawn(PiguSpawnOptions options) {
         PiguSpawnOptions opts = options != null ? options : PiguSpawnOptions.defaults();
-        String executable = opts.bin();
-        if (executable == null || executable.isEmpty()) {
-            String envBin = System.getenv("PIGU_BIN");
-            executable = (envBin != null && !envBin.isEmpty()) ? envBin : "pigu";
-        }
+        String executable = PiguBinary.resolveBinary(opts);
         List<String> args = new ArrayList<>();
         args.add(executable);
         args.add("rpc");
@@ -83,8 +98,20 @@ public final class PiguRpc implements AutoCloseable {
             args.add("--data-dir");
             args.add(opts.dataDir());
         }
+        if (opts.configDir() != null && !opts.configDir().isEmpty()) {
+            args.add("--config-dir");
+            args.add(opts.configDir());
+        }
         if (opts.autoApprove()) {
             args.add("--auto-approve");
+        }
+        if (opts.toolProfile() != null && !opts.toolProfile().isEmpty()) {
+            args.add("--tool-profile");
+            args.add(opts.toolProfile());
+        }
+        if (opts.namespace() != null && !opts.namespace().isEmpty()) {
+            args.add("--namespace");
+            args.add(opts.namespace());
         }
 
         ProcessBuilder pb = new ProcessBuilder(args);
@@ -103,14 +130,26 @@ public final class PiguRpc implements AutoCloseable {
             throw new RuntimeException("Failed to spawn `" + executable + " rpc`: " + e.getMessage(), e);
         }
 
-        PiguRpc rpc = new PiguRpc(proc, opts.requestTimeoutMs());
+        PiguRpc rpc = new PiguRpc(
+                proc,
+                opts.requestTimeoutMs(),
+                opts.beforePrompt(),
+                opts.afterTurn(),
+                opts.onToolCall());
         try {
             rpc.call("initialize", PiguJson.obj("client", "pigu-sdk-java"));
+            for (Map<String, Object> prov : opts.providers()) {
+                rpc.configureProvider(prov);
+            }
         } catch (RuntimeException err) {
             rpc.close();
             throw err;
         }
         return rpc;
+    }
+
+    public RpcConfigNamespace config() {
+        return config;
     }
 
     public RpcAgentsNamespace agents() {
@@ -123,6 +162,41 @@ public final class PiguRpc implements AutoCloseable {
 
     public RpcSessionsNamespace sessions() {
         return sessions;
+    }
+
+    public RpcMemoryNamespace memory() {
+        return memory;
+    }
+
+    public RpcMcpNamespace mcp() {
+        return mcp;
+    }
+
+    public RpcFsNamespace fs() {
+        return fs;
+    }
+
+    public RpcVcsNamespace vcs() {
+        return vcs;
+    }
+
+    public RpcWebsearchNamespace websearch() {
+        return websearch;
+    }
+
+    public Map<String, Object> configureProvider(Map<String, Object> configInput) {
+        return PiguJson.asMap(PiguJson.asMap(call("provider.configure", configInput)).get("provider"));
+    }
+
+    public boolean removeProvider(String providerId) {
+        return PiguJson.asBool(PiguJson.asMap(call("provider.remove", PiguJson.obj("id", providerId))).get("removed"));
+    }
+
+    public List<Map<String, Object>> listSkills(String directory) {
+        Map<String, Object> params = (directory != null && !directory.isEmpty())
+                ? PiguJson.obj("directory", directory)
+                : PiguJson.obj();
+        return PiguJson.asMapList(PiguJson.asMap(call("skill.list", params)).get("skills"));
     }
 
     public boolean ping() {
@@ -277,7 +351,16 @@ public final class PiguRpc implements AutoCloseable {
         }
 
         public List<Map<String, Object>> list(int limit) {
-            return PiguJson.asMapList(PiguJson.asMap(call("session.list", PiguJson.obj("limit", limit))).get("sessions"));
+            return list(limit, null);
+        }
+
+        public List<Map<String, Object>> list(int limit, String namespace) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("limit", limit);
+            if (namespace != null && !namespace.isEmpty()) {
+                params.put("namespace", namespace);
+            }
+            return PiguJson.asMapList(PiguJson.asMap(call("session.list", params)).get("sessions"));
         }
 
         public List<Map<String, Object>> messages(String sessionId, int limit) {
@@ -286,7 +369,22 @@ public final class PiguRpc implements AutoCloseable {
         }
 
         public Map<String, Object> prompt(String sessionId, String text) {
-            return PiguJson.asMap(call("session.prompt", PiguJson.obj("sessionID", sessionId, "text", text)));
+            return prompt(sessionId, PiguJson.obj("text", text));
+        }
+
+        public Map<String, Object> prompt(String sessionId, Map<String, Object> input) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            if (input != null) {
+                params.putAll(input);
+            }
+            if (beforePromptHook != null) {
+                Map<String, Object> hooked = beforePromptHook.apply(sessionId, params);
+                if (hooked != null) {
+                    params = new LinkedHashMap<>(hooked);
+                }
+            }
+            params.put("sessionID", sessionId);
+            return PiguJson.asMap(call("session.prompt", params));
         }
 
         public void waitIdle(String sessionId) {
@@ -297,7 +395,47 @@ public final class PiguRpc implements AutoCloseable {
             call("session.interrupt", PiguJson.obj("sessionID", sessionId));
         }
 
+        public Map<String, Object> fork(String sessionId, String beforeMessageId) {
+            Map<String, Object> params = (beforeMessageId != null && !beforeMessageId.isEmpty())
+                    ? PiguJson.obj("sessionID", sessionId, "before", beforeMessageId)
+                    : PiguJson.obj("sessionID", sessionId);
+            return PiguJson.asMap(PiguJson.asMap(call("session.fork", params)).get("session"));
+        }
+
+        public Map<String, Object> revertStage(String sessionId, String messageId, boolean files) {
+            return PiguJson.asMap(PiguJson.asMap(call(
+                    "session.revert_stage",
+                    PiguJson.obj("sessionID", sessionId, "messageID", messageId, "files", files))).get("revert"));
+        }
+
+        public void revertClear(String sessionId) {
+            call("session.revert_clear", PiguJson.obj("sessionID", sessionId));
+        }
+
+        public void revertCommit(String sessionId) {
+            call("session.revert_commit", PiguJson.obj("sessionID", sessionId));
+        }
+
+        public String generate(String sessionId, String promptText, String system) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("sessionID", sessionId);
+            params.put("prompt", promptText);
+            if (system != null && !system.isEmpty()) {
+                params.put("system", system);
+            }
+            return PiguJson.asString(PiguJson.asMap(call("session.generate", params)).get("text"));
+        }
+
+        public Map<String, Object> move(String sessionId, String directory) {
+            return PiguJson.asMap(PiguJson.asMap(call(
+                    "session.move", PiguJson.obj("sessionID", sessionId, "directory", directory))).get("session"));
+        }
+
         public void stream(String sessionId, String text, Consumer<Map<String, Object>> onEvent) {
+            stream(sessionId, PiguJson.obj("text", text), onEvent);
+        }
+
+        public void stream(String sessionId, Map<String, Object> promptInput, Consumer<Map<String, Object>> onEvent) {
             ensureSubscribed();
             BlockingQueue<Map<String, Object>> queue = new LinkedBlockingQueue<>();
             Consumer<Map<String, Object>> listener = event -> {
@@ -314,7 +452,7 @@ public final class PiguRpc implements AutoCloseable {
             };
             eventListeners.add(listener);
             try {
-                prompt(sessionId, text);
+                prompt(sessionId, promptInput);
                 while (true) {
                     Map<String, Object> item = queue.poll(requestTimeoutMs, TimeUnit.MILLISECONDS);
                     if (item == null) {
@@ -334,18 +472,28 @@ public final class PiguRpc implements AutoCloseable {
         }
 
         public Map<String, Object> ask(String sessionId, String text) {
+            return ask(sessionId, PiguJson.obj("text", text));
+        }
+
+        public Map<String, Object> ask(String sessionId, Map<String, Object> promptInput) {
             StringBuilder outText = new StringBuilder();
             StringBuilder reasoning = new StringBuilder();
             Map<String, Map<String, Object>> byCallId = new LinkedHashMap<>();
             List<Map<String, Object>> anonTools = new ArrayList<>();
+            Map<String, Object> usage = PiguClient.emptyUsage();
             String[] outcome = {"succeeded"};
             String[] errorMsg = {null};
 
-            stream(sessionId, text, item -> {
+            stream(sessionId, promptInput, item -> {
                 String kind = PiguJson.asString(item.get("type"));
                 switch (kind) {
                     case "text" -> outText.append(PiguJson.asString(item.get("delta")));
                     case "reasoning" -> reasoning.append(PiguJson.asString(item.get("delta")));
+                    case "usage" -> {
+                        if (item.get("usage") instanceof Map<?, ?> um) {
+                            PiguClient.accumulateUsage(usage, PiguJson.asMap(um));
+                        }
+                    }
                     case "tool_called" -> {
                         Map<String, Object> rec = new LinkedHashMap<>();
                         String cid = PiguJson.asString(item.get("callID"));
@@ -370,11 +518,16 @@ public final class PiguRpc implements AutoCloseable {
                             byCallId.get(cid).put("error", item.get("error"));
                         }
                     }
+                    case "completed" -> PiguClient.overrideUsageIfNonZero(usage, item.get("usage"));
                     case "failed" -> {
                         outcome[0] = "failed";
                         errorMsg[0] = PiguJson.asString(item.get("message"));
+                        PiguClient.overrideUsageIfNonZero(usage, item.get("usage"));
                     }
-                    case "interrupted" -> outcome[0] = "interrupted";
+                    case "interrupted" -> {
+                        outcome[0] = "interrupted";
+                        PiguClient.overrideUsageIfNonZero(usage, item.get("usage"));
+                    }
                     default -> {
                         // ignore
                     }
@@ -383,14 +536,143 @@ public final class PiguRpc implements AutoCloseable {
 
             List<Map<String, Object>> toolCalls = new ArrayList<>(byCallId.values());
             toolCalls.addAll(anonTools);
+            String finalText = outText.toString();
             Map<String, Object> res = new LinkedHashMap<>();
             res.put("sessionID", sessionId);
-            res.put("text", outText.toString());
+            res.put("text", finalText);
             res.put("reasoning", reasoning.toString());
             res.put("toolCalls", toolCalls);
+            res.put("usage", usage);
+            res.put("json", PiguClient.tryParseStructuredJson(finalText));
             res.put("outcome", outcome[0]);
             res.put("error", errorMsg[0]);
+            if (afterTurnHook != null) {
+                afterTurnHook.accept(res);
+            }
             return res;
+        }
+    }
+
+    public final class RpcConfigNamespace {
+        public Map<String, Object> get() {
+            return PiguJson.asMap(call("config.get", PiguJson.obj()));
+        }
+
+        public Map<String, Object> update(Map<String, Object> patch) {
+            return PiguJson.asMap(call("config.update", PiguJson.obj("patch", patch != null ? patch : PiguJson.obj())));
+        }
+    }
+
+    public final class RpcMemoryNamespace {
+        public Map<String, Object> snapshot(Map<String, Object> params) {
+            return PiguJson.asMap(call("memory.snapshot", params != null ? params : PiguJson.obj()));
+        }
+
+        public Map<String, Object> upsert(Map<String, Object> params) {
+            return PiguJson.asMap(call("memory.upsert", params));
+        }
+
+        public Map<String, Object> toggle(String id, Boolean enabled, Boolean pinned, String namespace) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("id", id);
+            if (enabled != null) {
+                params.put("enabled", enabled);
+            }
+            if (pinned != null) {
+                params.put("pinned", pinned);
+            }
+            if (namespace != null && !namespace.isEmpty()) {
+                params.put("namespace", namespace);
+            }
+            return PiguJson.asMap(call("memory.toggle", params));
+        }
+
+        public boolean remove(String id, String namespace) {
+            Map<String, Object> params = (namespace != null && !namespace.isEmpty())
+                    ? PiguJson.obj("id", id, "namespace", namespace)
+                    : PiguJson.obj("id", id);
+            return PiguJson.asBool(PiguJson.asMap(call("memory.remove", params)).get("removed"));
+        }
+    }
+
+    public final class RpcMcpNamespace {
+        public List<Map<String, Object>> list() {
+            return PiguJson.asMapList(PiguJson.asMap(call("mcp.list", PiguJson.obj())).get("servers"));
+        }
+
+        public Map<String, Object> add(String name, Map<String, Object> config) {
+            return PiguJson.asMap(call("mcp.add", PiguJson.obj("name", name, "config", config)));
+        }
+
+        public void remove(String name) {
+            call("mcp.remove", PiguJson.obj("name", name));
+        }
+
+        public void connect(String name) {
+            call("mcp.connect", PiguJson.obj("name", name));
+        }
+
+        public void disconnect(String name) {
+            call("mcp.disconnect", PiguJson.obj("name", name));
+        }
+
+        public Map<String, Object> resources() {
+            return PiguJson.asMap(call("mcp.resources", PiguJson.obj()));
+        }
+    }
+
+    public final class RpcFsNamespace {
+        public List<Map<String, Object>> list(String relPath) {
+            Map<String, Object> params = (relPath != null && !relPath.isEmpty())
+                    ? PiguJson.obj("path", relPath)
+                    : PiguJson.obj();
+            return PiguJson.asMapList(PiguJson.asMap(call("fs.list", params)).get("entries"));
+        }
+
+        public List<Map<String, Object>> find(String query, String type) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("query", query);
+            if (type != null && !type.isEmpty()) {
+                params.put("type", type);
+            }
+            return PiguJson.asMapList(PiguJson.asMap(call("fs.find", params)).get("entries"));
+        }
+
+        public String read(String relPath) {
+            return PiguJson.asString(PiguJson.asMap(call("fs.read", PiguJson.obj("path", relPath))).get("content"));
+        }
+
+        public Map<String, Object> write(String relPath, String content) {
+            return PiguJson.asMap(call("fs.write", PiguJson.obj("path", relPath, "content", content)));
+        }
+    }
+
+    public final class RpcVcsNamespace {
+        public List<Map<String, Object>> status() {
+            return PiguJson.asMapList(PiguJson.asMap(call("vcs.status", PiguJson.obj())).get("files"));
+        }
+
+        public List<Object> branches() {
+            return PiguJson.asList(PiguJson.asMap(call("vcs.branches", PiguJson.obj())).get("branches"));
+        }
+
+        public List<Map<String, Object>> diff() {
+            return PiguJson.asMapList(PiguJson.asMap(call("vcs.diff", PiguJson.obj())).get("files"));
+        }
+    }
+
+    public final class RpcWebsearchNamespace {
+        public List<Map<String, Object>> providers() {
+            return PiguJson.asMapList(PiguJson.asMap(call("websearch.providers", PiguJson.obj())).get("providers"));
+        }
+
+        public Map<String, Object> search(String query, Integer limit) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("query", query);
+            if (limit != null) {
+                params.put("limit", limit);
+            }
+            return PiguJson.asMap(call("websearch.search", params));
         }
     }
 
@@ -503,6 +785,9 @@ public final class PiguRpc implements AutoCloseable {
             return;
         }
         try {
+            if (onToolCallHook != null) {
+                onToolCallHook.accept(data);
+            }
             Object result = handler.execute(PiguJson.asMap(data.get("input")));
             call("tool.reply", PiguJson.obj("callID", callId, "output", result != null ? result : "ok"));
         } catch (Exception err) {

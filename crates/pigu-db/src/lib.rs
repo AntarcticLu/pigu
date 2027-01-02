@@ -18,5 +18,6 @@ pub use session_store::{
 };
 pub use store::{
     DbStats, EXTERNAL_PARSER_VERSION, ExternalRefreshTarget, ExternalRepairReport,
-    ExternalSessionUpsert, PiguDb, ProjectUpsert,
+    ExternalSessionUpsert, PiguDb, ProjectUpsert, owned_external_ids_for_native_session,
+    record_owned_native_session,
 };

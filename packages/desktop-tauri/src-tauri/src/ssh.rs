@@ -13,9 +13,12 @@
 //!   runtime dependency).
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "android"))]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(not(target_os = "android"))]
 use std::net::{TcpListener as StdTcpListener, TcpStream};
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,29 +27,39 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
+#[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+#[cfg(not(target_os = "android"))]
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "android"))]
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
+#[cfg(not(target_os = "android"))]
 use uuid::Uuid;
 
 use crate::error::{DesktopError, DesktopResult};
+#[cfg(not(target_os = "android"))]
 use crate::proxy::{ProxyConfig, spawn_loopback_proxy};
 use crate::storage::DesktopStorage;
 
 const STORAGE_NAMESPACE: &str = "plugin.ssh";
 const STORAGE_KEY_SERVERS: &str = "servers";
+#[cfg(not(target_os = "android"))]
 const ASKPASS_MODE_ENV: &str = "PIGU_SSH_ASKPASS_MODE";
+#[cfg(not(target_os = "android"))]
 const ASKPASS_PORT_ENV: &str = "OPENCODE_SSH_ASKPASS_PORT";
+#[cfg(not(target_os = "android"))]
 const ASKPASS_TOKEN_ENV: &str = "OPENCODE_SSH_ASKPASS_TOKEN";
 const SSH_RETRY_LIMIT: u32 = 5;
 const SSH_RETRY_DELAY: Duration = Duration::from_secs(3);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "android"))]
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "android"))]
 const REMOTE_INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
 const MIN_RELEASE_ARCHIVE_BYTES: usize = 1024 * 1024;
 
@@ -170,37 +183,37 @@ pub struct SshLiveConnection {
 
 /// Parsed and validated SSH target specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedTarget {
-    host: String,
-    args: Vec<String>,
+pub(crate) struct ParsedTarget {
+    pub(crate) host: String,
+    pub(crate) args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RemoteRegistration {
-    url: String,
-    password: String,
+pub(crate) struct RemoteRegistration {
+    pub(crate) url: String,
+    pub(crate) password: String,
     #[serde(default)]
-    version: String,
+    pub(crate) version: String,
     #[serde(default)]
-    pid: u64,
+    pub(crate) pid: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteAddress {
-    host: String,
-    port: u16,
-    password: String,
-    version: String,
+pub(crate) struct RemoteAddress {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) password: String,
+    pub(crate) version: String,
 }
 
 #[derive(Debug)]
-struct SshAttemptFailure {
-    code: SshErrorCode,
-    detail: String,
+pub(crate) struct SshAttemptFailure {
+    pub(crate) code: SshErrorCode,
+    pub(crate) detail: String,
 }
 
 impl SshAttemptFailure {
-    fn new(code: SshErrorCode, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(code: SshErrorCode, detail: impl Into<String>) -> Self {
         Self {
             code,
             detail: detail.into(),
@@ -289,7 +302,7 @@ struct ActiveAttempt {
     task: JoinHandle<()>,
 }
 
-struct SshInner {
+pub(crate) struct SshInner {
     revision: u64,
     issued_attempt: u64,
     order: Vec<String>,
@@ -842,12 +855,49 @@ enum ResolveCheck {
 }
 
 #[derive(Clone)]
-struct AttemptTaskCtx {
-    app: AppHandle,
-    storage: Arc<DesktopStorage>,
-    inner: Arc<Mutex<SshInner>>,
-    notify: Arc<Notify>,
-    responders: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
+pub(crate) struct AttemptTaskCtx {
+    pub(crate) app: AppHandle,
+    pub(crate) storage: Arc<DesktopStorage>,
+    pub(crate) inner: Arc<Mutex<SshInner>>,
+    pub(crate) notify: Arc<Notify>,
+    pub(crate) responders: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
+}
+
+/// Checks whether `attempt` is interactive; if running in background, pauses cleanly in
+/// `SshStage::Authentication` and returns `false`.
+pub(crate) fn pause_for_background_auth(ctx: &AttemptTaskCtx, id: &str, attempt: u64) -> bool {
+    let interactive = {
+        let Ok(guard) = ctx.inner.lock() else {
+            return false;
+        };
+        guard
+            .servers
+            .get(id)
+            .is_some_and(|entry| entry.active_attempt == Some(attempt) && entry.interactive)
+    };
+    if interactive {
+        return true;
+    }
+
+    let snapshot = {
+        let Ok(mut guard) = ctx.inner.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.servers.get_mut(id) else {
+            return false;
+        };
+        if entry.active_attempt != Some(attempt) {
+            return false;
+        }
+        entry.stage = SshStage::Authentication;
+        entry.prompt = None;
+        entry.active_attempt = None;
+        guard.bump_revision();
+        guard.snapshot()
+    };
+    emit_state(&ctx.app, &snapshot);
+    ctx.notify.notify_waiters();
+    false
 }
 
 fn stop_attempt_handle(mut handle: ActiveAttempt) {
@@ -863,6 +913,28 @@ fn stop_attempt_handle(mut handle: ActiveAttempt) {
 
 /// Runs the full SSH connect -> discover -> tunnel -> proxy -> monitor lifecycle for one attempt.
 async fn run_attempt(
+    ctx: AttemptTaskCtx,
+    config: SshConfig,
+    attempt: u64,
+    replace: bool,
+    cancel_rx: oneshot::Receiver<()>,
+) {
+    #[cfg(target_os = "android")]
+    {
+        crate::ssh_native::run_native_attempt(ctx, config, attempt, replace, cancel_rx).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if std::env::var("PIGU_SSH_NATIVE").is_ok_and(|v| v == "1") {
+            crate::ssh_native::run_native_attempt(ctx, config, attempt, replace, cancel_rx).await;
+            return;
+        }
+        run_openssh_attempt(ctx, config, attempt, replace, cancel_rx).await;
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn run_openssh_attempt(
     ctx: AttemptTaskCtx,
     config: SshConfig,
     attempt: u64,
@@ -1265,6 +1337,7 @@ async fn run_attempt(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 enum WaitOutcome {
     Ready,
     Timeout,
@@ -1272,7 +1345,7 @@ enum WaitOutcome {
     TunnelExited(Option<i32>),
 }
 
-fn is_attempt_current(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> bool {
+pub(crate) fn is_attempt_current(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> bool {
     inner.lock().is_ok_and(|guard| {
         guard
             .servers
@@ -1281,7 +1354,7 @@ fn is_attempt_current(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> b
     })
 }
 
-fn is_paused_for_auth(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> bool {
+pub(crate) fn is_paused_for_auth(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> bool {
     inner.lock().is_ok_and(|guard| {
         guard.servers.get(id).is_some_and(|entry| {
             entry.stage == SshStage::Authentication
@@ -1291,7 +1364,16 @@ fn is_paused_for_auth(inner: &Arc<Mutex<SshInner>>, id: &str, attempt: u64) -> b
     })
 }
 
-fn update_destination(
+pub(crate) fn current_target_version(inner: &Arc<Mutex<SshInner>>, id: &str) -> Option<String> {
+    inner.lock().ok().and_then(|guard| {
+        guard
+            .servers
+            .get(id)
+            .and_then(|entry| entry.target_version.clone())
+    })
+}
+
+pub(crate) fn update_destination(
     app: &AppHandle,
     inner: &Arc<Mutex<SshInner>>,
     id: &str,
@@ -1319,7 +1401,7 @@ fn update_destination(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mark_ready(
+pub(crate) fn mark_ready(
     app: &AppHandle,
     storage: &Arc<DesktopStorage>,
     inner: &Arc<Mutex<SshInner>>,
@@ -1366,7 +1448,7 @@ fn mark_ready(
     notify.notify_waiters();
 }
 
-fn fail_attempt(
+pub(crate) fn fail_attempt(
     app: &AppHandle,
     storage: &Arc<DesktopStorage>,
     inner: &Arc<Mutex<SshInner>>,
@@ -1519,11 +1601,13 @@ fn start_background_retry(
 
 // ---- Native SSH_ASKPASS Server & Client ----
 
+#[cfg(not(target_os = "android"))]
 struct AskpassServer {
     env: Vec<(String, String)>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl AskpassServer {
     fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -1532,6 +1616,7 @@ impl AskpassServer {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Deserialize)]
 struct AskpassRequest {
     token: String,
@@ -1539,6 +1624,7 @@ struct AskpassRequest {
     confirm: bool,
 }
 
+#[cfg(not(target_os = "android"))]
 async fn start_askpass_server(
     ctx: &AttemptTaskCtx,
     id: &str,
@@ -1608,6 +1694,7 @@ async fn start_askpass_server(
     })
 }
 
+#[cfg(not(target_os = "android"))]
 async fn handle_askpass_connection(
     mut stream: tokio::net::TcpStream,
     ctx: &AttemptTaskCtx,
@@ -1693,7 +1780,7 @@ async fn handle_askpass_connection(
     }
 }
 
-fn set_prompt(
+pub(crate) fn set_prompt(
     app: &AppHandle,
     inner: &Arc<Mutex<SshInner>>,
     id: &str,
@@ -1729,17 +1816,20 @@ fn set_prompt(
 ///
 /// Runs before Tauri/Cocoa initialization (< 2ms) so `ssh` can prompt the Pigu UI directly
 /// without any external Node/Bun/Python interpreter.
+#[cfg(not(target_os = "android"))]
 #[must_use]
 pub(crate) fn maybe_run_askpass() -> Option<ExitCode> {
     std::env::var_os(ASKPASS_MODE_ENV)?;
     Some(run_askpass_client())
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Deserialize)]
 struct AskpassReply {
     value: String,
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_askpass_client() -> ExitCode {
     let Ok(port_str) = std::env::var(ASKPASS_PORT_ENV) else {
         return ExitCode::FAILURE;
@@ -1792,6 +1882,7 @@ fn run_askpass_client() -> ExitCode {
 
 // ---- SSH Subprocess Helpers ----
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn ssh_executable() -> PathBuf {
     #[cfg(windows)]
     {
@@ -1814,6 +1905,7 @@ pub(crate) fn ssh_executable() -> PathBuf {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_ssh_command() -> Command {
     let cmd = Command::new(ssh_executable());
     #[cfg(windows)]
@@ -1826,6 +1918,7 @@ fn build_ssh_command() -> Command {
     cmd
 }
 
+#[cfg(not(target_os = "android"))]
 fn ssh_base_args(target: &ParsedTarget) -> Vec<String> {
     let mut args = vec![
         "-T".to_owned(),
@@ -1846,6 +1939,7 @@ fn ssh_base_args(target: &ParsedTarget) -> Vec<String> {
     args
 }
 
+#[cfg(not(target_os = "android"))]
 async fn resolve_ssh_destination(target: &ParsedTarget) -> Option<String> {
     let mut args = ssh_base_args(target);
     args.push("-G".to_owned());
@@ -1886,6 +1980,7 @@ async fn resolve_ssh_destination(target: &ParsedTarget) -> Option<String> {
     Some(format!("{user}@{host}:{port}"))
 }
 
+#[cfg(not(target_os = "android"))]
 enum DiscoverOutcome {
     Ready(RemoteAddress),
     NeedsInstallOrUpgrade {
@@ -1894,6 +1989,7 @@ enum DiscoverOutcome {
     },
 }
 
+#[cfg(not(target_os = "android"))]
 async fn discover_or_upgrade_remote_service(
     target: &ParsedTarget,
     askpass_env: &[(String, String)],
@@ -1936,6 +2032,7 @@ async fn discover_or_upgrade_remote_service(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn discover_remote_service(
     target: &ParsedTarget,
     askpass_env: &[(String, String)],
@@ -2016,6 +2113,7 @@ async fn discover_remote_service(
     Ok(DiscoverOutcome::Ready(parse_connection_address(&reg)?))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn install_or_upgrade_remote_cli(
     target: &ParsedTarget,
     askpass_env: &[(String, String)],
@@ -2072,6 +2170,7 @@ async fn install_or_upgrade_remote_cli(
     .map_err(|detail| SshAttemptFailure::new(SshErrorCode::Install, detail))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn run_remote_shell_script(
     target: &ParsedTarget,
     askpass_env: &[(String, String)],
@@ -2124,13 +2223,12 @@ async fn run_remote_shell_script(
     Ok(stdout)
 }
 
-async fn load_or_download_release_archive(
+pub(crate) async fn load_or_download_release_archive(
     platform: &str,
     version: &str,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let cache_dir =
-        crate::vscode_bridge::resolve_user_home_dir().map(|h| h.join(".pigu").join("cache"));
+    let cache_dir = crate::resolve_user_home_dir().map(|h| h.join(".pigu").join("cache"));
     let cache_file = cache_dir
         .as_ref()
         .map(|d| d.join(format!("pigu-v{version}-{platform}.tar.gz")));
@@ -2142,18 +2240,38 @@ async fn load_or_download_release_archive(
         return Ok(bytes);
     }
 
-    let proxy = crate::updater::detect_system_http_proxy().await;
     let dl_timeout = Duration::from_secs(180);
-    let resp = if let Some(proxy_url) = proxy.as_deref()
-        && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), dl_timeout)
-        && let Ok(r) = proxied.get(url).send().await
-        && r.status().is_success()
-    {
-        r
-    } else {
-        let direct = crate::updater::build_http_client(None, dl_timeout)
-            .ok_or_else(|| "failed creating direct HTTP client".to_owned())?;
-        let r = direct
+    #[cfg(not(target_os = "android"))]
+    let resp = {
+        let proxy = crate::updater::detect_system_http_proxy().await;
+        if let Some(proxy_url) = proxy.as_deref()
+            && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), dl_timeout)
+            && let Ok(r) = proxied.get(url).send().await
+            && r.status().is_success()
+        {
+            r
+        } else {
+            let direct = crate::updater::build_http_client(None, dl_timeout)
+                .ok_or_else(|| "failed creating direct HTTP client".to_owned())?;
+            let r = direct
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("failed downloading {url}: {e}"))?;
+            if !r.status().is_success() {
+                return Err(format!("failed downloading {url}: HTTP {}", r.status()));
+            }
+            r
+        }
+    };
+    #[cfg(target_os = "android")]
+    let resp = {
+        let client = reqwest::Client::builder()
+            .timeout(dl_timeout)
+            .user_agent(format!("PiguDesktop/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("failed creating HTTP client: {e}"))?;
+        let r = client
             .get(url)
             .send()
             .await
@@ -2191,11 +2309,11 @@ async fn load_or_download_release_archive(
     Ok(bytes)
 }
 
-fn shell_single_quote(value: &str) -> String {
+pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn parse_remote_platform(output: &str) -> String {
+pub(crate) fn parse_remote_platform(output: &str) -> String {
     let raw_os = output
         .lines()
         .rev()
@@ -2268,7 +2386,7 @@ if [ -w "/usr/local/bin" ]; then
 fi
 "#;
 
-fn build_remote_direct_install_script(url: &str) -> String {
+pub(crate) fn build_remote_direct_install_script(url: &str) -> String {
     let quoted_url = shell_single_quote(url);
     format!(
         r#"set -eu
@@ -2290,7 +2408,7 @@ fi
     )
 }
 
-fn build_remote_stdin_install_script() -> String {
+pub(crate) fn build_remote_stdin_install_script() -> String {
     format!(
         r#"set -eu
 mkdir -p "$HOME/.pigu"
@@ -2301,6 +2419,7 @@ cat > "$stage/pigu.tar.gz"
     )
 }
 
+#[cfg(not(target_os = "android"))]
 fn spawn_tunnel(
     target: &ParsedTarget,
     local_port: u16,
@@ -2350,7 +2469,7 @@ fn spawn_tunnel(
     })
 }
 
-fn build_discover_script(replace: bool, target_version: Option<&str>) -> String {
+pub(crate) fn build_discover_script(replace: bool, target_version: Option<&str>) -> String {
     let replace_flag = if replace { "1" } else { "0" };
     let clean_target = target_version.and_then(clean_release_semver);
     // Fast path (replace == false and no target_version upgrade requested): inspect existing
@@ -2459,7 +2578,7 @@ done
     )
 }
 
-async fn wait_until_ready(
+pub(crate) async fn wait_until_ready(
     tunnel_port: u16,
     http: &SshHttp,
     inner: &Arc<Mutex<SshInner>>,
@@ -2542,18 +2661,34 @@ async fn probe_health_version(http: &SshHttp) -> Option<String> {
 }
 
 async fn probe_latest_github_release() -> Option<String> {
-    let proxy = crate::updater::detect_system_http_proxy().await;
     let timeout = Duration::from_secs(6);
     let url = "https://github.com/AntarcticLu/pigu/releases/latest";
-    let resp = if let Some(proxy_url) = proxy.as_deref()
-        && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), timeout)
-        && let Ok(r) = proxied.head(url).send().await
-        && r.status().is_success()
-    {
-        r
-    } else {
-        let direct = crate::updater::build_http_client(None, timeout)?;
-        let r = direct.head(url).send().await.ok()?;
+    #[cfg(not(target_os = "android"))]
+    let resp = {
+        let proxy = crate::updater::detect_system_http_proxy().await;
+        if let Some(proxy_url) = proxy.as_deref()
+            && let Some(proxied) = crate::updater::build_http_client(Some(proxy_url), timeout)
+            && let Ok(r) = proxied.head(url).send().await
+            && r.status().is_success()
+        {
+            r
+        } else {
+            let direct = crate::updater::build_http_client(None, timeout)?;
+            let r = direct.head(url).send().await.ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            r
+        }
+    };
+    #[cfg(target_os = "android")]
+    let resp = {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .user_agent(format!("PiguDesktop/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .ok()?;
+        let r = client.head(url).send().await.ok()?;
         if !r.status().is_success() {
             return None;
         }
@@ -2565,6 +2700,7 @@ async fn probe_latest_github_release() -> Option<String> {
     clean_release_semver(tag)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn cleanup_control_master(
     control_path: Option<&std::path::Path>,
     control_dir: Option<&std::path::Path>,
@@ -2594,6 +2730,7 @@ async fn cleanup_control_master(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn create_control_dir() -> Option<PathBuf> {
     let short_id = &Uuid::new_v4().simple().to_string()[..12];
     #[cfg(unix)]
@@ -2613,6 +2750,7 @@ fn create_control_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+#[cfg(not(target_os = "android"))]
 fn allocate_free_loopback_port() -> Option<u16> {
     let listener = StdTcpListener::bind(("127.0.0.1", 0)).ok()?;
     Some(listener.local_addr().ok()?.port())
@@ -2673,7 +2811,7 @@ fn emit_state(app: &AppHandle, state: &SshStatePayload) {
 
 // ---- Parsing & Validation Helpers ----
 
-fn parse_target(input: &str) -> Result<ParsedTarget, SshAttemptFailure> {
+pub(crate) fn parse_target(input: &str) -> Result<ParsedTarget, SshAttemptFailure> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -2833,7 +2971,7 @@ fn parse_target(input: &str) -> Result<ParsedTarget, SshAttemptFailure> {
     Ok(ParsedTarget { host, args })
 }
 
-fn parse_registration(output: &str) -> Option<RemoteRegistration> {
+pub(crate) fn parse_registration(output: &str) -> Option<RemoteRegistration> {
     let status = output
         .lines()
         .rev()
@@ -2863,7 +3001,9 @@ fn parse_registration(output: &str) -> Option<RemoteRegistration> {
     None
 }
 
-fn parse_connection_address(reg: &RemoteRegistration) -> Result<RemoteAddress, SshAttemptFailure> {
+pub(crate) fn parse_connection_address(
+    reg: &RemoteRegistration,
+) -> Result<RemoteAddress, SshAttemptFailure> {
     let parsed = Url::parse(&reg.url)
         .map_err(|_| SshAttemptFailure::new(SshErrorCode::Service, "invalid remote service URL"))?;
     if parsed.scheme() != "http" {
@@ -2892,7 +3032,7 @@ fn parse_connection_address(reg: &RemoteRegistration) -> Result<RemoteAddress, S
     })
 }
 
-fn sanitize_failure_detail(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+pub(crate) fn sanitize_failure_detail(code: Option<i32>, stdout: &str, stderr: &str) -> String {
     let mut cleaned_stdout = stdout.to_owned();
     while let Some(start) = cleaned_stdout.find("OPENCODE_SSH_REGISTRATION_BEGIN") {
         if let Some(end_rel) = cleaned_stdout[start..].find("OPENCODE_SSH_REGISTRATION_END") {
@@ -2919,6 +3059,7 @@ fn sanitize_failure_detail(code: Option<i32>, stdout: &str, stderr: &str) -> Str
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn classify_ssh_stderr(detail: &str) -> SshErrorCode {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("host key verification failed")
@@ -2929,7 +3070,7 @@ fn classify_ssh_stderr(detail: &str) -> SshErrorCode {
     SshErrorCode::Connection
 }
 
-fn clean_release_semver(raw: &str) -> Option<String> {
+pub(crate) fn clean_release_semver(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
     let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
@@ -2942,7 +3083,7 @@ fn clean_release_semver(raw: &str) -> Option<String> {
     Some(format!("{major}.{minor}.{patch}"))
 }
 
-fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |s: &str| -> (u64, u64, u64) {
         let mut iter = s.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
         (

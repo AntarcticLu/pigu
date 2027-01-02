@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod error;
 pub mod handlers;
+pub mod notebook;
 pub mod phase2_handlers;
 pub mod phase3_handlers;
 pub mod phase4_handlers;

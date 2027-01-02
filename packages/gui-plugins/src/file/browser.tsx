@@ -2,6 +2,8 @@ import { createMemo, createUniqueId, For, onCleanup, Show, type Accessor } from 
 import { createStore } from "solid-js/store"
 import { createQuery, keepPreviousData } from "@tanstack/solid-query"
 import { Icon } from "@opencode/ui/icon"
+import { IconButton } from "@opencode/ui/icon-button"
+import { Tooltip } from "@opencode/ui/tooltip"
 import { SessionFilePanelV2, SessionFilePanelV2Empty } from "@opencode/session-ui/v2/session-file-panel-v2"
 import { SessionReviewV2Sidebar, SessionReviewV2SidebarToggle } from "@opencode/session-ui/v2/session-review-v2"
 import { getFilename } from "@opencode/util/path"
@@ -17,6 +19,7 @@ import {
   type SessionScreen,
 } from "@opencode/plugin/gui"
 import { current, useShared } from "./context"
+import { openNewFileDialog, openNewFolderDialog } from "./fs-dialogs"
 import SessionFileList, { applyFileListKeyDown } from "./list"
 import { fileTabPath, isFileTab } from "./path"
 import PierreFileTree from "./pierre-tree"
@@ -152,6 +155,45 @@ export function SessionFileBrowserTab(props: {
           open={sidebarOpened()}
           transition={props.state.transition()}
           title={<span class="truncate font-[530]">{title()}</span>}
+          stats={
+            <div class="flex shrink-0 items-center gap-0.5">
+              <Tooltip value={ctx.t("fs.newFile")}>
+                <IconButton
+                  variant="ghost-muted"
+                  size="small"
+                  aria-label={ctx.t("fs.newFile")}
+                  data-slot="file-tree-new-file"
+                  onClick={() =>
+                    openNewFileDialog({
+                      ctx,
+                      session: props.session,
+                      screen: props.screen,
+                      onCreated: (createdPath) => {
+                        shared.drafts.enter(props.session.key, createdPath, "")
+                        selectFilePermanent(createdPath)
+                      },
+                    })
+                  }
+                  icon={<Icon name="plus" size="small" />}
+                />
+              </Tooltip>
+              <Tooltip value={ctx.t("fs.newFolder")}>
+                <IconButton
+                  variant="ghost-muted"
+                  size="small"
+                  aria-label={ctx.t("fs.newFolder")}
+                  data-slot="file-tree-new-folder"
+                  onClick={() =>
+                    openNewFolderDialog({
+                      ctx,
+                      screen: props.screen,
+                    })
+                  }
+                  icon={<Icon name="folder-add-left" size="small" />}
+                />
+              </Tooltip>
+            </div>
+          }
           filter={filter()}
           onFilterChange={setFilter}
           onFilterKeyDown={onFilterKeyDown}

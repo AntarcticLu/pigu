@@ -1,6 +1,5 @@
 import type { Permission } from "@opencode/schema/permission"
 import { Subagent } from "@opencode/schema/subagent"
-import { AppIcon } from "@opencode/ui/app-icon"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
@@ -13,7 +12,6 @@ import { showToast } from "@opencode/ui/toast"
 import { createMemo, createSignal, For, Match, Show, Switch, type Accessor } from "solid-js"
 import { createKeyed, usePlugin, type MountedSession, type ServerRef, type SessionScreen } from "@opencode/plugin/gui"
 import { builtinContext } from "@opencode/plugin/gui/builtin"
-import { VsCode } from "../vscode/contract"
 import type SubagentPluginDefinition from "./index"
 
 const SUPERVISOR_NODE_ID = "__supervisor__"
@@ -248,7 +246,6 @@ export default function SubagentPanelView(props: {
 }) {
   const ctx = usePlugin<typeof SubagentPluginDefinition>()
   const builtin = builtinContext(ctx)
-  const vscode = ctx.use(VsCode)
   const dialog = useDialog()
   const [savingAgent, setSavingAgent] = createSignal<string | undefined>(undefined)
   const [selectedRawID, setSelectedRawID] = createSignal<string | undefined>(undefined)
@@ -1215,48 +1212,6 @@ export default function SubagentPanelView(props: {
                             </Menu.Content>
                           </Menu.Portal>
                         </Menu>
-                      </Show>
-
-                      <Show
-                        when={
-                          target()?.serverKey.startsWith("ssh:") && targetOnline() && vscode().status === "active"
-                        }
-                      >
-                        <Button
-                          type="button"
-                          data-action={`subagent-open-vscode-${role().id}`}
-                          variant="ghost-muted"
-                          size="normal"
-                          style={{ height: "28px" }}
-                          class="gap-1.5 ![font-weight:440]"
-                          onClick={() => {
-                            const currentTarget = target()
-                            const live = vscode()
-
-                            if (!currentTarget || live.status !== "active") return
-
-                            const preferredRemoteProject =
-                              remoteProjects().find(
-                                (item) =>
-                                  !item.canonical.startsWith("/tmp") && !item.canonical.startsWith("/private/tmp"),
-                              )?.canonical ?? remoteProjects()[0]?.canonical
-
-                            const dir =
-                              currentTarget.directory?.trim() ||
-                              preferredRemoteProject ||
-                              targetServer()?.data.location.default()?.directory ||
-                              "~"
-
-                            live.value.openWorkspace(props.session, {
-                              serverKey: currentTarget.serverKey,
-                              serverName: targetHostLabel(currentTarget),
-                              directory: dir,
-                            })
-                          }}
-                        >
-                          <AppIcon id="vscode" class="size-3.5 shrink-0" />
-                          <span>VS Code</span>
-                        </Button>
                       </Show>
                     </div>
                   </Show>

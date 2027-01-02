@@ -33,7 +33,6 @@ import type { PluginInternal } from "../internal.js"
 import { loadActiveMemoriesPromptSync } from "../memory.js"
 import { isReadOnlySubagentPermissions } from "../subagent-config.js"
 import { SwarmRuntime } from "../swarm-runtime.js"
-import { VsCodeBridgeClient } from "../vscode-bridge-client.js"
 import {
   createBridgeServer,
   ensureAgyMcpConfig,
@@ -3644,23 +3643,7 @@ export class LocalLanguageModel implements LanguageModelV3 {
             return formatted.length > 8000 ? formatted.slice(-8000) : formatted
           })()
 
-          const isDelegatedChild =
-            isSubagentChild ||
-            parsedMetadata?.piguRemoteSubagent === true ||
-            parsedMetadata?.piguRemoteTeamWorker === true ||
-            parsedMetadata?.[Swarm.SWARM_ROLE_METADATA_KEY] === "worker"
-
-          const vscodeContextBlock = !isDelegatedChild
-            ? await VsCodeBridgeClient.fetchVsCodeState(cwd, { timeoutMs: 400 })
-                .then((res) =>
-                  res?.active && res.state
-                    ? `<vscode_editor_context>\n${VsCodeBridgeClient.formatVsCodeContext(res.state, cwd)}\n</vscode_editor_context>\n\n`
-                    : "",
-                )
-                .catch(() => "")
-            : ""
-
-          const promptUserTurn = `${vscodeContextBlock}${buildPromptWithAttachments(userText, attachments)}`
+          const promptUserTurn = buildPromptWithAttachments(userText, attachments)
           const rolePrefix =
             isSubagentChild && subagentSystem && priorTurns.length === 0
               ? `<subagent_role_instructions>\n${subagentSystem}\n</subagent_role_instructions>\n\n`
@@ -3701,7 +3684,6 @@ export class LocalLanguageModel implements LanguageModelV3 {
                     home,
                     enableSubagent: collaborationMode === "subagent",
                     enableSwarm: isSwarmSession,
-                    enableVsCode: !isDelegatedChild && Boolean(VsCodeBridgeClient.readBridgeConfig()),
                     onToolCall: (toolName) => {
                       emitter.pushReasoning(`\n[Pigu 内置 MCP: ${toolName}]\n`)
                     },

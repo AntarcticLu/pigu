@@ -14,6 +14,7 @@ describe("artifactKind", () => {
     ["flow.mmd", "mermaid"],
     ["data.csv", "table"],
     ["data.tsv", "table"],
+    ["analysis.ipynb", "notebook"],
     ["Inter.woff2", "font"],
     ["report.docx", "document"],
     ["budget.XLSX", "spreadsheet"],

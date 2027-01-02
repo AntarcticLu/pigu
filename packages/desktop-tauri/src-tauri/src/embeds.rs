@@ -225,6 +225,27 @@ impl EmbedManager {
         }
         Ok(())
     }
+
+    /// Destroys and removes all active child webviews (used on main-window reload/bootstrap).
+    pub fn destroy_all(&self, app: &AppHandle) {
+        let labels: Vec<String> = {
+            let Ok(mut entries) = self.lock() else {
+                return;
+            };
+            entries
+                .drain()
+                .map(|(_, entry)| entry.webview_label)
+                .collect()
+        };
+        for label in labels {
+            if let Some(webview) = app.get_webview(&label) {
+                let _ = webview.hide();
+                if let Err(err) = webview.close() {
+                    warn!(label = %label, "failed closing child webview during reset: {err}");
+                }
+            }
+        }
+    }
 }
 
 impl Default for EmbedManager {

@@ -184,21 +184,6 @@ export function useOpenInApp(input: { session: MountedSession; path: () => strin
       .catch((err) => showRequestError(ctx, err))
   }
 
-  const canOpenInVsCodePanel = (target = input.path()) => {
-    if (!target) return false
-    const editor = shared.vscode()
-
-    return editor.status === "active" && editor.value.canOpen(input.session, target)
-  }
-
-  const openInVsCodePanel = (target = input.path()) => {
-    if (!target) return
-    const editor = shared.vscode()
-
-    if (editor.status !== "active" || !editor.value.canOpen(input.session, target)) return
-    editor.value.openFile(input.session, { path: target })
-  }
-
   return {
     canOpen,
     opening,
@@ -209,8 +194,6 @@ export function useOpenInApp(input: { session: MountedSession; path: () => strin
     openPath,
     selectApp,
     copyPath,
-    canOpenInVsCodePanel,
-    openInVsCodePanel,
   }
 }
 
@@ -298,7 +281,6 @@ export function OpenInAppMenuItemsV2(props: {
   reveal?: boolean
   selection?: boolean
   copyPath?: boolean
-  editInVsCode?: boolean
   close?: () => void
 }) {
   const ctx = usePlugin()
@@ -306,20 +288,6 @@ export function OpenInAppMenuItemsV2(props: {
 
   return (
     <>
-      <Show when={props.editInVsCode && props.state.canOpenInVsCodePanel(path())}>
-        <Menu.Item
-          onSelect={() => {
-            props.close?.()
-            props.state.openInVsCodePanel(path())
-          }}
-        >
-          <AppIcon id="vscode" class="size-3.5 shrink-0" />
-          {ctx.t("open.editInVsCodePanel")}
-        </Menu.Item>
-        <Show when={props.state.canOpen() || props.copyPath !== false}>
-          <Menu.Separator />
-        </Show>
-      </Show>
       <Show when={props.state.canOpen()}>
         <Menu.Group>
           <Menu.GroupLabel>{ctx.t("open.in")}</Menu.GroupLabel>
@@ -466,7 +434,7 @@ export function OpenInAppContextMenuV2(
       </Menu.Context.Trigger>
       <Menu.Context.Portal>
         <Menu.Context.Content class="open-in-app-v2-menu">
-          <OpenInAppMenuItemsV2 state={state} path={path} reveal selection={false} editInVsCode close={closeMenu} />
+          <OpenInAppMenuItemsV2 state={state} path={path} reveal selection={false} close={closeMenu} />
         </Menu.Context.Content>
       </Menu.Context.Portal>
     </Menu.Context>

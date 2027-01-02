@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use pigu_db::{PiguPaths, ProjectUpsert};
 use pigu_pty::fs::{
-    find_entries, list_directory, resolve_confined_file, resolve_location_root, write_file,
+    create_directory, find_entries, list_directory, remove_entry, rename_entry,
+    resolve_confined_file, resolve_location_root, write_file,
 };
 use pigu_pty::git::{
     DiffOptions, find_git_root, init_repo, vcs_base, vcs_branches, vcs_diff, vcs_info, vcs_status,
@@ -262,6 +263,207 @@ pub async fn fs_write(
         .map_err(|e| ApiError::unavailable("pigu-fs", e.to_string()))??;
 
     Ok(Json(LocationResponse::new(dir_display, result)))
+}
+
+/// `POST /api/experimental/fs/mkdir`
+pub async fn fs_mkdir(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HandlerResult<Json<LocationResponse<pigu_schema::fs::FsWriteResult>>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let query = parse_query_map(&uri);
+    let Some(target_path) = query.get("path").cloned() else {
+        return Err(ApiError::invalid_request(
+            "Missing path query parameter",
+            Some("path"),
+        ));
+    };
+    let dir_display = dir.display().to_string();
+
+    let result = tokio::task::spawn_blocking(move || create_directory(&dir, &target_path))
+        .await
+        .map_err(|e| ApiError::unavailable("pigu-fs", e.to_string()))??;
+
+    debug!(directory = %dir_display, path = %result.path, "pigu_server served fs.mkdir");
+    Ok(Json(LocationResponse::new(dir_display, result)))
+}
+
+/// `DELETE /api/experimental/fs/remove`
+pub async fn fs_remove(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HandlerResult<Json<LocationResponse<pigu_schema::fs::FsWriteResult>>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let query = parse_query_map(&uri);
+    let Some(target_path) = query.get("path").cloned() else {
+        return Err(ApiError::invalid_request(
+            "Missing path query parameter",
+            Some("path"),
+        ));
+    };
+    let dir_display = dir.display().to_string();
+
+    let result = tokio::task::spawn_blocking(move || remove_entry(&dir, &target_path))
+        .await
+        .map_err(|e| ApiError::unavailable("pigu-fs", e.to_string()))??;
+
+    debug!(directory = %dir_display, path = %result.path, "pigu_server served fs.remove");
+    Ok(Json(LocationResponse::new(dir_display, result)))
+}
+
+/// `POST /api/experimental/fs/rename`
+pub async fn fs_rename(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HandlerResult<Json<LocationResponse<pigu_schema::fs::FsWriteResult>>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let query = parse_query_map(&uri);
+    let Some(from_path) = query.get("from").cloned() else {
+        return Err(ApiError::invalid_request(
+            "Missing from query parameter",
+            Some("from"),
+        ));
+    };
+    let Some(to_path) = query.get("to").cloned() else {
+        return Err(ApiError::invalid_request(
+            "Missing to query parameter",
+            Some("to"),
+        ));
+    };
+    let dir_display = dir.display().to_string();
+
+    let result = tokio::task::spawn_blocking(move || rename_entry(&dir, &from_path, &to_path))
+        .await
+        .map_err(|e| ApiError::unavailable("pigu-fs", e.to_string()))??;
+
+    debug!(directory = %dir_display, path = %result.path, "pigu_server served fs.rename");
+    Ok(Json(LocationResponse::new(dir_display, result)))
+}
+
+/// `POST /api/experimental/fs/watch` and `DELETE /api/experimental/fs/watch`.
+/// Acknowledges file-watch registrations without falling back to an unavailable legacy proxy.
+pub async fn fs_watch_noop() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+/// Request payload for `POST /api/experimental/notebook/execute`.
+#[derive(Debug, serde::Deserialize)]
+pub struct NotebookExecuteRequest {
+    /// Workspace-relative path of the `.ipynb` notebook file.
+    pub path: String,
+    /// Source code to execute in the notebook's persistent Python kernel.
+    pub code: String,
+    /// Optional explicit Python interpreter path.
+    #[serde(default)]
+    pub python_path: Option<String>,
+}
+
+/// Request payload for `POST /api/experimental/notebook/interrupt`, `restart`, and `DELETE kernel`.
+#[derive(Debug, serde::Deserialize)]
+pub struct NotebookKernelTargetRequest {
+    /// Workspace-relative path of the `.ipynb` notebook file.
+    pub path: String,
+    /// Optional explicit Python interpreter path (used by `restart`).
+    #[serde(default)]
+    pub python_path: Option<String>,
+}
+
+/// `GET /api/experimental/notebook/kernels`
+pub async fn notebook_kernels(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HandlerResult<Json<serde_json::Value>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let query = parse_query_map(&uri);
+    let notebook_path = query.get("path").cloned().unwrap_or_default();
+    let kernel = if notebook_path.is_empty() {
+        None
+    } else {
+        Some(state.notebooks().status(&dir, &notebook_path))
+    };
+    let dir_clone = dir.clone();
+    let interpreters = tokio::task::spawn_blocking(move || {
+        crate::notebook::discover_python_interpreters(&dir_clone)
+    })
+    .await
+    .map_err(|err| ApiError::unavailable("notebook-kernel", err.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "interpreters": interpreters,
+        "kernel": kernel,
+    })))
+}
+
+/// `POST /api/experimental/notebook/execute`
+pub async fn notebook_execute(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<NotebookExecuteRequest>,
+) -> HandlerResult<Json<crate::notebook::NotebookExecuteResult>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    if body.path.trim().is_empty() {
+        return Err(ApiError::invalid_request(
+            "Missing notebook path",
+            Some("path"),
+        ));
+    }
+    let result = state
+        .notebooks()
+        .execute(&dir, &body.path, &body.code, body.python_path.as_deref())
+        .await?;
+    Ok(Json(result))
+}
+
+/// `POST /api/experimental/notebook/interrupt`
+pub async fn notebook_interrupt(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<NotebookKernelTargetRequest>,
+) -> HandlerResult<Json<serde_json::Value>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let interrupted = state.notebooks().interrupt(&dir, &body.path);
+    Ok(Json(serde_json::json!({ "interrupted": interrupted })))
+}
+
+/// `POST /api/experimental/notebook/restart`
+pub async fn notebook_restart(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<NotebookKernelTargetRequest>,
+) -> HandlerResult<Json<crate::notebook::NotebookKernelStatus>> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    if body.path.trim().is_empty() {
+        return Err(ApiError::invalid_request(
+            "Missing notebook path",
+            Some("path"),
+        ));
+    }
+    let status = state
+        .notebooks()
+        .restart(&dir, &body.path, body.python_path.as_deref())
+        .await?;
+    Ok(Json(status))
+}
+
+/// `DELETE /api/experimental/notebook/kernel`
+pub async fn notebook_shutdown(
+    State(state): State<PiguServerState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HandlerResult<StatusCode> {
+    let dir = resolve_request_directory(&state, &uri, &headers);
+    let query = parse_query_map(&uri);
+    if let Some(path) = query.get("path").filter(|p| !p.trim().is_empty()) {
+        state.notebooks().shutdown_kernel(&dir, path).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/fs/read/{*path}` with `ETag`, Last-Modified, 304, and single-range HTTP Range support.
@@ -625,7 +827,6 @@ pub async fn vcs_init_handler(
     tokio::task::spawn_blocking(move || init_repo(&dir_clone))
         .await
         .map_err(|e| ApiError::unavailable("git", e.to_string()))??;
-    let dir_str = dir.display().to_string();
     if let Some(db) = state.db().cloned() {
         let canonical = pigu_pty::fs::canonicalize_clean(&dir)
             .unwrap_or(dir)
@@ -648,19 +849,12 @@ pub async fn vcs_init_handler(
         })
         .await
             && let Some(engine) = state.engine()
+            && let Ok(payload) = serde_json::to_value(&project)
         {
-            engine.bus().publish(
-                event_types::PROJECT_UPDATED,
-                Some(&canonical),
-                json!({ "project": project }),
-            );
+            engine
+                .bus()
+                .publish(event_types::PROJECT_UPDATED, Some(&canonical), payload);
         }
-    } else if let Some(engine) = state.engine() {
-        engine.bus().publish(
-            event_types::PROJECT_UPDATED,
-            Some(&dir_str),
-            json!({ "directory": dir_str }),
-        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -702,8 +896,19 @@ pub async fn memory_rpc(
     let location_dir = dir.display().to_string();
     let loc_for_event = location_dir.clone();
     let method_for_event = method.clone();
-    let store = state.memory().clone();
     let input_val = payload.input.unwrap_or_else(|| json!({}));
+    let req_namespace = input_val
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            state
+                .engine()
+                .and_then(pigu_core::SessionEngine::default_namespace)
+        });
+    let store = state.memory().resolve_store(req_namespace.as_deref());
 
     let output = tokio::task::spawn_blocking(move || -> HandlerResult<Value> {
         match method.as_str() {
@@ -825,11 +1030,13 @@ pub async fn project_update(
     let Some(project) = updated else {
         return Err(ApiError::project_not_found(project_id));
     };
-    if let Some(engine) = state.engine() {
+    if let Some(engine) = state.engine()
+        && let Ok(payload) = serde_json::to_value(&project)
+    {
         engine.bus().publish(
             event_types::PROJECT_UPDATED,
             Some(&project.canonical),
-            json!({ "project": project }),
+            payload,
         );
     }
     Ok(Json(project))
@@ -841,12 +1048,73 @@ pub async fn project_remove(
     Path(project_id): Path<String>,
 ) -> HandlerResult<StatusCode> {
     let db = require_db(&state)?;
+    let home_dir = state.config().home_dir.clone();
+    let db_lookup = db.clone();
+    let id_lookup = project_id.clone();
+    let (project_opt, project_sessions) = tokio::task::spawn_blocking(move || {
+        let project = db_lookup.get_project(&id_lookup)?;
+        let sessions = if project.is_some() {
+            let (active, _) = db_lookup.list_sessions_full(&pigu_db::SessionListFilter {
+                project_id: Some(id_lookup.clone()),
+                archived: Some(false),
+                limit: 5_000,
+                ..pigu_db::SessionListFilter::default()
+            })?;
+            let (archived, _) = db_lookup.list_sessions_full(&pigu_db::SessionListFilter {
+                project_id: Some(id_lookup),
+                archived: Some(true),
+                limit: 5_000,
+                ..pigu_db::SessionListFilter::default()
+            })?;
+            active.into_iter().chain(archived).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        Ok::<_, pigu_db::DbError>((project, sessions))
+    })
+    .await
+    .map_err(|e| ApiError::unavailable("pigu-db", e.to_string()))??;
+
+    let Some(project) = project_opt else {
+        return Err(ApiError::project_not_found(project_id));
+    };
+
+    if let Some(engine) = state.engine() {
+        for sess in &project_sessions {
+            let _ = engine.interrupt(&sess.id).await;
+        }
+    }
+
+    // Record external project and session tombstones before deleting from SQLite so background
+    // external CLI sync does not resurrect the deleted project 15 seconds later.
+    let canonical_for_tombstone = project.canonical.clone();
+    let ext_ids_for_tombstone: Vec<String> = project_sessions
+        .iter()
+        .filter(|s| s.id.starts_with("ses_ext_"))
+        .map(|s| s.id.clone())
+        .collect();
     let id_clone = project_id.clone();
-    let removed = tokio::task::spawn_blocking(move || db.remove_project(&id_clone))
-        .await
-        .map_err(|e| ApiError::unavailable("pigu-db", e.to_string()))??;
+    let removed = tokio::task::spawn_blocking(move || {
+        pigu_pty::external::mark_external_project_deleted(&home_dir, &canonical_for_tombstone);
+        for ext_id in &ext_ids_for_tombstone {
+            pigu_pty::external::mark_external_session_deleted(&home_dir, ext_id);
+        }
+        db.remove_project(&id_clone)
+    })
+    .await
+    .map_err(|e| ApiError::unavailable("pigu-db", e.to_string()))??;
     if !removed {
         return Err(ApiError::project_not_found(project_id));
+    }
+
+    if let Some(engine) = state.engine() {
+        for sess in &project_sessions {
+            engine.bus().publish(
+                event_types::SESSION_DELETED,
+                Some(&sess.location.directory),
+                json!({ "sessionID": sess.id }),
+            );
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -877,6 +1145,7 @@ pub async fn worktree_create_handler(
 ) -> HandlerResult<Json<WorktreeInfo>> {
     let db = require_db(&state)?;
     let data_dir = state.config().memory_data_dir.clone();
+    let project_id_for_event = input.project_id.clone();
     let created = tokio::task::spawn_blocking(move || -> HandlerResult<WorktreeInfo> {
         let project = db
             .get_project(&input.project_id)?
@@ -929,9 +1198,9 @@ pub async fn worktree_create_handler(
 
     if let Some(engine) = state.engine() {
         engine.bus().publish(
-            event_types::PROJECT_UPDATED,
+            event_types::WORKTREE_UPDATED,
             Some(&created.directory),
-            json!({ "directory": created.directory }),
+            json!({ "projectID": project_id_for_event }),
         );
     }
     Ok(Json(created))
@@ -944,6 +1213,7 @@ pub async fn worktree_remove_handler(
 ) -> HandlerResult<StatusCode> {
     let db = require_db(&state)?;
     let dir_for_event = input.directory.clone();
+    let project_id_for_event = input.project_id.clone();
     tokio::task::spawn_blocking(move || -> HandlerResult<()> {
         if db.get_project(&input.project_id)?.is_none() {
             return Err(ApiError::project_not_found(input.project_id));
@@ -958,9 +1228,9 @@ pub async fn worktree_remove_handler(
     .map_err(|e| ApiError::unavailable("worktree", e.to_string()))??;
     if let Some(engine) = state.engine() {
         engine.bus().publish(
-            event_types::PROJECT_UPDATED,
+            event_types::WORKTREE_UPDATED,
             Some(&dir_for_event),
-            json!({ "directory": dir_for_event }),
+            json!({ "projectID": project_id_for_event }),
         );
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1002,9 +1272,9 @@ pub async fn worktree_refresh_handler(
     .map_err(|e| ApiError::unavailable("worktree", e.to_string()))??;
     if let Some(engine) = state.engine() {
         engine.bus().publish(
-            event_types::PROJECT_UPDATED,
+            event_types::WORKTREE_UPDATED,
             Some(&canonical_dir),
-            json!({ "projectID": project_id_for_event, "directory": canonical_dir }),
+            json!({ "projectID": project_id_for_event }),
         );
     }
     Ok(StatusCode::NO_CONTENT)

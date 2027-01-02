@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionMessageAssistantTool } from "@opencode/client/promise"
-import { currentToolError, currentToolInput, currentToolMetadata, currentToolOutput } from "./current-tool-state"
+import {
+  currentContentDefaultOpen,
+  currentToolError,
+  currentToolHtmlOutputs,
+  currentToolImages,
+  currentToolInput,
+  currentToolMetadata,
+  currentToolOutput,
+  isRenderHtmlToolName,
+} from "./current-tool-state"
 
 const time = { created: 1 }
 
@@ -101,5 +110,56 @@ describe("current tool state", () => {
 
     expect(currentToolError(tool)).toBe("Command failed")
     expect(currentToolOutput(tool)).toBeUndefined()
+  })
+
+  test("extracts image and HTML/SVG resources from tool outputs and defaults rich tools open", () => {
+    const hash = "b".repeat(64)
+    const mcpTool = {
+      type: "tool",
+      id: "tool_mcp_media",
+      name: "mcp_browser_screenshot",
+      state: {
+        status: "completed",
+        input: { url: "https://example.com" },
+        content: [
+          { type: "text", text: "Captured screenshot" },
+          { type: "image", mime: "image/png", data: "iVBORw0KGgo=" },
+          { type: "file", mime: "image/jpeg", uri: `media:${hash}`, name: "snap.jpg" },
+          { type: "file", mime: "image/webp", uri: "./charts/out.webp", name: "out.webp" },
+          {
+            type: "file",
+            mime: "text/html",
+            uri: `data:text/html;base64,${btoa("<div>Hello MCP UI</div>")}`,
+            name: "MCP Widget",
+          },
+          {
+            type: "file",
+            mime: "image/svg+xml",
+            uri: `data:image/svg+xml;charset=utf-8,${encodeURIComponent("<svg></svg>")}`,
+            name: "Vector",
+          },
+        ] as unknown as [{ type: "text"; text: string }],
+        metadata: {},
+      },
+      time,
+    } satisfies SessionMessageAssistantTool
+
+    expect(currentToolImages(mcpTool)).toEqual([
+      { src: "data:image/png;base64,iVBORw0KGgo=", mime: "image/png", name: undefined, kind: "url" },
+      { src: `media:${hash}`, mime: "image/jpeg", name: "snap.jpg", kind: "media" },
+      { src: "./charts/out.webp", mime: "image/webp", name: "out.webp", kind: "local" },
+    ])
+    expect(currentToolHtmlOutputs(mcpTool)).toEqual([
+      { html: "<div>Hello MCP UI</div>", title: "MCP Widget", format: "html" },
+      { html: "<svg></svg>", title: "Vector", format: "svg" },
+    ])
+    expect(currentContentDefaultOpen(mcpTool, false, false)).toBe(true)
+  })
+
+  test("recognizes built-in and MCP-bridge render_html tool names", () => {
+    expect(isRenderHtmlToolName("render_html")).toBe(true)
+    expect(isRenderHtmlToolName("mcp__pigu__render_html")).toBe(true)
+    expect(isRenderHtmlToolName("pigu:render_html")).toBe(true)
+    expect(isRenderHtmlToolName("read")).toBe(false)
   })
 })

@@ -1,4 +1,5 @@
-import { createMemo, createSignal, onCleanup, Show } from "solid-js"
+// oxlint-disable-next-line no-restricted-imports -- synchronizes sandbox file editor content and preview reloads when active file changes
+import { createEffect, createMemo, createSignal, ErrorBoundary, lazy, onCleanup, Show, Suspense } from "solid-js"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { Button } from "@opencode/ui/button"
 import { Icon } from "@opencode/ui/icon"
@@ -11,6 +12,8 @@ import { uuid } from "@opencode/util/uuid"
 import type SandboxDefinition from "./index"
 import { buildSandboxDocument } from "./runtime"
 
+const CodeEditor = lazy(() => import("../shared/code-editor"))
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -19,12 +22,92 @@ export default function SandboxPanelView(props: {
   session: MountedSession
   screen: SessionScreen
   item: () => Sandbox.Item | undefined
+  onSaveCode?: (item: Sandbox.Item, nextCode: string) => Promise<void> | void
   onDelete: (id: string) => void
 }) {
   const ctx = usePlugin<typeof SandboxDefinition>()
   const [mode, setMode] = createSignal<"preview" | "source">("preview")
   const [reloadNonce, setReloadNonce] = createSignal(0)
   const [errorRecord, setErrorRecord] = createSignal<{ readonly token: string; readonly message: string }>()
+  const [draft, setDraft] = createSignal<{ readonly id: string; readonly base: string; readonly code: string }>()
+  const [saving, setSaving] = createSignal(false)
+
+  // Keep draft synced when switching sandbox items or receiving fresh external code while clean.
+  createEffect(() => {
+    const current = props.item()
+
+    if (!current) {
+      setDraft(undefined)
+
+      return
+    }
+
+    setDraft((prev) => {
+      if (!prev || prev.id !== current.id) {
+        return { id: current.id, base: current.code, code: current.code }
+      }
+
+      if (prev.code === prev.base && prev.base !== current.code) {
+        return { id: current.id, base: current.code, code: current.code }
+      }
+
+      return prev
+    })
+  })
+
+  const currentCode = () => draft()?.code ?? props.item()?.code ?? ""
+  const dirty = () => {
+    const current = props.item()
+    const state = draft()
+
+    return Boolean(current && state && state.id === current.id && state.code !== current.code)
+  }
+
+  const saveSource = async (switchToPreview = false) => {
+    const current = props.item()
+    const state = draft()
+
+    if (!current || !state || state.id !== current.id || saving()) return
+
+    if (state.code === current.code) {
+      if (switchToPreview) setMode("preview")
+
+      return
+    }
+
+    setSaving(true)
+    const nextCode = state.code
+    await Promise.resolve(props.onSaveCode?.(current, nextCode))
+      .then(() => {
+        setDraft({ id: current.id, base: nextCode, code: nextCode })
+        setReloadNonce((n) => n + 1)
+
+        if (switchToPreview) {
+          setMode("preview")
+
+          return
+        }
+
+        showToast({ variant: "success", title: ctx.t("view.saved") })
+      })
+      .finally(() => setSaving(false))
+  }
+
+  const toggleMode = () => {
+    if (mode() === "source") {
+      if (dirty()) {
+        void saveSource(true)
+
+        return
+      }
+
+      setMode("preview")
+
+      return
+    }
+
+    setMode("source")
+  }
 
   const frameToken = createMemo(() => {
     const current = props.item()
@@ -61,7 +144,7 @@ export default function SandboxPanelView(props: {
     const current = props.item()
     if (!current) return
     void ctx.system
-      .copy(current.code)
+      .copy(currentCode())
       .then(() => {
         if (!ctx.signal.aborted) showToast({ variant: "success", title: ctx.t("common.copied") })
       })
@@ -126,14 +209,41 @@ export default function SandboxPanelView(props: {
               <span class="shrink-0 rounded bg-surface-raised-base px-1.5 py-0.5 font-mono text-11-regular uppercase text-text-weak">
                 {current().language}
               </span>
+              <Show when={dirty()}>
+                <span class="inline-flex shrink-0 items-center gap-1 rounded bg-surface-raised-base px-1.5 py-0.5 text-11-regular text-text-weak">
+                  <span class="size-1.5 rounded-full bg-[var(--v2-state-fg-info,#3b82f6)]" aria-hidden="true" />
+                  {ctx.t("view.unsaved")}
+                </span>
+              </Show>
             </div>
             <div class="flex shrink-0 items-center gap-0.5">
+              <Show when={mode() === "source" && dirty()}>
+                <Tooltip value={ctx.t("view.resetSource")}>
+                  <IconButton
+                    variant="ghost-muted"
+                    size="normal"
+                    aria-label={ctx.t("view.resetSource")}
+                    onClick={() => setDraft({ id: current().id, base: current().code, code: current().code })}
+                    icon={<Icon name="outline-undo" size="small" />}
+                  />
+                </Tooltip>
+                <Button
+                  size="small"
+                  variant="contrast"
+                  disabled={saving()}
+                  data-slot="sandbox-apply-preview"
+                  onClick={() => void saveSource(true)}
+                >
+                  <Icon name="check" size="small" />
+                  <span>{ctx.t("view.applyPreview")}</span>
+                </Button>
+              </Show>
               <Tooltip value={ctx.t(mode() === "preview" ? "view.viewSource" : "view.viewPreview")}>
                 <IconButton
                   variant="ghost-muted"
                   size="normal"
                   aria-label={ctx.t(mode() === "preview" ? "view.viewSource" : "view.viewPreview")}
-                  onClick={() => setMode((prev) => (prev === "preview" ? "source" : "preview"))}
+                  onClick={toggleMode}
                   icon={<Icon name={mode() === "preview" ? "outline-code-brackets" : "outline-eye"} size="small" />}
                 />
               </Tooltip>
@@ -182,8 +292,34 @@ export default function SandboxPanelView(props: {
           <Show
             when={mode() === "preview"}
             fallback={
-              <div class="min-h-0 flex-1 overflow-auto p-3" data-scrollable>
-                <ctx.ui.Code content={current().code} language={current().language} />
+              <div class="min-h-0 flex-1 overflow-hidden">
+                <ErrorBoundary
+                  fallback={(err, reset) => (
+                    <div class="flex flex-col items-start gap-2 px-6 py-4 text-13-regular text-text-weak">
+                      <div>{err instanceof Error ? err.message : ctx.t("common.requestFailed")}</div>
+                      <Button size="small" variant="outline" onClick={reset}>
+                        {ctx.t("view.reload")}
+                      </Button>
+                    </div>
+                  )}
+                >
+                  <Suspense fallback={<div class="px-6 py-4 text-text-weak">{ctx.t("common.loading")}…</div>}>
+                    <CodeEditor
+                      value={currentCode()}
+                      pathOrLanguage={current().language}
+                      autoFocus
+                      onChange={(nextCode) =>
+                        setDraft((prev) => ({
+                          id: current().id,
+                          base: prev?.id === current().id ? prev.base : current().code,
+                          code: nextCode,
+                        }))
+                      }
+                      onSave={() => void saveSource(false)}
+                      onToggleMode={toggleMode}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               </div>
             }
           >

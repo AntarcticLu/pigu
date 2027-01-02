@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@pigu/sdk",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Zero-dependency TypeScript/JavaScript SDK for the pure-Rust Pigu AI workspace kernel (HTTP/SSE and stdio JSON-RPC)",
   "type": "module",
   "license": "MIT",

@@ -7,8 +7,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use pigu_core::SessionEngine;
 use pigu_schema::api::LocationResponse;
+use pigu_schema::event::event_types;
 use pigu_schema::provider::AgentInfo;
-use pigu_schema::sdk::{AgentUpsertInput, SdkToolCallReply, SdkToolSpec};
+use pigu_schema::sdk::{AgentUpsertInput, SdkProviderConfigInput, SdkToolCallReply, SdkToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -196,6 +197,115 @@ pub async fn sdk_tool_call_reply(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/sdk/provider`: Programmatically registers or updates a cloud LLM provider at runtime
+/// (optionally persisting into `<config_dir>/pigu.json` when `persist: true`).
+pub async fn sdk_provider_configure(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    Json(input): Json<SdkProviderConfigInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let engine = require_engine(&state)?;
+    let cfg_dir = state.config().config_dir.clone();
+    let info = engine
+        .providers()
+        .configure_cloud_provider(&input, &cfg_dir)
+        .map_err(|err| ApiError::invalid_request(err.to_string(), None))?;
+
+    if input.persist {
+        persist_sdk_provider_to_config(&cfg_dir, &input, info.base_url.as_deref())?;
+    }
+
+    let dir = header_directory(&state, &headers);
+    engine.bus().publish(
+        event_types::CREDENTIAL_UPDATED,
+        Some(&dir),
+        json!({ "providerID": info.id }),
+    );
+    Ok(Json(json!({ "data": info })))
+}
+
+/// `DELETE /api/sdk/provider/{provider_id}`: Removes a programmatically configured provider from memory.
+pub async fn sdk_provider_remove(
+    State(state): State<PiguServerState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let engine = require_engine(&state)?;
+    if !engine.providers().remove_provider(&provider_id) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            pigu_schema::api::ApiErrorBody::ProviderNotFoundError {
+                message: format!("Provider not found: {provider_id}"),
+                provider_id,
+            },
+        ));
+    }
+    let dir = header_directory(&state, &headers);
+    engine.bus().publish(
+        event_types::CREDENTIAL_UPDATED,
+        Some(&dir),
+        json!({ "providerID": provider_id }),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn persist_sdk_provider_to_config(
+    cfg_dir: &std::path::Path,
+    input: &SdkProviderConfigInput,
+    resolved_base_url: Option<&str>,
+) -> Result<(), ApiError> {
+    let cfg_path = cfg_dir.join("pigu.json");
+    let mut doc = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let providers = root
+        .entry("provider")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !providers.is_object() {
+        *providers = Value::Object(serde_json::Map::new());
+    }
+    if let Some(prov_map) = providers.as_object_mut() {
+        let mut entry = serde_json::Map::new();
+        if let Some(name) = input.name.as_deref().filter(|s| !s.trim().is_empty()) {
+            entry.insert("name".to_owned(), Value::String(name.trim().to_owned()));
+        }
+        let mut opts = serde_json::Map::new();
+        opts.insert("apiKey".to_owned(), Value::String(input.api_key.clone()));
+        if let Some(url) = resolved_base_url.filter(|s| !s.trim().is_empty()) {
+            opts.insert("baseURL".to_owned(), Value::String(url.to_owned()));
+        }
+        if let Some(proxy) = input.proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            opts.insert("proxy".to_owned(), Value::String(proxy.trim().to_owned()));
+        }
+        entry.insert("options".to_owned(), Value::Object(opts));
+        if !input.models.is_empty() {
+            let mut models_obj = serde_json::Map::new();
+            for m in &input.models {
+                let mid = m.trim();
+                if !mid.is_empty() {
+                    models_obj.insert(mid.to_owned(), json!({ "name": mid }));
+                }
+            }
+            entry.insert("models".to_owned(), Value::Object(models_obj));
+        }
+        prov_map.insert(input.id.trim().to_owned(), Value::Object(entry));
+    }
+
+    std::fs::create_dir_all(cfg_dir)
+        .map_err(|err| ApiError::unavailable("pigu-config", err.to_string()))?;
+    let serialized = serde_json::to_string_pretty(&doc)
+        .map_err(|err| ApiError::unavailable("pigu-config", err.to_string()))?;
+    std::fs::write(&cfg_path, format!("{serialized}\n"))
+        .map_err(|err| ApiError::unavailable("pigu-config", err.to_string()))?;
+    Ok(())
+}
+
 /// `GET /api/openapi.json`: Self-describing `OpenAPI` 3.1.0 specification generated directly by `pigu-server`.
 pub async fn openapi_spec(State(state): State<PiguServerState>) -> impl IntoResponse {
     let version = env!("CARGO_PKG_VERSION");
@@ -241,7 +351,7 @@ pub fn build_openapi_document(version: &str, servers: Vec<Value>) -> Value {
 
 fn build_openapi_paths() -> serde_json::Map<String, Value> {
     let mut paths = serde_json::Map::new();
-    let entries: [(&str, Value); 32] = [
+    let entries: [(&str, Value); 34] = [
         (
             "/global/health",
             json!({
@@ -308,6 +418,31 @@ fn build_openapi_paths() -> serde_json::Map<String, Value> {
                     "summary": "Get one provider by ID",
                     "parameters": [{ "name": "providerID", "in": "path", "required": true, "schema": { "type": "string" } }],
                     "responses": { "200": { "description": "Provider detail" } }
+                }
+            }),
+        ),
+        (
+            "/api/sdk/provider",
+            json!({
+                "post": {
+                    "operationId": "sdk.provider.configure",
+                    "summary": "Programmatically register or update a cloud provider (apiKey, baseUrl, protocol, proxy, models)",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SdkProviderConfigInput" } } }
+                    },
+                    "responses": { "200": { "description": "Configured ProviderInfo" } }
+                }
+            }),
+        ),
+        (
+            "/api/sdk/provider/{providerID}",
+            json!({
+                "delete": {
+                    "operationId": "sdk.provider.remove",
+                    "summary": "Remove a runtime-configured cloud provider by ID",
+                    "parameters": [{ "name": "providerID", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "responses": { "204": { "description": "Removed" } }
                 }
             }),
         ),
@@ -667,7 +802,7 @@ fn build_openapi_paths() -> serde_json::Map<String, Value> {
 
 fn build_openapi_schemas() -> serde_json::Map<String, Value> {
     let mut schemas = serde_json::Map::new();
-    let entries: [(&str, Value); 9] = [
+    let entries: [(&str, Value); 11] = [
         (
             "AgentUpsertInput",
             json!({
@@ -760,6 +895,11 @@ fn build_openapi_schemas() -> serde_json::Map<String, Value> {
                 "properties": {
                     "id": { "type": "string" },
                     "parentID": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "toolProfile": { "type": "string", "enum": ["full", "chat", "none"] },
+                    "allowedTools": { "type": "array", "items": { "type": "string" } },
+                    "disabledTools": { "type": "array", "items": { "type": "string" } },
+                    "responseFormat": { "$ref": "#/components/schemas/ResponseFormat" },
                     "location": {
                         "type": "object",
                         "required": ["directory"],
@@ -782,9 +922,45 @@ fn build_openapi_schemas() -> serde_json::Map<String, Value> {
                 "properties": {
                     "id": { "type": "string" },
                     "text": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "object" } },
+                    "skills": { "type": "array", "items": { "type": "object" } },
+                    "reasoningEffort": { "type": "string" },
+                    "responseFormat": { "$ref": "#/components/schemas/ResponseFormat" },
                     "delivery": { "type": "string", "enum": ["steer", "queue"] },
                     "resume": { "type": "boolean" },
                     "metadata": { "type": "object" }
+                }
+            }),
+        ),
+        (
+            "ResponseFormat",
+            json!({
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                    "type": { "type": "string", "enum": ["text", "json_object", "json_schema"] },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "schema": { "type": "object" },
+                    "strict": { "type": "boolean" }
+                }
+            }),
+        ),
+        (
+            "SdkProviderConfigInput",
+            json!({
+                "type": "object",
+                "required": ["id", "apiKey"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "protocol": { "type": "string", "enum": ["openai-chat", "openai-responses", "anthropic", "gemini"] },
+                    "apiKey": { "type": "string" },
+                    "baseUrl": { "type": "string" },
+                    "proxy": { "type": "string" },
+                    "models": { "type": "array", "items": { "type": "string" } },
+                    "defaultModel": { "type": "string" },
+                    "persist": { "type": "boolean" }
                 }
             }),
         ),

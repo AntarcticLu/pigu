@@ -15,6 +15,12 @@ import type {
   DesktopMediaCapabilities,
   DesktopMediaSurfaceHandle,
   DesktopMediaSurfaceOptions,
+  DesktopNetProxy,
+  DesktopNetProxyDelayResult,
+  DesktopNetProxyProfile,
+  DesktopNetProxyResolved,
+  DesktopNetProxyStatus,
+  DesktopNetProxyTraffic,
   DesktopOAuthCallbackResult,
   DesktopOAuthLoopbackFlow,
   DesktopOAuthLoopbackOptions,
@@ -30,6 +36,19 @@ import type {
   DesktopRecordingStartOptions,
   DesktopSecretBackend,
   DesktopSecrets,
+  DesktopVideo,
+  DesktopVideoAsrDownloadProgress,
+  DesktopVideoAsrStatus,
+  DesktopVideoCapabilities,
+  DesktopVideoExportProgress,
+  DesktopVideoProbeResult,
+  DesktopVideoProjectSummary,
+  DesktopVideoSilenceInterval,
+  DesktopVideoTranscriptSegment,
+  DesktopVideoTtsDownloadProgress,
+  DesktopVideoTtsStatus,
+  DesktopVideoWorkRecording,
+  DesktopVideoDeviceList,
 } from "@opencode/plugin/gui"
 
 const CaptureSourceSchema = Schema.Struct({
@@ -94,6 +113,16 @@ const AudioDeviceSchema = Schema.Struct({
 const AudioDeviceListSchema = Schema.Struct({
   inputs: Schema.Array(AudioDeviceSchema),
   outputs: Schema.Array(AudioDeviceSchema),
+})
+
+const VideoDeviceSchema = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  isDefault: Schema.Boolean,
+})
+
+const VideoDeviceListSchema = Schema.Struct({
+  devices: Schema.Array(VideoDeviceSchema),
 })
 
 const AudioOutputInfoSchema = Schema.Struct({
@@ -264,6 +293,7 @@ const decodeDisplays = Schema.decodeUnknownOption(DisplayInfoListSchema)
 const decodeOpenOverlay = Schema.decodeUnknownOption(OpenOverlayResultSchema)
 const decodeCapabilities = Schema.decodeUnknownOption(MediaCapabilitiesSchema)
 const decodeAudioDeviceList = Schema.decodeUnknownOption(AudioDeviceListSchema)
+const decodeVideoDeviceList = Schema.decodeUnknownOption(VideoDeviceListSchema)
 const decodeAudioOutputInfo = Schema.decodeUnknownOption(AudioOutputInfoSchema)
 const decodeOpenSurface = Schema.decodeUnknownOption(OpenSurfaceResultSchema)
 const decodeDelivered = Schema.decodeUnknownOption(DeliveredResultSchema)
@@ -307,6 +337,8 @@ export type DesktopNativeCapabilities = {
   readonly recording?: DesktopRecording
   readonly secrets?: DesktopSecrets
   readonly badge?: DesktopBadge
+  readonly netProxy?: DesktopNetProxy
+  readonly video?: DesktopVideo
 }
 
 type BridgePayloadListener = (payload: unknown) => void
@@ -341,6 +373,11 @@ export function createDesktopNativeCapabilities(
   const overlayMessageListeners = new Map<string, Set<BridgePayloadListener>>()
   const overlayCloseListeners = new Map<string, Set<() => void>>()
   const surfaceMessageListeners = new Map<string, Set<BridgePayloadListener>>()
+  const netProxyListeners = new Set<(status: DesktopNetProxyStatus) => void>()
+  const netProxyTrafficListeners = new Set<(sample: DesktopNetProxyTraffic) => void>()
+  const videoExportListeners = new Set<(event: DesktopVideoExportProgress) => void>()
+  const videoAsrDownloadListeners = new Set<(event: DesktopVideoAsrDownloadProgress) => void>()
+  const videoTtsDownloadListeners = new Set<(event: DesktopVideoTtsDownloadProgress) => void>()
 
   let unsubscribeBridge: (() => void) | undefined
 
@@ -362,6 +399,36 @@ export function createDesktopNativeCapabilities(
           errorDescription: parsed.errorDescription ?? undefined,
           timedOut: parsed.timedOut ?? false,
         })
+        return
+      }
+
+      if (message.ipc === "desktop.netProxy" && message.name === "changed") {
+        const status = message.data as DesktopNetProxyStatus
+        netProxyListeners.forEach((fn) => fn(status))
+        return
+      }
+
+      if (message.ipc === "desktop.netProxy" && message.name === "traffic") {
+        const sample = message.data as DesktopNetProxyTraffic
+        netProxyTrafficListeners.forEach((fn) => fn(sample))
+        return
+      }
+
+      if (message.ipc === "desktop.video" && message.name === "progress") {
+        const progress = message.data as DesktopVideoExportProgress
+        videoExportListeners.forEach((fn) => fn(progress))
+        return
+      }
+
+      if (message.ipc === "desktop.video" && message.name === "asrDownload") {
+        const download = message.data as DesktopVideoAsrDownloadProgress
+        videoAsrDownloadListeners.forEach((fn) => fn(download))
+        return
+      }
+
+      if (message.ipc === "desktop.video" && message.name === "ttsDownload") {
+        const download = message.data as DesktopVideoTtsDownloadProgress
+        videoTtsDownloadListeners.forEach((fn) => fn(download))
         return
       }
 
@@ -394,6 +461,11 @@ export function createDesktopNativeCapabilities(
     overlayMessageListeners.clear()
     overlayCloseListeners.clear()
     surfaceMessageListeners.clear()
+    netProxyListeners.clear()
+    netProxyTrafficListeners.clear()
+    videoExportListeners.clear()
+    videoAsrDownloadListeners.clear()
+    videoTtsDownloadListeners.clear()
 
     activeCaptureStops.forEach((stop) => void stop().catch(() => undefined))
     activeCaptureStops.clear()
@@ -606,6 +678,17 @@ export function createDesktopNativeCapabilities(
       return Option.getOrElse(decodeAudioDeviceList(raw), (): DesktopAudioDeviceList => ({
         inputs: [],
         outputs: [],
+      }))
+    },
+
+    async listVideoDevices(): Promise<DesktopVideoDeviceList> {
+      const raw = await bridge.call({
+        ipc: "desktop.media",
+        method: "listVideoDevices",
+        input: {},
+      })
+      return Option.getOrElse(decodeVideoDeviceList(raw), (): DesktopVideoDeviceList => ({
+        devices: [],
       }))
     },
 
@@ -943,7 +1026,371 @@ export function createDesktopNativeCapabilities(
     },
   }
 
-  return { capture, overlay, media, auth, recording, secrets, badge }
+  const netProxy: DesktopNetProxy = {
+    async getStatus() {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "getStatus",
+        input: {},
+      })) as DesktopNetProxyStatus
+    },
+
+    async installCore(options) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "installCore",
+        input: options ?? {},
+      })) as DesktopNetProxyStatus
+    },
+
+    async fetchSubscription(input) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "fetchSubscription",
+        input,
+      })) as { readonly profile: DesktopNetProxyProfile; readonly status: DesktopNetProxyStatus }
+    },
+
+    async importYaml(input) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "importYaml",
+        input,
+      })) as { readonly profile: DesktopNetProxyProfile; readonly status: DesktopNetProxyStatus }
+    },
+
+    async deleteSubscription(id) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "deleteSubscription",
+        input: { id },
+      })) as DesktopNetProxyStatus
+    },
+
+    async start(profileId) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "start",
+        input: profileId ? { profileId } : {},
+      })) as DesktopNetProxyStatus
+    },
+
+    async stop() {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "stop",
+        input: {},
+      })) as DesktopNetProxyStatus
+    },
+
+    async setRouting(patch) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "setRouting",
+        input: patch,
+      })) as DesktopNetProxyStatus
+    },
+
+    async listProxies() {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "listProxies",
+        input: {},
+      })) as Record<string, unknown>
+    },
+
+    async selectProxy(group, name) {
+      await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "selectProxy",
+        input: { group, name },
+      })
+    },
+
+    async testDelay(name, options) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "testDelay",
+        input: { name, url: options?.url, timeoutMs: options?.timeoutMs },
+      })) as DesktopNetProxyDelayResult
+    },
+
+    async resolve(options) {
+      return (await bridge.call({
+        ipc: "desktop.netProxy",
+        method: "resolve",
+        input: {
+          pluginId: options.pluginId ?? pluginId,
+          origin: options.origin,
+          turnTarget: options.turnTarget,
+        },
+      })) as DesktopNetProxyResolved
+    },
+
+    onChange(listener) {
+      ensureSubscribed()
+      netProxyListeners.add(listener)
+      return () => {
+        netProxyListeners.delete(listener)
+      }
+    },
+
+    onTraffic(listener) {
+      ensureSubscribed()
+      netProxyTrafficListeners.add(listener)
+      return () => {
+        netProxyTrafficListeners.delete(listener)
+      }
+    },
+  }
+
+  const video: DesktopVideo = {
+    async capabilities() {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "capabilities",
+        input: {},
+      })) as DesktopVideoCapabilities
+    },
+
+    async probe(path) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "probe",
+        input: { path },
+      })) as DesktopVideoProbeResult
+    },
+
+    async thumbnails(path, options) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "thumbnails",
+        input: {
+          path,
+          count: options?.count,
+          height: options?.height,
+          durationSec: options?.durationSec,
+        },
+      })) as { readonly thumbnails?: readonly string[] } | null
+      return res?.thumbnails ?? []
+    },
+
+    async waveform(path, options) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "waveform",
+        input: { path, buckets: options?.buckets },
+      })) as { readonly peaks?: readonly number[] } | null
+      return res?.peaks ?? []
+    },
+
+    async detectSilences(path, options) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "detectSilences",
+        input: {
+          path,
+          noiseDb: options?.noiseDb,
+          minDurationSec: options?.minDurationSec,
+        },
+      })) as { readonly silences?: readonly DesktopVideoSilenceInterval[] } | null
+      return res?.silences ?? []
+    },
+
+    async export(plan) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "export",
+        input: plan,
+      })) as { readonly jobId: string; readonly outputPath: string; readonly hwEncoder: string | null }
+    },
+
+    async cancelExport(jobId) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "cancelExport",
+        input: { jobId },
+      })) as { readonly cancelled?: boolean } | null
+      return Boolean(res?.cancelled)
+    },
+
+    async pickSavePath(options) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "pickSavePath",
+        input: options ?? {},
+      })) as { readonly path?: string | null } | null
+      return res?.path ?? null
+    },
+
+    async saveProject(id, data) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "saveProject",
+        input: { id, data },
+      })) as { readonly id: string; readonly path: string; readonly savedAt: number }
+    },
+
+    async loadProject(id) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "loadProject",
+        input: { id },
+      })) as { readonly id: string; readonly path: string; readonly data: unknown }
+    },
+
+    async listProjects() {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "listProjects",
+        input: {},
+      })) as { readonly projects?: readonly DesktopVideoProjectSummary[] } | null
+      return res?.projects ?? []
+    },
+
+    async deleteProject(id) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "deleteProject",
+        input: { id },
+      })) as { readonly deleted?: boolean } | null
+      return Boolean(res?.deleted)
+    },
+
+    async listWorkRecordings() {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "listWorkRecordings",
+        input: {},
+      })) as { readonly recordings?: readonly DesktopVideoWorkRecording[] } | null
+      return res?.recordings ?? []
+    },
+
+    onExportProgress(listener) {
+      ensureSubscribed()
+      videoExportListeners.add(listener)
+      return () => {
+        videoExportListeners.delete(listener)
+      }
+    },
+
+    async asrStatus() {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "asrStatus",
+        input: {},
+      })) as DesktopVideoAsrStatus
+    },
+
+    async setAsrConfig(patch) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "setAsrConfig",
+        input: patch,
+      })) as DesktopVideoAsrStatus
+    },
+
+    async downloadAsrModel(modelId) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "downloadAsrModel",
+        input: { modelId },
+      })) as { readonly started: boolean; readonly modelId: string; readonly modelsDir: string }
+    },
+
+    async cancelAsrDownload(modelId) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "cancelAsrDownload",
+        input: { modelId },
+      })) as { readonly cancelled?: boolean } | null
+      return Boolean(res?.cancelled)
+    },
+
+    async deleteAsrModel(modelId) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "deleteAsrModel",
+        input: { modelId },
+      })) as DesktopVideoAsrStatus
+    },
+
+    async transcribe(req) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "transcribe",
+        input: req,
+      })) as { readonly segments?: readonly DesktopVideoTranscriptSegment[] } | null
+      return res?.segments ?? []
+    },
+
+    onAsrDownload(listener) {
+      ensureSubscribed()
+      videoAsrDownloadListeners.add(listener)
+      return () => {
+        videoAsrDownloadListeners.delete(listener)
+      }
+    },
+
+    async ttsStatus() {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "ttsStatus",
+        input: {},
+      })) as DesktopVideoTtsStatus
+    },
+
+    async setTtsConfig(patch) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "setTtsConfig",
+        input: patch,
+      })) as DesktopVideoTtsStatus
+    },
+
+    async downloadTtsModel(modelId) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "downloadTtsModel",
+        input: { modelId },
+      })) as { readonly started: boolean; readonly modelId: string; readonly modelsDir: string }
+    },
+
+    async cancelTtsDownload(modelId) {
+      const res = (await bridge.call({
+        ipc: "desktop.video",
+        method: "cancelTtsDownload",
+        input: { modelId },
+      })) as { readonly cancelled?: boolean } | null
+      return Boolean(res?.cancelled)
+    },
+
+    async deleteTtsModel(modelId) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "deleteTtsModel",
+        input: { modelId },
+      })) as DesktopVideoTtsStatus
+    },
+
+    async synthesizeSpeech(req) {
+      return (await bridge.call({
+        ipc: "desktop.video",
+        method: "synthesizeSpeech",
+        input: req,
+      })) as DesktopVideoProbeResult
+    },
+
+    onTtsDownload(listener) {
+      ensureSubscribed()
+      videoTtsDownloadListeners.add(listener)
+      return () => {
+        videoTtsDownloadListeners.delete(listener)
+      }
+    },
+  }
+
+  return { capture, overlay, media, auth, recording, secrets, badge, netProxy, video }
 }
 
 /**

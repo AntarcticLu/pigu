@@ -342,6 +342,265 @@ pub fn write_file(
     })
 }
 
+/// Creates a directory (and missing parents) strictly inside `location_dir`.
+pub fn create_directory(location_dir: &Path, target_path: &str) -> HostResult<FsWriteResult> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(HostError::InvalidInput {
+            message: "Invalid directory path".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+    let base = resolve_location_root(location_dir)?;
+    let candidate = normalize_lexical(&base.join(trimmed));
+    if !candidate.starts_with(&base) || candidate == base {
+        return Err(HostError::InvalidInput {
+            message: "Directory path must stay within the location root".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+
+    let mut ancestor = candidate.as_path();
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
+    }
+    let real_ancestor = canonicalize_clean(ancestor).map_err(|_| HostError::InvalidInput {
+        message: "Directory path must stay within the location root".into(),
+        kind: None,
+        field: Some("path".into()),
+    })?;
+    if !real_ancestor.starts_with(&base) {
+        return Err(HostError::InvalidInput {
+            message: "Directory path escapes location root via symlink".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+
+    std::fs::create_dir_all(&candidate)?;
+    Ok(FsWriteResult {
+        path: candidate.display().to_string(),
+    })
+}
+
+/// Removes a file, symlink, or directory (recursively) strictly inside `location_dir`.
+/// Symlinks are unlinked directly without following into their targets.
+pub fn remove_entry(location_dir: &Path, target_path: &str) -> HostResult<FsWriteResult> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(HostError::InvalidInput {
+            message: "Invalid path".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+    let base = resolve_location_root(location_dir)?;
+    let candidate = normalize_lexical(&base.join(trimmed));
+    if !candidate.starts_with(&base) || candidate == base {
+        return Err(HostError::InvalidInput {
+            message: "Cannot remove the location root or a path outside it".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+    let Some(parent) = candidate.parent() else {
+        return Err(HostError::InvalidInput {
+            message: "Invalid path".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    };
+    let Some(file_name) = candidate.file_name() else {
+        return Err(HostError::InvalidInput {
+            message: "Invalid path".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    };
+    let real_parent = canonicalize_clean(parent).map_err(|_| HostError::NotFound {
+        path: target_path.to_owned(),
+    })?;
+    if !real_parent.starts_with(&base) {
+        return Err(HostError::InvalidInput {
+            message: "Target parent escapes location root".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+    let safe_target = real_parent.join(file_name);
+    if safe_target == base {
+        return Err(HostError::InvalidInput {
+            message: "Cannot remove the location root".into(),
+            kind: None,
+            field: Some("path".into()),
+        });
+    }
+
+    let meta = std::fs::symlink_metadata(&safe_target).map_err(|_| HostError::NotFound {
+        path: target_path.to_owned(),
+    })?;
+    if meta.file_type().is_symlink() {
+        std::fs::remove_file(&safe_target).or_else(|_| std::fs::remove_dir(&safe_target))?;
+    } else if meta.is_dir() {
+        std::fs::remove_dir_all(&safe_target)?;
+    } else {
+        std::fs::remove_file(&safe_target)?;
+    }
+
+    Ok(FsWriteResult {
+        path: safe_target.display().to_string(),
+    })
+}
+
+/// Renames or moves a file, symlink, or directory strictly inside `location_dir`.
+/// Fails with [`HostError::Conflict`] when the destination already exists (except case-only renames
+/// in the same directory on case-insensitive filesystems).
+pub fn rename_entry(
+    location_dir: &Path,
+    from_path: &str,
+    to_path: &str,
+) -> HostResult<FsWriteResult> {
+    let from_trimmed = from_path.trim();
+    let to_trimmed = to_path.trim();
+    if from_trimmed.is_empty() || from_trimmed.contains('\0') {
+        return Err(HostError::InvalidInput {
+            message: "Invalid source path".into(),
+            kind: None,
+            field: Some("from".into()),
+        });
+    }
+    if to_trimmed.is_empty() || to_trimmed.contains('\0') {
+        return Err(HostError::InvalidInput {
+            message: "Invalid destination path".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    }
+
+    let base = resolve_location_root(location_dir)?;
+    let from_candidate = normalize_lexical(&base.join(from_trimmed));
+    let to_candidate = normalize_lexical(&base.join(to_trimmed));
+
+    if !from_candidate.starts_with(&base) || from_candidate == base {
+        return Err(HostError::InvalidInput {
+            message: "Cannot rename the location root or a path outside it".into(),
+            kind: None,
+            field: Some("from".into()),
+        });
+    }
+    if !to_candidate.starts_with(&base) || to_candidate == base {
+        return Err(HostError::InvalidInput {
+            message: "Destination path must stay within the location root".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    }
+
+    let (Some(from_parent), Some(from_name)) =
+        (from_candidate.parent(), from_candidate.file_name())
+    else {
+        return Err(HostError::InvalidInput {
+            message: "Invalid source path".into(),
+            kind: None,
+            field: Some("from".into()),
+        });
+    };
+    let (Some(to_parent), Some(to_name)) = (to_candidate.parent(), to_candidate.file_name()) else {
+        return Err(HostError::InvalidInput {
+            message: "Invalid destination path".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    };
+
+    let real_from_parent = canonicalize_clean(from_parent).map_err(|_| HostError::NotFound {
+        path: from_path.to_owned(),
+    })?;
+    if !real_from_parent.starts_with(&base) {
+        return Err(HostError::InvalidInput {
+            message: "Source parent escapes location root".into(),
+            kind: None,
+            field: Some("from".into()),
+        });
+    }
+
+    let safe_from = real_from_parent.join(from_name);
+    let from_meta = std::fs::symlink_metadata(&safe_from).map_err(|_| HostError::NotFound {
+        path: from_path.to_owned(),
+    })?;
+
+    // Verify the nearest existing ancestor of the destination stays inside the location root.
+    let mut ancestor = to_parent;
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
+    }
+    let real_ancestor = canonicalize_clean(ancestor).map_err(|_| HostError::InvalidInput {
+        message: "Destination path must stay within the location root".into(),
+        kind: None,
+        field: Some("to".into()),
+    })?;
+    if !real_ancestor.starts_with(&base) {
+        return Err(HostError::InvalidInput {
+            message: "Destination path escapes location root via symlink".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    }
+
+    if !to_parent.exists() {
+        std::fs::create_dir_all(to_parent)?;
+    }
+    let real_to_parent = canonicalize_clean(to_parent)?;
+    if !real_to_parent.starts_with(&base) {
+        return Err(HostError::InvalidInput {
+            message: "Destination parent escapes location root".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    }
+
+    let safe_to = real_to_parent.join(to_name);
+    if safe_from == safe_to {
+        return Ok(FsWriteResult {
+            path: safe_to.display().to_string(),
+        });
+    }
+
+    if from_meta.is_dir() && safe_to.starts_with(&safe_from) {
+        return Err(HostError::InvalidInput {
+            message: "Cannot move a directory into itself".into(),
+            kind: None,
+            field: Some("to".into()),
+        });
+    }
+
+    let case_only_same_dir = real_from_parent == real_to_parent
+        && from_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&to_name.to_string_lossy())
+        && from_name != to_name;
+
+    if !case_only_same_dir && std::fs::symlink_metadata(&safe_to).is_ok() {
+        return Err(HostError::Conflict {
+            message: format!("Destination already exists: {to_trimmed}"),
+            resource: Some(to_trimmed.to_owned()),
+        });
+    }
+
+    std::fs::rename(&safe_from, &safe_to)?;
+    Ok(FsWriteResult {
+        path: safe_to.display().to_string(),
+    })
+}
+
 fn guess_mime(path: &Path) -> String {
     let ext = path
         .extension()
@@ -522,5 +781,101 @@ mod tests {
         .unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "crates/pigu-server/src/router.rs");
+    }
+
+    #[test]
+    fn create_directory_creates_nested_and_rejects_escape() {
+        let outer = TempDir::new().unwrap();
+        let root = outer.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+
+        let created = create_directory(&root, "alpha/beta").unwrap();
+        assert!(Path::new(&created.path).is_dir());
+        assert!(root.join("alpha/beta").is_dir());
+
+        assert!(create_directory(&root, "").is_err());
+        assert!(create_directory(&root, ".").is_err());
+        assert!(create_directory(&root, "../escaped").is_err());
+        assert!(!outer.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn remove_entry_deletes_files_and_dirs_and_guards_root() {
+        let outer = TempDir::new().unwrap();
+        let root = outer.path().join("docs");
+        std::fs::create_dir_all(root.join("folder/nested")).unwrap();
+        std::fs::write(root.join("folder/nested/note.md"), "# hi").unwrap();
+        std::fs::write(root.join("single.txt"), "hello").unwrap();
+        std::fs::write(outer.path().join("outside.txt"), "keep").unwrap();
+
+        // Reject root & traversal.
+        assert!(remove_entry(&root, ".").is_err());
+        assert!(remove_entry(&root, "").is_err());
+        assert!(remove_entry(&root, "../outside.txt").is_err());
+        assert!(outer.path().join("outside.txt").exists());
+
+        // Delete regular file.
+        remove_entry(&root, "single.txt").unwrap();
+        assert!(!root.join("single.txt").exists());
+
+        // Delete non-empty directory recursively.
+        remove_entry(&root, "folder").unwrap();
+        assert!(!root.join("folder").exists());
+
+        // Removing already-deleted entry returns NotFound.
+        assert!(matches!(
+            remove_entry(&root, "folder"),
+            Err(HostError::NotFound { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_entry_unlinks_symlink_without_deleting_external_target() {
+        let outer = TempDir::new().unwrap();
+        let root = outer.path().join("docs");
+        let external = outer.path().join("external");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("precious.txt"), "stay").unwrap();
+
+        std::os::unix::fs::symlink(&external, root.join("link_dir")).unwrap();
+        remove_entry(&root, "link_dir").unwrap();
+
+        assert!(std::fs::symlink_metadata(root.join("link_dir")).is_err());
+        assert!(external.join("precious.txt").exists());
+    }
+
+    #[test]
+    fn rename_entry_moves_files_and_dirs_and_prevents_conflicts_or_escapes() {
+        let outer = TempDir::new().unwrap();
+        let root = outer.path().join("workspace");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "export const a = 1\n").unwrap();
+        std::fs::write(root.join("src/existing.ts"), "export const b = 2\n").unwrap();
+
+        // Rename file inside same directory.
+        let renamed = rename_entry(&root, "src/a.ts", "src/renamed.ts").unwrap();
+        assert!(Path::new(&renamed.path).is_file());
+        assert!(!root.join("src/a.ts").exists());
+        assert!(root.join("src/renamed.ts").is_file());
+
+        // Reject overwriting an existing target.
+        assert!(matches!(
+            rename_entry(&root, "src/renamed.ts", "src/existing.ts"),
+            Err(HostError::Conflict { .. })
+        ));
+
+        // Move file into a new nested folder.
+        rename_entry(&root, "src/renamed.ts", "nested/dir/final.ts").unwrap();
+        assert!(root.join("nested/dir/final.ts").is_file());
+
+        // Reject moving a directory into itself.
+        assert!(rename_entry(&root, "nested", "nested/sub").is_err());
+
+        // Reject escaping root or renaming root itself.
+        assert!(rename_entry(&root, ".", "other").is_err());
+        assert!(rename_entry(&root, "src/existing.ts", "../escaped.ts").is_err());
+        assert!(!outer.path().join("escaped.ts").exists());
     }
 }

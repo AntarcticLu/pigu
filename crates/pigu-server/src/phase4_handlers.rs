@@ -377,11 +377,14 @@ struct ManagedShell {
     id: String,
     command: String,
     directory: String,
+    cwd: String,
     status: String,
     exit_code: Option<i32>,
-    created_at: i64,
+    metadata: Value,
+    started_at: i64,
     completed_at: Option<i64>,
     output: std::sync::Arc<RwLock<String>>,
+    truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -390,11 +393,13 @@ impl ManagedShell {
         json!({
             "id": self.id,
             "command": self.command,
+            "cwd": self.cwd,
             "directory": self.directory,
             "status": self.status,
             "exit": self.exit_code,
+            "metadata": self.metadata,
             "time": {
-                "created": self.created_at,
+                "started": self.started_at,
                 "completed": self.completed_at,
             },
         })
@@ -409,6 +414,23 @@ static BG_SHELLS: LazyLock<RwLock<BTreeMap<String, ManagedShell>>> =
 pub struct BackgroundShellCreateInput {
     /// Shell command to execute in the background.
     pub command: String,
+    /// Optional working directory override.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional timeout in milliseconds.
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    /// Optional caller metadata (e.g. `{ sessionID, partID }`).
+    #[serde(default)]
+    pub metadata: Option<Value>,
+}
+
+/// Query parameters for `GET /api/shell/{shell_id}/output`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ShellOutputQuery {
+    /// Byte offset cursor from previous poll.
+    #[serde(default)]
+    pub cursor: Option<usize>,
 }
 
 /// `GET /api/shell`: lists background shells scoped to the requested directory.
@@ -445,6 +467,17 @@ pub async fn shell_create(
             Some("command"),
         ));
     }
+    let cwd = input
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| dir.clone(), ToOwned::to_owned);
+    let metadata = match input.metadata {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    };
+    let timeout_ms = input.timeout.filter(|&ms| ms > 0);
     let id = format!("shl_{}", Uuid::new_v4().simple());
     let now = i64::try_from(
         SystemTime::now()
@@ -453,25 +486,36 @@ pub async fn shell_create(
     )
     .unwrap_or(i64::MAX);
     let output_buf = std::sync::Arc::new(RwLock::new(String::new()));
+    let truncated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel = tokio_util::sync::CancellationToken::new();
     let entry = ManagedShell {
         id: id.clone(),
         command: command.clone(),
         directory: dir.clone(),
+        cwd: cwd.clone(),
         status: "running".to_owned(),
         exit_code: None,
-        created_at: now,
+        metadata,
+        started_at: now,
         completed_at: None,
         output: std::sync::Arc::clone(&output_buf),
+        truncated: std::sync::Arc::clone(&truncated),
         cancel: cancel.clone(),
     };
     let wire = entry.to_json();
     if let Ok(mut guard) = BG_SHELLS.write() {
         guard.insert(id.clone(), entry);
     }
+    if let Some(engine) = state.engine() {
+        engine
+            .bus()
+            .publish(event_types::SHELL_CREATED, Some(&dir), wire.clone());
+    }
 
     let id_task = id.clone();
     let dir_task = dir.clone();
+    let cwd_task = cwd;
+    let state_task = state.clone();
     tokio::spawn(async move {
         let mut cmd = if cfg!(windows) {
             let mut c = tokio::process::Command::new("cmd.exe");
@@ -482,9 +526,11 @@ pub async fn shell_create(
         } else {
             let mut c = tokio::process::Command::new("/bin/sh");
             c.args(["-lc", &command]);
+            #[cfg(unix)]
+            c.process_group(0);
             c
         };
-        cmd.current_dir(&dir_task)
+        cmd.current_dir(&cwd_task)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -494,7 +540,9 @@ pub async fn shell_create(
                 let mut stdout_opt = child.stdout.take();
                 let mut stderr_opt = child.stderr.take();
                 let out_clone_1 = std::sync::Arc::clone(&output_buf);
+                let trunc_1 = std::sync::Arc::clone(&truncated);
                 let out_clone_2 = std::sync::Arc::clone(&output_buf);
+                let trunc_2 = std::sync::Arc::clone(&truncated);
                 let t1 = tokio::spawn(async move {
                     if let Some(mut reader) = stdout_opt.take() {
                         use tokio::io::AsyncReadExt;
@@ -503,10 +551,12 @@ pub async fn shell_create(
                             if n == 0 {
                                 break;
                             }
-                            if let Ok(mut dst) = out_clone_1.write()
-                                && dst.len() < 262_144
-                            {
-                                dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if let Ok(mut dst) = out_clone_1.write() {
+                                if dst.len() < 262_144 {
+                                    dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                } else {
+                                    trunc_1.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -519,25 +569,34 @@ pub async fn shell_create(
                             if n == 0 {
                                 break;
                             }
-                            if let Ok(mut dst) = out_clone_2.write()
-                                && dst.len() < 262_144
-                            {
-                                dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if let Ok(mut dst) = out_clone_2.write() {
+                                if dst.len() < 262_144 {
+                                    dst.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                } else {
+                                    trunc_2.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         }
                     }
                 });
+                let timeout_fut = async move {
+                    match timeout_ms {
+                        Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 let wait_res = tokio::select! {
                     () = cancel.cancelled() => {
                         let _ = child.kill().await;
-                        ("cancelled".to_owned(), None)
+                        ("killed".to_owned(), None)
+                    }
+                    () = timeout_fut => {
+                        let _ = child.kill().await;
+                        ("timeout".to_owned(), None)
                     }
                     res = child.wait() => match res {
-                        Ok(st) => {
-                            let code = st.code();
-                            (if st.success() { "completed" } else { "failed" }.to_owned(), code)
-                        }
-                        Err(_) => ("failed".to_owned(), None),
+                        Ok(st) => ("exited".to_owned(), st.code()),
+                        Err(_) => ("exited".to_owned(), Some(1)),
                     }
                 };
                 let _ = t1.await;
@@ -551,7 +610,7 @@ pub async fn shell_create(
                         format_args!("failed to spawn command: {err}\n"),
                     );
                 }
-                ("failed".to_owned(), None)
+                ("exited".to_owned(), Some(1))
             }
         };
         let done_at = i64::try_from(
@@ -560,12 +619,22 @@ pub async fn shell_create(
                 .map_or(0, |d| d.as_millis()),
         )
         .unwrap_or(i64::MAX);
-        if let Ok(mut guard) = BG_SHELLS.write()
+        let exited_wire = if let Ok(mut guard) = BG_SHELLS.write()
             && let Some(item) = guard.get_mut(&id_task)
         {
             item.status = status_str;
             item.exit_code = exit_code;
             item.completed_at = Some(done_at);
+            Some(item.to_json())
+        } else {
+            None
+        };
+        if let Some(payload) = exited_wire
+            && let Some(engine) = state_task.engine()
+        {
+            engine
+                .bus()
+                .publish(event_types::SHELL_EXITED, Some(&dir_task), payload);
         }
     });
 
@@ -592,29 +661,58 @@ pub async fn shell_get(
 pub async fn shell_output(
     State(state): State<PiguServerState>,
     AxumPath(shell_id): AxumPath<String>,
+    Query(query): Query<ShellOutputQuery>,
     headers: HeaderMap,
     uri: Uri,
 ) -> HandlerResult<impl IntoResponse> {
     let dir = resolve_dir(&state, &uri, &headers);
-    let output = BG_SHELLS
+    let (full_output, is_truncated) = BG_SHELLS
         .read()
         .ok()
         .and_then(|g| {
-            g.get(&shell_id)
-                .and_then(|s| s.output.read().ok().map(|o| o.clone()))
+            g.get(&shell_id).and_then(|s| {
+                s.output.read().ok().map(|o| {
+                    (
+                        o.clone(),
+                        s.truncated.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                })
+            })
         })
         .ok_or_else(|| ApiError::not_found(format!("Shell not found: {shell_id}")))?;
+    let total_size = full_output.len();
+    let req_cursor = query.cursor.unwrap_or(0).min(total_size);
+    let mut start = req_cursor;
+    while start < total_size && !full_output.is_char_boundary(start) {
+        start += 1;
+    }
+    let slice = &full_output[start..];
     Ok(Json(LocationResponse::new(
         dir,
-        json!({ "output": output }),
+        json!({
+            "output": slice,
+            "cursor": total_size,
+            "size": total_size,
+            "truncated": is_truncated,
+        }),
     )))
 }
 
 /// `DELETE /api/shell/{shell_id}`
-pub async fn shell_remove(AxumPath(shell_id): AxumPath<String>) -> HandlerResult<StatusCode> {
+pub async fn shell_remove(
+    State(state): State<PiguServerState>,
+    AxumPath(shell_id): AxumPath<String>,
+) -> HandlerResult<StatusCode> {
     let removed = BG_SHELLS.write().ok().and_then(|mut g| g.remove(&shell_id));
     if let Some(shell) = removed {
         shell.cancel.cancel();
+        if let Some(engine) = state.engine() {
+            engine.bus().publish(
+                event_types::SHELL_DELETED,
+                Some(&shell.directory),
+                json!({ "id": shell.id, "shellID": shell.id }),
+            );
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found(format!("Shell not found: {shell_id}")))
@@ -1948,7 +2046,7 @@ pub async fn session_diff(
     {
         return Ok(Json(json!({ "data": turn_diffs })));
     }
-    let session = engine.get_session(&session_id)?;
+    let session = engine.get_session(&session_id).await?;
     let dir = std::path::PathBuf::from(session.location.directory);
     let context = query.context;
     let diffs = tokio::task::spawn_blocking(move || {
@@ -2081,7 +2179,7 @@ pub async fn session_command(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let session = engine.get_session(&session_id)?;
+    let session = engine.get_session(&session_id).await?;
     let raw_name = payload.name.trim().trim_start_matches('/');
     let prompt_text = if matches!(cmd.as_str(), "init" | "review" | "plan" | "goal") {
         if engine.supports_native_slash_command(&session, &cmd) {
@@ -2176,7 +2274,7 @@ pub async fn session_skill(
     let engine = state
         .engine()
         .ok_or_else(|| ApiError::unavailable("pigu-core", "SessionEngine unavailable"))?;
-    let session = engine.get_session(&session_id)?;
+    let session = engine.get_session(&session_id).await?;
     let dir = std::path::PathBuf::from(&session.location.directory);
     let cfg = state.skill_config().clone();
     let needle = payload.name.trim().to_owned();
@@ -2261,7 +2359,7 @@ pub async fn session_move(
         ));
     }
     if let Some(engine) = state.engine() {
-        let _ = engine.move_session(&session_id, target)?;
+        let _ = engine.move_session(&session_id, target).await?;
     } else {
         let db = state
             .db()

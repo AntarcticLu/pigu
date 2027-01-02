@@ -1,10 +1,15 @@
-import { createMemo, For, Match, Show, Switch, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, For, Match, onCleanup, onMount, Show, Switch, type Accessor, type JSX } from "solid-js"
 import { Option, Schema } from "effect"
 import { useI18n } from "@opencode/ui/context/i18n"
 import { Collapsible } from "@opencode/ui/collapsible"
 import type { IconProps } from "@opencode/ui/icon"
 import { TextShimmer } from "@opencode/ui/text-shimmer"
 import { createDisclosure } from "./disclosure"
+import { createMarkdownImages } from "./markdown-image"
+import { createImagePreview } from "./image-preview"
+import { useMarkdown } from "../context/markdown"
+import { HtmlWidget } from "./html-widget"
+import type { ToolOutputHtml, ToolOutputImage } from "../message/current-tool-state"
 
 export type TriggerTitle = {
   title: string
@@ -255,12 +260,58 @@ function args(input: GenericToolInput | undefined) {
     .slice(0, 3)
 }
 
+export function ToolImageGallery(props: {
+  images: readonly ToolOutputImage[]
+  onContentRendered?: () => void
+}) {
+  const markdown = useMarkdown()
+  const previewImages = createImagePreview()
+  let root!: HTMLDivElement
+
+  createEffect(() => {
+    void props.images
+    if (!root) return
+    previewImages(root)
+    const images = createMarkdownImages(markdown?.readImage, markdown?.readMedia)
+    images.update(root)
+    onCleanup(() => images.dispose())
+  })
+
+  onMount(() => props.onContentRendered?.())
+
+  return (
+    <div ref={root} data-component="tool-image-gallery">
+      <For each={props.images}>
+        {(image, index) => (
+          <div data-slot="tool-image-card">
+            <img
+              src={image.kind === "url" ? image.src : undefined}
+              data-local-image={image.kind === "local" ? image.src : undefined}
+              data-media-image={image.kind === "media" ? image.src : undefined}
+              alt={image.name || `Image ${index() + 1}`}
+              onLoad={() => props.onContentRendered?.()}
+              onError={() => props.onContentRendered?.()}
+            />
+            <Show when={image.name}>
+              {(name) => <span data-slot="tool-image-caption">{name()}</span>}
+            </Show>
+          </div>
+        )}
+      </For>
+    </div>
+  )
+}
+
 export function GenericTool(props: {
   tool: string
   status?: string
   hideDetails?: boolean
   input?: GenericToolInput
   output?: string
+  images?: readonly ToolOutputImage[]
+  htmlOutputs?: readonly ToolOutputHtml[]
+  onSendPrompt?: (text: string) => void
+  onContentRendered?: () => void
   defaultOpen?: boolean
   open?: boolean
   onOpenChange?: (open: boolean) => void
@@ -268,12 +319,15 @@ export function GenericTool(props: {
 }) {
   const i18n = useI18n()
   const output = createMemo(() => props.output?.trim() ?? "")
+  const images = createMemo(() => props.images ?? [])
+  const htmlOutputs = createMemo(() => props.htmlOutputs ?? [])
+  const hasAnyContent = createMemo(() => output().length > 0 || images().length > 0 || htmlOutputs().length > 0)
 
   return (
     <BasicTool
       icon="mcp"
       status={props.status}
-      hasContent={output().length > 0}
+      hasContent={hasAnyContent()}
       defaultOpen={props.defaultOpen}
       open={props.open}
       onOpenChange={props.onOpenChange}
@@ -285,6 +339,23 @@ export function GenericTool(props: {
       }}
       hideDetails={props.hideDetails}
     >
+      <Show when={images().length > 0}>
+        <ToolImageGallery images={images()} onContentRendered={props.onContentRendered} />
+      </Show>
+      <Show when={htmlOutputs().length > 0}>
+        <For each={htmlOutputs()}>
+          {(widget) => (
+            <HtmlWidget
+              code={widget.html}
+              language={widget.format}
+              title={widget.title}
+              defaultMode="preview"
+              onSendPrompt={props.onSendPrompt}
+              onSizeChange={props.onContentRendered}
+            />
+          )}
+        </For>
+      </Show>
       <Show when={output()}>
         {(text) => (
           <div

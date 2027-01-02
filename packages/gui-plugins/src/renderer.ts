@@ -35,8 +35,6 @@ import subagent from "./subagent"
 import subagentRenderer from "./subagent/renderer"
 import swarm from "./swarm"
 import swarmRenderer from "./swarm/renderer"
-import vscode from "./vscode"
-import vscodeRenderer from "./vscode/renderer"
 
 // The window renders once every built-in is active, so the small renderer entries load with the app, like the
 // features they replaced. Heavy UI stays behind `lazy()` inside them.
@@ -63,5 +61,4 @@ export const builtins = compose({
   sandbox: { ...sandbox, windowEntry: eager(sandboxRenderer) },
   subagent: { ...subagent, windowEntry: eager(subagentRenderer) },
   swarm: { ...swarm, windowEntry: eager(swarmRenderer) },
-  vscode: { ...vscode, windowEntry: eager(vscodeRenderer) },
 })

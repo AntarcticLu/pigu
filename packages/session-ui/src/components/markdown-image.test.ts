@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { localImagePath, localLinkPath } from "./markdown-image"
+import { localImagePath, localLinkPath, mediaImageUri } from "./markdown-image"
 
 test.each([
   ["./out/report.html", "./out/report.html"],
@@ -57,4 +57,11 @@ test.each([
   "",
 ])("does not read non-local or invalid source %s", (source) => {
   expect(localImagePath(source)).toBeUndefined()
+})
+
+test("recognizes content-addressed media:<sha256> image URIs", () => {
+  const hash = "A".repeat(64)
+  expect(mediaImageUri(`media:${hash}`)).toBe(`media:${"a".repeat(64)}`)
+  expect(mediaImageUri("media:short")).toBeUndefined()
+  expect(mediaImageUri("https://example.com/a.png")).toBeUndefined()
 })

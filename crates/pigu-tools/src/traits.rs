@@ -1,6 +1,8 @@
 //! Core `Tool` trait, execution context, permission/form callback hooks, and session todo store.
 
-use std::collections::BTreeMap;
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -16,6 +18,70 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ToolError, ToolResult};
 
+/// Type-safe zero-copy container for host-supplied per-turn context objects
+/// (for example caller identity, tenant/org scope, or runtime mode) forwarded to tools
+/// and context injectors without coupling the kernel to host domain types.
+#[derive(Default)]
+pub struct ToolExtensions {
+    map: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
+
+impl ToolExtensions {
+    /// Creates an empty [`ToolExtensions`] map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a typed value, returning the previous value of the same type if present.
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
+        self.map
+            .insert(TypeId::of::<T>(), Box::new(value))
+            .and_then(|prev| prev.downcast::<T>().ok().map(|b| *b))
+    }
+
+    /// Builder-style insertion for chaining extensions ergonomically.
+    #[must_use]
+    pub fn with<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        let _ = self.insert(value);
+        self
+    }
+
+    /// Returns a shared reference to the stored value of type `T`, if present.
+    #[must_use]
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|boxed| boxed.downcast_ref::<T>())
+    }
+
+    /// Returns `true` if a value of type `T` is present.
+    #[must_use]
+    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+        self.map.contains_key(&TypeId::of::<T>())
+    }
+
+    /// Returns the number of stored extension entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Returns `true` when no extension entries are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl fmt::Debug for ToolExtensions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolExtensions")
+            .field("len", &self.map.len())
+            .finish()
+    }
+}
+
 /// Outcome returned by one tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -23,6 +89,10 @@ pub struct ToolOutput {
     pub content: Vec<ToolOutputContent>,
     /// Optional structured UI metadata.
     pub metadata: Option<Value>,
+    /// When `true`, instructs the session engine to persist this tool result, end the current turn
+    /// immediately without calling the LLM again, and release the turn lock (stateless
+    /// human-in-the-loop suspension such as dry-run confirmation cards).
+    pub suspend_turn: bool,
 }
 
 impl ToolOutput {
@@ -32,6 +102,7 @@ impl ToolOutput {
         Self {
             content: vec![ToolOutputContent::Text { text: text.into() }],
             metadata: None,
+            suspend_turn: false,
         }
     }
 
@@ -41,7 +112,15 @@ impl ToolOutput {
         Self {
             content: vec![ToolOutputContent::Text { text: text.into() }],
             metadata: Some(metadata),
+            suspend_turn: false,
         }
+    }
+
+    /// Marks whether this tool result should suspend the turn immediately after settling.
+    #[must_use]
+    pub const fn with_suspend_turn(mut self, suspend_turn: bool) -> Self {
+        self.suspend_turn = suspend_turn;
+        self
     }
 
     /// Concatenates all text content blocks for feeding back into LLM tool-result messages.
@@ -170,11 +249,23 @@ pub struct ToolContext {
     pub permission_checker: Option<Arc<dyn PermissionChecker>>,
     /// Optional interactive form prompter hook.
     pub form_prompter: Option<Arc<dyn FormPrompter>>,
+    /// Session-level metadata (`SessionInfo.metadata`), when available.
+    pub session_metadata: Option<Value>,
+    /// Turn-level metadata (`SessionPromptInput.metadata`), when available.
+    pub turn_metadata: Option<Value>,
+    /// Type-safe host extensions attached to this turn (zero-copy shared via `Arc`).
+    pub extensions: Arc<ToolExtensions>,
     /// Cancellation token for aborting long-running tools.
     pub cancel: CancellationToken,
 }
 
 impl ToolContext {
+    /// Looks up a strongly-typed host extension value attached to this turn.
+    #[must_use]
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.extensions.get::<T>()
+    }
+
     /// Checks permission if a [`PermissionChecker`] is installed on this context.
     pub async fn require_permission(
         &self,
@@ -250,4 +341,40 @@ pub fn opt_str<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
         .get(field)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_extensions_stores_and_retrieves_multiple_types_safely() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct UserId(u64);
+        #[derive(Debug, PartialEq, Eq)]
+        struct Tenant(&'static str);
+
+        let mut ext = ToolExtensions::new().with(UserId(42)).with(Tenant("bfgd"));
+        assert_eq!(ext.len(), 2);
+        assert!(!ext.is_empty());
+        assert!(ext.contains::<UserId>());
+        assert_eq!(ext.get::<UserId>(), Some(&UserId(42)));
+        assert_eq!(ext.get::<Tenant>(), Some(&Tenant("bfgd")));
+        assert_eq!(ext.get::<String>(), None);
+
+        let prev = ext.insert(UserId(99));
+        assert_eq!(prev, Some(UserId(42)));
+        assert_eq!(ext.get::<UserId>(), Some(&UserId(99)));
+        assert!(format!("{ext:?}").contains("ToolExtensions"));
+    }
+
+    #[test]
+    fn tool_output_suspend_turn_defaults_false_and_toggles() {
+        let normal = ToolOutput::text("hi");
+        assert!(!normal.suspend_turn);
+        let suspended = ToolOutput::text_with_meta("confirm", serde_json::json!({"ok": true}))
+            .with_suspend_turn(true);
+        assert!(suspended.suspend_turn);
+    }
 }

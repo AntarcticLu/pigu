@@ -12,17 +12,47 @@ use anyhow::Result;
 use pigu_core::{SessionEngine, SessionEngineConfig};
 use pigu_db::{OpenOptions, PiguDb, PiguPaths, SessionListFilter};
 use pigu_providers::ProviderRegistry;
+use pigu_pty::fs::{
+    list_directory, resolve_confined_file, resolve_location_root, write_file as fs_write_file,
+};
+use pigu_pty::git::{DiffOptions, vcs_branches, vcs_diff, vcs_status};
+use pigu_pty::skill::{SkillDiscoveryConfig, discover_skills};
+use pigu_schema::fs::FsFindInput;
+use pigu_schema::mcp::McpServerConfig;
+use pigu_schema::memory::{
+    MemoryRemoveInput, MemorySnapshotInput, MemoryToggleInput, MemoryUpsertInput,
+};
 use pigu_schema::permission::PermissionReplyDecision;
 use pigu_schema::provider::ModelRef;
-use pigu_schema::sdk::{AgentUpsertInput, SdkToolCallReply, SdkToolSpec};
+use pigu_schema::sdk::{AgentUpsertInput, SdkProviderConfigInput, SdkToolCallReply, SdkToolSpec};
 use pigu_schema::session::{
-    SessionCompactInput, SessionCreateInput, SessionPromptInput, SessionUpdateInput,
+    SessionCompactInput, SessionCreateInput, SessionPromptInput, SessionRevertStageInput,
+    SessionUpdateInput, ToolProfile,
 };
+use pigu_schema::vcs::VcsMode;
 use pigu_swarm::{RemoteServerRegistry, SubagentManager, SwarmManager};
-use pigu_tools::McpManager;
+use pigu_tools::{McpManager, TodoStore, ToolContext};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Launch parameters for `pigu rpc`.
+pub(crate) struct RpcLaunchArgs {
+    pub dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+    pub auto_approve: bool,
+    pub tool_profile: ToolProfile,
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RpcPaths {
+    pub workspace: PathBuf,
+    pub config_dir: PathBuf,
+    pub home_dir: PathBuf,
+}
 
 #[derive(Debug, Clone, Default)]
 struct EventSubscription {
@@ -32,18 +62,17 @@ struct EventSubscription {
 }
 
 /// Starts the stdio JSON-RPC server against resolved workspace/data paths.
-pub(crate) async fn run_rpc(
-    dir: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
-    auto_approve: bool,
-) -> Result<()> {
+pub(crate) async fn run_rpc(args: RpcLaunchArgs) -> Result<()> {
     let mut paths = PiguPaths::resolve();
-    if let Some(custom_data) = data_dir {
+    if let Some(custom_data) = args.data_dir {
         paths.data_dir.clone_from(&custom_data);
         paths.db_path = custom_data.join("pigu.db");
         paths.legacy_db_path = None;
     }
-    let workspace = match dir {
+    if let Some(custom_config) = args.config_dir {
+        paths.config_dir = custom_config;
+    }
+    let workspace = match args.dir {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
@@ -59,18 +88,22 @@ pub(crate) async fn run_rpc(
             home_dir: paths.home_dir.clone(),
             config_dir: paths.config_dir.clone(),
             memory_data_dir: paths.data_dir.clone(),
-            auto_approve_permissions: auto_approve,
+            auto_approve_permissions: args.auto_approve,
+            ..SessionEngineConfig::default()
         },
         db,
         providers,
         McpManager::new(),
     );
+    engine.set_default_tool_profile(args.tool_profile);
+    engine.set_default_namespace(args.namespace.as_deref());
+
     let remotes = RemoteServerRegistry::new();
     let subagents = SubagentManager::new(
         engine.clone(),
         remotes.clone(),
-        paths.config_dir,
-        paths.home_dir,
+        paths.config_dir.clone(),
+        paths.home_dir.clone(),
     );
     let swarms = SwarmManager::new(engine.clone(), remotes, paths.data_dir);
     for tool in subagents.tools() {
@@ -80,15 +113,20 @@ pub(crate) async fn run_rpc(
         engine.tools().register_tool(tool);
     }
 
+    let rpc_paths = RpcPaths {
+        workspace,
+        config_dir: paths.config_dir,
+        home_dir: paths.home_dir,
+    };
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    serve_rpc_io(engine, workspace, stdin, stdout).await
+    serve_rpc_io(engine, rpc_paths, stdin, stdout).await
 }
 
 /// Drives the full-duplex JSON-RPC 2.0 loop over arbitrary async reader/writer streams.
 pub(crate) async fn serve_rpc_io<R, W>(
     engine: SessionEngine,
-    workspace: PathBuf,
+    rpc_paths: RpcPaths,
     mut reader: R,
     mut writer: W,
 ) -> Result<()>
@@ -203,11 +241,11 @@ where
         }
 
         let eng = engine.clone();
-        let ws = workspace.clone();
+        let paths_clone = rpc_paths.clone();
         let sub = Arc::clone(&sub_state);
         let tx = out_tx.clone();
         tokio::spawn(async move {
-            let outcome = dispatch_rpc(&eng, &ws, &sub, &method, params).await;
+            let outcome = dispatch_rpc(&eng, &paths_clone, &sub, &method, params).await;
             if let Some(req_id) = id {
                 let frame = match outcome {
                     Ok(val) => rpc_result(&req_id, &val),
@@ -227,26 +265,91 @@ where
 
 async fn dispatch_rpc(
     engine: &SessionEngine,
-    workspace: &Path,
+    rpc_paths: &RpcPaths,
     sub_state: &Arc<RwLock<EventSubscription>>,
     method: &str,
     params: Value,
 ) -> std::result::Result<Value, (i32, String)> {
+    let workspace: &Path = &rpc_paths.workspace;
     match method {
         "initialize" => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "directory": workspace.display().to_string(),
             "defaultModel": engine.providers().default_model(),
+            "toolProfile": engine.default_tool_profile().as_str(),
+            "namespace": engine.default_namespace(),
             "capabilities": {
                 "streamingEvents": true,
                 "customAgents": true,
                 "callbackTools": true,
                 "permissions": true,
                 "forms": true,
+                "providers": true,
+                "config": true,
+                "memory": true,
+                "skills": true,
+                "mcp": true,
+                "websearch": true,
+                "fs": engine.default_tool_profile() == ToolProfile::Full,
+                "vcs": engine.default_tool_profile() == ToolProfile::Full,
+                "responseFormat": true,
+                "namespaces": true,
             }
         })),
         "ping" => Ok(json!({ "ok": true })),
         "provider.list" => Ok(json!({ "providers": engine.providers().list_providers() })),
+        "provider.configure" => {
+            let input: SdkProviderConfigInput = serde_json::from_value(params)
+                .map_err(|e| (-32_602, format!("Invalid provider config: {e}")))?;
+            let info = engine
+                .providers()
+                .configure_cloud_provider(&input, &rpc_paths.config_dir)
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "provider": info }))
+        }
+        "provider.remove" => {
+            let id = req_str(&params, "id")?;
+            let removed = engine.providers().remove_provider(id);
+            Ok(json!({ "removed": removed }))
+        }
+        "config.get" => {
+            let cfg_path = rpc_paths.config_dir.join("pigu.json");
+            let doc = std::fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or_else(|| json!({}));
+            Ok(json!({ "path": cfg_path.display().to_string(), "config": doc }))
+        }
+        "config.update" => {
+            let patch = params.get("patch").cloned().unwrap_or(params);
+            let Some(updates) = patch.as_object() else {
+                return Err((-32_602, "Config patch must be a JSON object".to_owned()));
+            };
+            let cfg_path = rpc_paths.config_dir.join("pigu.json");
+            let mut doc = std::fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if let Some(target) = doc.as_object_mut() {
+                for (k, v) in updates {
+                    if v.is_null() {
+                        target.remove(k);
+                    } else {
+                        target.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            std::fs::create_dir_all(&rpc_paths.config_dir).map_err(|e| (-32_000, e.to_string()))?;
+            let serialized =
+                serde_json::to_string_pretty(&doc).map_err(|e| (-32_000, e.to_string()))?;
+            std::fs::write(&cfg_path, format!("{serialized}\n"))
+                .map_err(|e| (-32_000, e.to_string()))?;
+            engine
+                .providers()
+                .reload(&rpc_paths.home_dir, &rpc_paths.config_dir);
+            Ok(json!({ "ok": true, "config": doc }))
+        }
         "model.list" => {
             let types: Option<Vec<String>> =
                 params.get("types").and_then(Value::as_array).map(|arr| {
@@ -327,12 +430,16 @@ async fn dispatch_rpc(
                 .map_err(|e| (-32_602, format!("Invalid session create input: {e}")))?;
             let session = engine
                 .create_session(&input)
+                .await
                 .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "session": session }))
         }
         "session.get" => {
             let sid = req_str(&params, "sessionID")?;
-            let session = engine.get_session(sid).map_err(|e| map_core_err(&e))?;
+            let session = engine
+                .get_session(sid)
+                .await
+                .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "session": session }))
         }
         "session.list" => {
@@ -351,14 +458,18 @@ async fn dispatch_rpc(
                 .get("search")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let include_archived = params
-                .get("archived")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let archived = params.get("archived").and_then(Value::as_bool);
             let directory = params
                 .get("directory")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let namespace = params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| engine.default_namespace());
             let ascending = params
                 .get("order")
                 .and_then(Value::as_str)
@@ -366,6 +477,7 @@ async fn dispatch_rpc(
             let (sessions, has_more) = engine
                 .list_sessions(&SessionListFilter {
                     project_id: None,
+                    namespace,
                     parent_id: None,
                     directory,
                     roots_only: params
@@ -373,11 +485,12 @@ async fn dispatch_rpc(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     search,
-                    include_archived,
+                    archived,
                     ascending,
                     limit,
                     offset,
                 })
+                .await
                 .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "sessions": sessions, "hasMore": has_more }))
         }
@@ -387,6 +500,7 @@ async fn dispatch_rpc(
                 .map_err(|e| (-32_602, format!("Invalid session update input: {e}")))?;
             let session = engine
                 .update_session(&sid, &patch)
+                .await
                 .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "session": session }))
         }
@@ -412,9 +526,9 @@ async fn dispatch_rpc(
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(0);
             let (messages, has_more) = engine
-                .db()
                 .list_messages(sid, limit, offset, false)
-                .map_err(|e| (-32_000, e.to_string()))?;
+                .await
+                .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "messages": messages, "hasMore": has_more }))
         }
         "session.prompt" => {
@@ -452,6 +566,7 @@ async fn dispatch_rpc(
             let agent = req_str(&params, "agent")?;
             engine
                 .switch_agent(sid, agent)
+                .await
                 .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "ok": true }))
         }
@@ -465,6 +580,7 @@ async fn dispatch_rpc(
                 .map_err(|e| (-32_602, format!("Invalid `model`: {e}")))?;
             engine
                 .switch_model(sid, &model)
+                .await
                 .map_err(|e| map_core_err(&e))?;
             Ok(json!({ "ok": true }))
         }
@@ -478,6 +594,326 @@ async fn dispatch_rpc(
                 .map_err(|e| map_core_err(&e))?
                 .unwrap_or_default();
             Ok(json!({ "files": files }))
+        }
+        "session.fork" => {
+            let sid = req_str(&params, "sessionID")?;
+            let before = params.get("before").and_then(Value::as_str);
+            let forked = engine
+                .fork_session(sid, before)
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "session": forked }))
+        }
+        "session.revert_stage" => {
+            let sid = req_str(&params, "sessionID")?.to_owned();
+            let message_id = req_str(&params, "messageID")?.to_owned();
+            let files = params.get("files").and_then(Value::as_bool);
+            let revert = engine
+                .revert_stage(&sid, SessionRevertStageInput { message_id, files })
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "revert": revert }))
+        }
+        "session.revert_clear" => {
+            let sid = req_str(&params, "sessionID")?;
+            engine
+                .revert_clear(sid)
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "ok": true }))
+        }
+        "session.revert_commit" => {
+            let sid = req_str(&params, "sessionID")?;
+            engine
+                .revert_commit(sid)
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "ok": true }))
+        }
+        "session.generate" => {
+            let sid = req_str(&params, "sessionID")?;
+            let prompt = req_str(&params, "prompt")?;
+            let system = params.get("system").and_then(Value::as_str);
+            let text = engine
+                .generate_transient(sid, prompt, system, None, CancellationToken::new())
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "text": text }))
+        }
+        "session.move" => {
+            let sid = req_str(&params, "sessionID")?;
+            let directory = req_str(&params, "directory")?;
+            let moved = engine
+                .move_session(sid, directory)
+                .await
+                .map_err(|e| map_core_err(&e))?;
+            Ok(json!({ "session": moved }))
+        }
+        "memory.snapshot" => {
+            let input: MemorySnapshotInput = serde_json::from_value(params).unwrap_or_default();
+            let ns = input
+                .namespace
+                .clone()
+                .or_else(|| engine.default_namespace());
+            let store = engine.memory().resolve_store(ns.as_deref());
+            let loc_dir = workspace.display().to_string();
+            let snap = tokio::task::spawn_blocking(move || store.snapshot(&loc_dir, &input))
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?
+                .map_err(|e| (-32_000, e.to_string()))?;
+            serde_json::to_value(&snap).map_err(|e| (-32_000, e.to_string()))
+        }
+        "memory.upsert" => {
+            let input: MemoryUpsertInput = serde_json::from_value(params)
+                .map_err(|e| (-32_602, format!("Invalid memory upsert input: {e}")))?;
+            let ns = input
+                .namespace
+                .clone()
+                .or_else(|| engine.default_namespace());
+            let store = engine.memory().resolve_store(ns.as_deref());
+            let loc_dir = workspace.display().to_string();
+            let item = tokio::task::spawn_blocking(move || store.upsert(&loc_dir, &input))
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?
+                .map_err(|e| (-32_000, e.to_string()))?;
+            serde_json::to_value(&item).map_err(|e| (-32_000, e.to_string()))
+        }
+        "memory.toggle" => {
+            let input: MemoryToggleInput = serde_json::from_value(params)
+                .map_err(|e| (-32_602, format!("Invalid memory toggle input: {e}")))?;
+            let ns = input
+                .namespace
+                .clone()
+                .or_else(|| engine.default_namespace());
+            let store = engine.memory().resolve_store(ns.as_deref());
+            let item = tokio::task::spawn_blocking(move || store.toggle(&input))
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?
+                .map_err(|e| (-32_000, e.to_string()))?;
+            serde_json::to_value(&item).map_err(|e| (-32_000, e.to_string()))
+        }
+        "memory.remove" => {
+            let input: MemoryRemoveInput = serde_json::from_value(params)
+                .map_err(|e| (-32_602, format!("Invalid memory remove input: {e}")))?;
+            let ns = input
+                .namespace
+                .clone()
+                .or_else(|| engine.default_namespace());
+            let store = engine.memory().resolve_store(ns.as_deref());
+            let removed = tokio::task::spawn_blocking(move || store.remove(&input.id))
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "removed": removed }))
+        }
+        "skill.list" => {
+            let target_dir = params
+                .get("directory")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| workspace.to_path_buf(), PathBuf::from);
+            let cfg = SkillDiscoveryConfig {
+                home_dir: rpc_paths.home_dir.clone(),
+                config_dir: rpc_paths.config_dir.clone(),
+            };
+            let skills = tokio::task::spawn_blocking(move || discover_skills(&target_dir, &cfg))
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "skills": skills }))
+        }
+        "mcp.list" => {
+            let servers = engine.mcp().list_servers().await;
+            Ok(json!({ "servers": servers }))
+        }
+        "mcp.add" => {
+            let name = req_str(&params, "name")?.to_owned();
+            let config_val = params
+                .get("config")
+                .cloned()
+                .ok_or_else(|| (-32_602, "Missing `config`".to_owned()))?;
+            let cfg: McpServerConfig = serde_json::from_value(config_val)
+                .map_err(|e| (-32_602, format!("Invalid MCP config: {e}")))?;
+            engine
+                .mcp()
+                .add_server(name.clone(), cfg)
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "ok": true, "name": name }))
+        }
+        "mcp.remove" => {
+            let name = req_str(&params, "name")?;
+            engine
+                .mcp()
+                .remove_server(name)
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "mcp.connect" => {
+            let name = req_str(&params, "name")?;
+            engine
+                .mcp()
+                .connect(name)
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "mcp.disconnect" => {
+            let name = req_str(&params, "name")?;
+            engine
+                .mcp()
+                .disconnect(name)
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "mcp.resources" => {
+            let resources = engine.mcp().resource_catalog().await;
+            let templates = engine.mcp().resource_template_catalog().await;
+            Ok(json!({ "resources": resources, "templates": templates }))
+        }
+        "websearch.providers" => Ok(json!({
+            "providers": [{
+                "id": "duckduckgo",
+                "name": "DuckDuckGo",
+                "available": true,
+            }]
+        })),
+        "websearch.search" => {
+            let query = req_str(&params, "query")?.to_owned();
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(8);
+            let ctx = ToolContext {
+                session_id: "rpc_websearch".to_owned(),
+                project_id: "rpc".to_owned(),
+                cwd: workspace.to_path_buf(),
+                is_top_level_session: true,
+                home_dir: rpc_paths.home_dir.clone(),
+                memory: engine.memory().clone(),
+                skill_config: SkillDiscoveryConfig {
+                    home_dir: rpc_paths.home_dir.clone(),
+                    config_dir: rpc_paths.config_dir.clone(),
+                },
+                todos: TodoStore::new(),
+                http_client: engine.providers().http_client().clone(),
+                permission_checker: None,
+                form_prompter: None,
+                session_metadata: None,
+                turn_metadata: None,
+                extensions: Arc::new(pigu_tools::ToolExtensions::new()),
+                cancel: CancellationToken::new(),
+            };
+            let out = engine
+                .tools()
+                .execute(
+                    "websearch",
+                    json!({ "query": query, "numResults": limit }),
+                    &ctx,
+                )
+                .await
+                .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({
+                "text": out.as_combined_text(),
+                "metadata": out.metadata,
+            }))
+        }
+        "fs.list" => {
+            require_full_tool_profile(engine)?;
+            let sub = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let ws = workspace.to_path_buf();
+            let entries = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                list_directory(&ws, sub.as_deref())
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "entries": entries }))
+        }
+        "fs.find" => {
+            require_full_tool_profile(engine)?;
+            let input: FsFindInput = serde_json::from_value(params)
+                .map_err(|e| (-32_602, format!("Invalid fs.find input: {e}")))?;
+            let ws = workspace.to_path_buf();
+            let entries = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                pigu_pty::fs::find_entries(&ws, &input)
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "entries": entries }))
+        }
+        "fs.read" => {
+            require_full_tool_profile(engine)?;
+            let rel = req_str(&params, "path")?.to_owned();
+            let ws = workspace.to_path_buf();
+            let content = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                let resolved = resolve_confined_file(&ws, &rel)?;
+                std::fs::read_to_string(&resolved.real_path).map_err(pigu_pty::HostError::Io)
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "content": content }))
+        }
+        "fs.write" => {
+            require_full_tool_profile(engine)?;
+            let rel = req_str(&params, "path")?.to_owned();
+            let content = params
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32_602, "Missing `content` string".to_owned()))?
+                .to_owned();
+            let ws = workspace.to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                fs_write_file(&ws, &rel, content.as_bytes())
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            serde_json::to_value(&res).map_err(|e| (-32_000, e.to_string()))
+        }
+        "vcs.status" => {
+            require_full_tool_profile(engine)?;
+            let ws = workspace.to_path_buf();
+            let status = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                vcs_status(&ws)
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "files": status }))
+        }
+        "vcs.branches" => {
+            require_full_tool_profile(engine)?;
+            let ws = workspace.to_path_buf();
+            let branches = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                vcs_branches(&ws, None, None)
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "branches": branches }))
+        }
+        "vcs.diff" => {
+            require_full_tool_profile(engine)?;
+            let ws = workspace.to_path_buf();
+            let diffs = tokio::task::spawn_blocking(move || {
+                resolve_location_root(&ws)?;
+                vcs_diff(&ws, VcsMode::Working, &DiffOptions::default())
+            })
+            .await
+            .map_err(|e| (-32_000, e.to_string()))?
+            .map_err(|e| (-32_000, e.to_string()))?;
+            Ok(json!({ "files": diffs }))
         }
         "permission.list" => {
             let list = match params.get("sessionID").and_then(Value::as_str) {
@@ -566,6 +1002,19 @@ async fn dispatch_rpc(
     }
 }
 
+fn require_full_tool_profile(engine: &SessionEngine) -> std::result::Result<(), (i32, String)> {
+    if engine.default_tool_profile() != ToolProfile::Full {
+        return Err((
+            -32_003,
+            format!(
+                "Host filesystem/VCS RPC methods are disabled under toolProfile `{}`",
+                engine.default_tool_profile().as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn req_str<'a>(params: &'a Value, field: &str) -> std::result::Result<&'a str, (i32, String)> {
     params
         .get(field)
@@ -633,6 +1082,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             ProviderRegistry::empty(),
@@ -641,9 +1091,14 @@ mod tests {
 
         let (mut client_in, server_in) = duplex(16 * 1024);
         let (server_out, client_out) = duplex(16 * 1024);
+        let rpc_paths = RpcPaths {
+            workspace,
+            config_dir: dir.path().join("config"),
+            home_dir: dir.path().join("home"),
+        };
         let server_task = tokio::spawn(serve_rpc_io(
             engine,
-            workspace,
+            rpc_paths,
             BufReader::new(server_in),
             server_out,
         ));

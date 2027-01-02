@@ -40,6 +40,15 @@ jobs:
             (cd "$ROOT_DIR/packages/desktop-tauri" && bun run pack:macos -- --target "$rust_triple")
             GZIP=-9 tar -czf "$ROOT_DIR/pigu-${target}.tar.gz" -C "$ROOT_DIR/dist/desktop-tauri/${target}" .
             ls -lh "$ROOT_DIR/pigu-${target}.tar.gz"
+
+            # Standalone pure-Rust CLI archive (< 6 MB) for TS / Python / Java SDK auto-bootstrap
+            cli_stage="$ROOT_DIR/dist/cli-stage/${target}"
+            rm -rf "$cli_stage"
+            mkdir -p "$cli_stage/bin"
+            cp "$ROOT_DIR/dist/desktop-tauri/${target}/Pigu.app/Contents/Resources/pigu" "$cli_stage/bin/pigu"
+            chmod 755 "$cli_stage/bin/pigu"
+            GZIP=-9 tar -czf "$ROOT_DIR/pigu-cli-${target}.tar.gz" -C "$cli_stage" .
+            ls -lh "$ROOT_DIR/pigu-cli-${target}.tar.gz"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -49,6 +58,14 @@ jobs:
         with:
           name: pigu-darwin-x64
           path: pigu-darwin-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigu-cli-darwin-arm64
+          path: pigu-cli-darwin-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigu-cli-darwin-x64
+          path: pigu-cli-darwin-x64.tar.gz
 
   build-linux:
     name: Build Linux Pure-Rust CLI (${{ matrix.target }})
@@ -74,11 +91,16 @@ jobs:
           chmod 755 release-stage/bin/pigu
           ln -sf pigu release-stage/bin/opencode
           GZIP=-9 tar -czf pigu-${{ matrix.target }}.tar.gz -C release-stage .
-          ls -lh pigu-${{ matrix.target }}.tar.gz
+          cp pigu-${{ matrix.target }}.tar.gz pigu-cli-${{ matrix.target }}.tar.gz
+          ls -lh pigu-${{ matrix.target }}.tar.gz pigu-cli-${{ matrix.target }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: pigu-${{ matrix.target }}
           path: pigu-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigu-cli-${{ matrix.target }}
+          path: pigu-cli-${{ matrix.target }}.tar.gz
 
   build-windows:
     name: Build Windows Pure Rust (windows-x64.zip)
@@ -113,30 +135,174 @@ jobs:
             Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
           }
           Get-Item $zipPath | Select-Object Name, Length
+
+          # Standalone pure-Rust CLI ZIP (< 6 MB) for TS / Python / Java SDK auto-bootstrap
+          $cliStage = Join-Path $PWD "dist/cli-stage/windows-x64"
+          $cliBinDir = Join-Path $cliStage "bin"
+          if (Test-Path $cliStage) { Remove-Item -Recurse -Force $cliStage }
+          New-Item -ItemType Directory -Force -Path $cliBinDir | Out-Null
+          Copy-Item (Join-Path $stageDir "resources/pigu.exe") (Join-Path $cliBinDir "pigu.exe")
+          $cliZipPath = Join-Path $PWD "pigu-cli-windows-x64.zip"
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location $cliStage
+            try {
+              7z a -tzip -mx=9 $cliZipPath *
+              if ($LASTEXITCODE -ne 0) { throw "7z exited with code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          } else {
+            Compress-Archive -Path "$cliStage/*" -DestinationPath $cliZipPath -Force
+          }
+          Get-Item $cliZipPath | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: pigu-windows-x64
           path: pigu-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigu-cli-windows-x64
+          path: pigu-cli-windows-x64.zip
 
-  publish-release:
-    name: Publish Clean GitHub Release
-    needs: [build-macos, build-linux, build-windows]
+  build-android:
+    name: Build Android Pure Rust APK (arm64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Setup Android SDK 36 & NDK 27
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+      - name: Install frontend dependencies
+        run: bun install
+      - name: Build Android ARM64 Release APK
+        run: |
+          set -euo pipefail
+          chmod +x packages/desktop-tauri/src-tauri/gen/android/gradlew
+          (cd packages/desktop-tauri && bun run build:web)
+          (cd packages/desktop-tauri && bunx tauri android build --apk --target aarch64 --features release-compress --ci --config '{"build":{"beforeBuildCommand":""}}')
+      - name: Align & Sign Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_SRC=$(find packages/desktop-tauri/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: No APK produced under build/outputs/apk"
+            find packages/desktop-tauri/src-tauri/gen/android/app/build/outputs -maxdepth 4 || true
+            exit 1
+          fi
+          echo "Found APK: $APK_SRC"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/pigu-release.jks"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; generating release signing keystore"
+            KS_PASS="pigu-release-store"
+            KEY_ALIAS="pigu"
+            KEY_PASS="pigu-release-key"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$KS_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Pigu, OU=Desktop, O=Pigu, L=Unknown, ST=Unknown, C=US"
+          fi
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$APK_SRC" "$RUNNER_TEMP/pigu-aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$PWD/pigu-android-arm64.apk" \
+            "$RUNNER_TEMP/pigu-aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$PWD/pigu-android-arm64.apk"
+          ls -lh "$PWD/pigu-android-arm64.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigu-android-arm64
+          path: pigu-android-arm64.apk
+
+  publish-release:
+    name: Publish Clean GitHub Release
+    needs: [build-macos, build-linux, build-windows, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
       - uses: actions/download-artifact@v4
         with:
           pattern: pigu-*
           path: release-raw
-      - name: Recreate GitHub Release with fresh assets
+      - name: Package Zero-Dependency SDKs (TS / Python / Java) & Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          mkdir -p release-assets
+          set -euo pipefail
+          VER="${RAW_TAG#v}"
+          mkdir -p release-assets "$RUNNER_TEMP/ts-sdk"
           cp -f release-raw/*/* release-assets/
           cp -f install release-assets/install.sh
+
+          # TypeScript SDK tarball (@pigu/sdk)
+          (cd packages/pigu-sdk && npm pack --pack-destination "$RUNNER_TEMP/ts-sdk")
+          cp -f "$RUNNER_TEMP/ts-sdk"/*.tgz "release-assets/pigu-sdk-ts-${VER}.tgz"
+
+          # Python SDK source distribution (zero dependencies)
+          py_stage="$RUNNER_TEMP/pigu-sdk-python-${VER}"
+          rm -rf "$py_stage"
+          mkdir -p "$py_stage"
+          cp sdks/python/pyproject.toml sdks/python/README.md "$py_stage/"
+          cp -R sdks/python/pigu_sdk "$py_stage/pigu_sdk"
+          find "$py_stage" \( -name "__pycache__" -o -name "*.pyc" \) -exec rm -rf {} +
+          GZIP=-9 tar -czf "release-assets/pigu-sdk-python-${VER}.tar.gz" -C "$RUNNER_TEMP" "pigu-sdk-python-${VER}"
+
+          # Java 17+ SDK JAR (zero dependencies)
+          java_classes="$RUNNER_TEMP/pigu-sdk-java-classes"
+          rm -rf "$java_classes"
+          mkdir -p "$java_classes"
+          javac --release 17 -encoding UTF-8 -d "$java_classes" $(find sdks/java/src/main/java -name '*.java')
+          jar cf "release-assets/pigu-sdk-java-${VER}.jar" -C "$java_classes" .
+
+          (cd release-assets && sha256sum pigu-*.tar.gz pigu-*.zip pigu-*.apk pigu-*.tgz pigu-*.jar install.sh > SHA256SUMS.txt)
           ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
 
           EXISTING_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/releases?per_page=50" \
             --jq ".[] | select(.tag_name == \"${RAW_TAG}\" or .name == \"Pigu ${RAW_TAG}\") | .id")

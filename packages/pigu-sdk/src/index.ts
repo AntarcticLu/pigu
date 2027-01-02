@@ -4,10 +4,12 @@ import { readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
+import { attachmentFromFile, ensurePiguBinary, resolvePiguBinary } from "./binary.js"
 import { createPiguClient, type PiguClient } from "./client.js"
 import { spawnPiguRpc, type PiguRpcClient } from "./rpc.js"
 import type { ConnectOptions, RpcSpawnOptions, SpawnOptions } from "./types.js"
 
+export { attachmentFromFile, ensurePiguBinary, resolvePiguBinary } from "./binary.js"
 export { createPiguClient, mapServerEventToStreamEvent } from "./client.js"
 export type { PiguClient, RegisteredToolHandle } from "./client.js"
 export { spawnPiguRpc } from "./rpc.js"
@@ -18,6 +20,7 @@ export type {
   AgentMode,
   AgentUpsertInput,
   ConnectOptions,
+  EnsureBinaryOptions,
   FormInfo,
   JsonArray,
   JsonObject,
@@ -33,10 +36,16 @@ export type {
   PermissionRequestHandler,
   PermissionRule,
   PiguAskResult,
+  PiguClientHooks,
   PiguClientOptions,
   PiguStreamEvent,
+  PromptFileAttachment,
+  PromptSkillAttachment,
   ProviderInfo,
+  ProviderProtocol,
+  ResponseFormat,
   RpcSpawnOptions,
+  SdkProviderConfigInput,
   SdkToolCallReply,
   SdkToolCallRequest,
   SdkToolExecutionContext,
@@ -52,6 +61,8 @@ export type {
   SpawnOptions,
   StreamToolRecord,
   TokenUsage,
+  ToolProfile,
+  TurnUsage,
 } from "./types.js"
 
 interface ServiceRegistration {
@@ -97,6 +108,7 @@ export async function connect(options: ConnectOptions = {}): Promise<PiguClient>
     baseUrl,
     password,
     directory: options.directory,
+    hooks: options.hooks,
     fetch: options.fetch,
   })
   await client.health()
@@ -109,7 +121,12 @@ export async function connect(options: ConnectOptions = {}): Promise<PiguClient>
  * `close()` / `await using` tears down the child cleanly.
  */
 export async function spawnServer(options: SpawnOptions = {}): Promise<PiguClient> {
-  const bin = options.bin ?? process.env.PIGU_BIN ?? "pigu"
+  const bin = await resolvePiguBinary({
+    bin: options.bin,
+    autoDownload: options.autoDownload,
+    downloadBaseUrl: options.downloadBaseUrl,
+    version: options.version,
+  })
   const hostname = options.hostname ?? "127.0.0.1"
   const port = options.port ?? 0
   const password = options.password ?? randomBytes(24).toString("hex")
@@ -117,7 +134,10 @@ export async function spawnServer(options: SpawnOptions = {}): Promise<PiguClien
 
   const args = ["serve", "--hostname", hostname, "--port", String(port), "--password", password]
   if (options.dataDir) args.push("--data-dir", options.dataDir)
+  if (options.configDir) args.push("--config-dir", options.configDir)
   if (options.autoApprove) args.push("--auto-approve")
+  if (options.toolProfile) args.push("--tool-profile", options.toolProfile)
+  if (options.namespace) args.push("--namespace", options.namespace)
 
   const env: NodeJS.ProcessEnv = { ...process.env, ...options.env }
   if (options.configDir) env.PIGU_CONFIG_DIR = options.configDir
@@ -172,6 +192,7 @@ export async function spawnServer(options: SpawnOptions = {}): Promise<PiguClien
     baseUrl: listenUrl,
     password,
     directory: options.directory,
+    hooks: options.hooks,
     onClose: async () => {
       if (child.exitCode !== null || child.killed) return
       child.kill("SIGTERM")
@@ -189,6 +210,16 @@ export async function spawnServer(options: SpawnOptions = {}): Promise<PiguClien
   })
 
   await waitForHealth(client, startupTimeoutMs)
+  if (options.providers?.length) {
+    try {
+      for (const providerCfg of options.providers) {
+        await client.providers.configure(providerCfg)
+      }
+    } catch (err) {
+      await client.close()
+      throw err
+    }
+  }
   return client
 }
 
@@ -211,4 +242,7 @@ export const Pigu = {
   spawn: spawnServer,
   rpc: (options?: RpcSpawnOptions): Promise<PiguRpcClient> => spawnPiguRpc(options),
   createClient: createPiguClient,
+  ensureBinary: ensurePiguBinary,
+  resolveBinary: resolvePiguBinary,
+  attachmentFromFile,
 } as const

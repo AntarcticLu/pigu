@@ -44,6 +44,7 @@ export type FileContentEvent =
       readonly opened: boolean
     }
   | { readonly type: "load.failed"; readonly path: string; readonly attempt: number; readonly error: string }
+  | { readonly type: "content.written"; readonly path: string; readonly content: FileContent }
   | { readonly type: "cache.evicted"; readonly paths: readonly string[] }
   | { readonly type: "scope.changed"; readonly directory: string }
   | { readonly type: "disposed" }
@@ -86,6 +87,15 @@ export function transitionFileContent(state: FileContentState, event: FileConten
   }
 
   if (event.type === "cache.evicted") return evict(state, event.paths)
+
+  if (event.type === "content.written") {
+    if (!event.path) return unchanged(state)
+
+    return changed(put(state, event.path, { status: "ready", content: event.content, stale: false }), [
+      { type: "cache.store", path: event.path, content: event.content },
+      { type: "settle", path: event.path },
+    ])
+  }
 
   if (event.type === "load.requested") return request(state, event)
 

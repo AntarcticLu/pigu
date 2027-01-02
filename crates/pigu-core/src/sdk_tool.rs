@@ -324,6 +324,7 @@ impl Tool for CallbackTool {
             return Ok(ToolOutput {
                 content,
                 metadata: reply.metadata,
+                suspend_turn: false,
             });
         }
 
@@ -412,6 +413,9 @@ mod tests {
                 .clone(),
             permission_checker: None,
             form_prompter: None,
+            session_metadata: None,
+            turn_metadata: None,
+            extensions: Arc::new(pigu_tools::ToolExtensions::new()),
             cancel: CancellationToken::new(),
         }
     }

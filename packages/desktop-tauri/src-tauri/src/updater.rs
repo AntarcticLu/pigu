@@ -940,6 +940,7 @@ async fn stage_linux_update(
         .map_err(|e| format!("设置执行权限失败: {e}"))?;
     std::fs::rename(&temp_bin, &target_bin).map_err(|e| format!("替换二进制失败: {e}"))?;
     let _ = std::fs::remove_dir_all(stage_dir);
+    crate::shutdown_all_async(app).await;
     app.restart();
 }
 

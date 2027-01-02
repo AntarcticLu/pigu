@@ -7,10 +7,10 @@
 //! webviews (visible or 1x1 hidden) that communicate cleanly with the main plugin via `NativeHub`
 //! `WebSockets` without exposing any Tauri IPC globals.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::AppHandle;
 use tracing::info;
@@ -75,6 +75,27 @@ struct PushAudioOutputRequest {
     pcm16_base64: String,
 }
 
+/// Serializable OS video capture (camera) device descriptor exposed via
+/// `desktop.media.listVideoDevices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VideoDeviceInfo {
+    /// Stable OS hardware device identifier (queried read-only without opening a stream).
+    pub(crate) id: String,
+    /// Human-readable OS camera name (e.g. `FaceTime HD Camera` or `MacBook Air的相机`).
+    pub(crate) label: String,
+    /// Whether this device is the primary/default camera in the OS list.
+    pub(crate) is_default: bool,
+}
+
+/// Snapshot of currently available OS video capture (camera) devices.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VideoDeviceList {
+    /// Available camera devices queried silently without triggering hardware capture LEDs.
+    pub(crate) devices: Vec<VideoDeviceInfo>,
+}
+
 struct ActiveSurface {
     embed_id: String,
     has_bridge: bool,
@@ -113,6 +134,14 @@ impl MediaHost {
                     .await
                     .map_err(|err| {
                         DesktopError::Sidecar(format!("listAudioDevices task failed: {err}"))
+                    })?;
+                Ok(serde_json::to_value(list)?)
+            }
+            "listVideoDevices" => {
+                let list = tokio::task::spawn_blocking(list_video_devices)
+                    .await
+                    .map_err(|err| {
+                        DesktopError::Sidecar(format!("listVideoDevices task failed: {err}"))
                     })?;
                 Ok(serde_json::to_value(list)?)
             }
@@ -355,6 +384,219 @@ fn media_capabilities_json() -> Value {
     })
 }
 
+/// Enumerates OS video capture devices read-only without opening any camera stream or triggering
+/// hardware indicator LEDs.
+#[must_use]
+pub(crate) fn list_video_devices() -> VideoDeviceList {
+    VideoDeviceList {
+        devices: list_platform_video_devices(),
+    }
+}
+
+fn build_video_device_infos(raw_items: Vec<(String, String)>) -> Vec<VideoDeviceInfo> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(raw_items.len());
+
+    for (raw_id, raw_label) in raw_items {
+        let label = raw_label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let base_id = {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() { label } else { trimmed }
+        };
+        let mut id = base_id.to_owned();
+        if !seen_ids.insert(id.clone()) {
+            let mut suffix = 2usize;
+            while !seen_ids.insert(format!("{base_id}#{suffix}")) {
+                suffix += 1;
+            }
+            id = format!("{base_id}#{suffix}");
+        }
+        let is_default = out.is_empty();
+        out.push(VideoDeviceInfo {
+            id,
+            label: label.to_owned(),
+            is_default,
+        });
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_camera_profiler_json(raw: &str) -> Vec<VideoDeviceInfo> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(entries) = parsed.get("SPCameraDataType").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let items = entries
+        .iter()
+        .filter_map(|entry| {
+            let label = entry
+                .get("_name")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("spcamera_model-id").and_then(Value::as_str))?
+                .trim();
+            if label.is_empty() {
+                return None;
+            }
+            let id = entry
+                .get("spcamera_unique-id")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("spcamera_model-id").and_then(Value::as_str))
+                .unwrap_or(label)
+                .trim();
+            Some((id.to_owned(), label.to_owned()))
+        })
+        .collect();
+    build_video_device_infos(items)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_camera_pnp_json(raw: &str) -> Vec<VideoDeviceInfo> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let entries: Vec<&Value> = match &parsed {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&parsed],
+        _ => Vec::new(),
+    };
+    let items = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let label = entry
+                .get("Name")
+                .or_else(|| entry.get("FriendlyName"))
+                .and_then(Value::as_str)?
+                .trim();
+            if label.is_empty() {
+                return None;
+            }
+            let id = entry
+                .get("DeviceID")
+                .or_else(|| entry.get("InstanceId"))
+                .and_then(Value::as_str)
+                .unwrap_or(label)
+                .trim();
+            Some((id.to_owned(), label.to_owned()))
+        })
+        .collect();
+    build_video_device_infos(items)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_v4l2_entries(
+    raw_entries: Vec<(String, Option<String>, String)>,
+) -> Vec<VideoDeviceInfo> {
+    let mut numbered: Vec<(u32, String, String)> = raw_entries
+        .into_iter()
+        .filter_map(|(node, index_text, label)| {
+            let suffix = node.strip_prefix("video")?;
+            let num = suffix.parse::<u32>().ok()?;
+            // V4L2 exposes dual nodes per UVC device: index 0 is video capture, index 1+ is metadata.
+            if let Some(idx) = index_text.as_deref().map(str::trim)
+                && !idx.is_empty()
+                && idx != "0"
+            {
+                return None;
+            }
+            let clean_label = label.trim();
+            if clean_label.is_empty() {
+                return None;
+            }
+            Some((num, format!("/dev/{node}"), clean_label.to_owned()))
+        })
+        .collect();
+    numbered.sort_by_key(|(num, _, _)| *num);
+    let items = numbered
+        .into_iter()
+        .map(|(_, dev_path, label)| (dev_path, label))
+        .collect();
+    build_video_device_infos(items)
+}
+
+#[cfg(target_os = "macos")]
+fn list_platform_video_devices() -> Vec<VideoDeviceInfo> {
+    let output = std::process::Command::new("/usr/sbin/system_profiler")
+        .args(["SPCameraDataType", "-json"])
+        .output();
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_macos_camera_profiler_json(&stdout)
+}
+
+#[cfg(target_os = "windows")]
+fn list_platform_video_devices() -> Vec<VideoDeviceInfo> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PS_SCRIPT: &str = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "$d = @(Get-CimInstance Win32_PnPEntity -Filter \"Status='OK' AND (PNPClass='Camera' OR PNPClass='Image')\" ",
+        "| Select-Object DeviceID, Name); ",
+        "ConvertTo-Json -Compress -InputObject $d"
+    );
+
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            PS_SCRIPT,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_windows_camera_pnp_json(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn list_platform_video_devices() -> Vec<VideoDeviceInfo> {
+    let Ok(dir) = std::fs::read_dir("/sys/class/video4linux") else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in dir.flatten() {
+        let node = entry.file_name().to_string_lossy().into_owned();
+        if !node.starts_with("video") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(label) = std::fs::read_to_string(path.join("name")) else {
+            continue;
+        };
+        let index_text = std::fs::read_to_string(path.join("index")).ok();
+        entries.push((node, index_text, label));
+    }
+    parse_linux_v4l2_entries(entries)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn list_platform_video_devices() -> Vec<VideoDeviceInfo> {
+    Vec::new()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -368,5 +610,80 @@ mod tests {
         assert!(validate_surface_url("http://example.com/").is_err());
         assert!(validate_surface_url("file:///etc/passwd").is_err());
         assert!(validate_surface_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn parses_macos_camera_profiler_json_cleanly() {
+        let raw = r#"{
+          "SPCameraDataType": [
+            {
+              "_name": "MacBook Air的相机",
+              "spcamera_model-id": "MacBook Air的相机",
+              "spcamera_unique-id": "6C707041-05AC-0010-000C-000000000001"
+            },
+            {
+              "_name": "Logitech C920",
+              "spcamera_unique-id": "USB-046D-082D"
+            },
+            {
+              "_name": "Logitech C920",
+              "spcamera_unique-id": "USB-046D-082D"
+            }
+          ]
+        }"#;
+        let devices = parse_macos_camera_profiler_json(raw);
+        assert_eq!(devices.len(), 3);
+        assert_eq!(
+            devices[0],
+            VideoDeviceInfo {
+                id: "6C707041-05AC-0010-000C-000000000001".into(),
+                label: "MacBook Air的相机".into(),
+                is_default: true,
+            }
+        );
+        assert_eq!(devices[1].id, "USB-046D-082D");
+        assert!(!devices[1].is_default);
+        assert_eq!(devices[2].id, "USB-046D-082D#2");
+    }
+
+    #[test]
+    fn parses_windows_camera_pnp_json_object_array_and_empty() {
+        let single = r#"{"DeviceID":"USB\\VID_046D&PID_082D\\123","Name":"罗技高清摄像头"}"#;
+        let one = parse_windows_camera_pnp_json(single);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].label, "罗技高清摄像头");
+        assert!(one[0].is_default);
+
+        let multi = r#"[{"DeviceID":"CAM-1","Name":"Integrated Camera"},{"DeviceID":"CAM-2","Name":"OBS Virtual Camera"}]"#;
+        let two = parse_windows_camera_pnp_json(multi);
+        assert_eq!(two.len(), 2);
+        assert!(two[0].is_default);
+        assert!(!two[1].is_default);
+
+        assert_eq!(parse_windows_camera_pnp_json(""), Vec::new());
+        assert_eq!(parse_windows_camera_pnp_json("[]"), Vec::new());
+    }
+
+    #[test]
+    fn parses_linux_v4l2_entries_skipping_metadata_nodes_and_sorting_numerically() {
+        let parsed = parse_linux_v4l2_entries(vec![
+            ("video10".into(), Some("0\n".into()), "USB Cam 2\n".into()),
+            (
+                "video1".into(),
+                Some("1\n".into()),
+                "Integrated Webcam".into(),
+            ),
+            (
+                "video0".into(),
+                Some("0\n".into()),
+                "Integrated Webcam\n".into(),
+            ),
+            ("video2".into(), None, "Virtual Cam".into()),
+        ]);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "/dev/video0");
+        assert!(parsed[0].is_default);
+        assert_eq!(parsed[1].id, "/dev/video2");
+        assert_eq!(parsed[2].id, "/dev/video10");
     }
 }

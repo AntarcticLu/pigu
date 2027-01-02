@@ -183,6 +183,158 @@ function createMockBridge() {
         return { total: 0 }
       }
 
+      if (input.ipc === "desktop.netProxy" && input.method === "getStatus") {
+        return {
+          installed: true,
+          binaryPath: "/Users/test/.config/pigu/proxy-core/mihomo",
+          coreVersion: "v1.19.12",
+          running: true,
+          systemProxyActive: false,
+          mixedPort: 45111,
+          controllerPort: 45112,
+          activeProfileId: "sub_1",
+          profiles: [],
+          routing: { applyToSystem: false, proxyMode: "rule", applyToDesktopAi: true, enabledPlugins: ["pigu-meet"] },
+          lastError: null,
+        }
+      }
+
+      if (input.ipc === "desktop.netProxy" && input.method === "setRouting") {
+        return {
+          installed: true,
+          binaryPath: "/Users/test/.config/pigu/proxy-core/mihomo",
+          coreVersion: "v1.19.12",
+          running: true,
+          mixedPort: 45111,
+          controllerPort: 45112,
+          activeProfileId: "sub_1",
+          profiles: [],
+          routing: input.input,
+          lastError: null,
+        }
+      }
+
+      if (input.ipc === "desktop.netProxy" && input.method === "resolve") {
+        return {
+          active: true,
+          origin: "http://127.0.0.1:46001",
+          turnUrl: "turn:127.0.0.1:46002?transport=tcp",
+          proxyUrl: "http://127.0.0.1:45111",
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "capabilities") {
+        return {
+          available: true,
+          ffmpegPath: "/opt/homebrew/bin/ffmpeg",
+          ffprobePath: "/opt/homebrew/bin/ffprobe",
+          version: "ffmpeg version 8.1",
+          hwEncoder: "h264_videotoolbox",
+          projectsDir: "/Users/test/PiguCut/Projects",
+          exportsDir: "/Users/test/PiguCut/Exports",
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "probe") {
+        return {
+          mediaId: "m_1",
+          mediaUrl: "http://127.0.0.1:47000/media/m_1?token=abc",
+          path: "/Users/test/sample.mp4",
+          name: "sample.mp4",
+          kind: "video",
+          durationSec: 12.5,
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          hasVideo: true,
+          hasAudio: true,
+          codec: "h264",
+          sizeBytes: 1048576,
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "detectSilences") {
+        return { silences: [{ startSec: 1.5, endSec: 2.8, durationSec: 1.3 }] }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "asrStatus") {
+        return {
+          whisperInstalled: false,
+          whisperPath: null,
+          customWhisperBin: null,
+          modelsDir: "/Volumes/Data/WhisperModels",
+          downloadingModelIds: [],
+          models: [
+            {
+              id: "small-q5_1",
+              name: "Whisper Small 量化版",
+              fileName: "ggml-small-q5_1.bin",
+              sizeLabel: "约 190 MB",
+              approxBytes: 199_229_440,
+              installed: false,
+              actualBytes: 0,
+              filePath: "/Volumes/Data/WhisperModels/ggml-small-q5_1.bin",
+            },
+          ],
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "setAsrConfig") {
+        const cfg = input.input as { modelsDir?: string }
+        return {
+          whisperInstalled: false,
+          whisperPath: null,
+          customWhisperBin: null,
+          modelsDir: cfg.modelsDir ?? "/Volumes/Data/WhisperModels",
+          downloadingModelIds: [],
+          models: [],
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "transcribe") {
+        return {
+          segments: [{ startSec: 0.5, endSec: 2.4, text: "大家好" }],
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "ttsStatus") {
+        return {
+          localBinInstalled: false,
+          localBinPath: null,
+          customTtsBin: null,
+          modelsDir: "/Volumes/Data/TtsModels",
+          downloadingModelIds: [],
+          models: [],
+          edgeVoices: [
+            {
+              id: "zh-CN-XiaoxiaoNeural",
+              name: "晓晓",
+              locale: "zh-CN",
+              gender: "女",
+              style: "温暖自然",
+            },
+          ],
+        }
+      }
+
+      if (input.ipc === "desktop.video" && input.method === "synthesizeSpeech") {
+        return {
+          mediaId: "m_tts_1",
+          mediaUrl: "http://127.0.0.1:47000/media/m_tts_1?token=abc",
+          path: "/Users/test/PiguCut/Voiceovers/draft/sub_1.mp3",
+          name: "sub_1.mp3",
+          kind: "audio",
+          durationSec: 2.15,
+          width: 0,
+          height: 0,
+          fps: 30,
+          hasVideo: false,
+          hasAudio: true,
+          codec: "mp3",
+          sizeBytes: 12800,
+        }
+      }
+
       return null
     },
     subscribe: async () => ({ available: true }),
@@ -391,5 +543,187 @@ describe("createDesktopNativeCapabilities", () => {
     expect(await native.badge!.setCount(7)).toBe(7)
     cleanups.forEach((fn) => fn())
     expect(mock.calls.some((c) => c.ipc === "desktop.badge" && c.method === "clear")).toBe(true)
+  })
+
+  test("bridges desktop.netProxy RPCs and forwards changed events", async () => {
+    const cleanups: (() => void)[] = []
+    const mock = createMockBridge()
+    const native = createDesktopNativeCapabilities(
+      mock.bridge,
+      (fn) => {
+        cleanups.push(fn)
+        return fn
+      },
+      "pigu-meet",
+    )
+
+    const st = await native.netProxy!.getStatus()
+    expect(st.running).toBe(true)
+    expect(st.routing.applyToSystem).toBe(false)
+    expect(st.routing.proxyMode).toBe("rule")
+    expect(st.routing.enabledPlugins).toEqual(["pigu-meet"])
+
+    const updatedRouting = await native.netProxy!.setRouting({ applyToSystem: true, proxyMode: "global" })
+    expect(updatedRouting.routing.applyToSystem).toBe(true)
+    expect(updatedRouting.routing.proxyMode).toBe("global")
+
+    const resolved = await native.netProxy!.resolve({
+      origin: "https://pigutoken.com",
+      turnTarget: "draw.pigutoken.com:5349",
+    })
+    expect(resolved.active).toBe(true)
+    expect(resolved.origin).toBe("http://127.0.0.1:46001")
+    expect(resolved.turnUrl).toBe("turn:127.0.0.1:46002?transport=tcp")
+    expect(resolved.proxyUrl).toBe("http://127.0.0.1:45111")
+
+    const resolveCall = mock.calls.find((c) => c.ipc === "desktop.netProxy" && c.method === "resolve")
+    expect(resolveCall?.input).toEqual({
+      pluginId: "pigu-meet",
+      origin: "https://pigutoken.com",
+      turnTarget: "draw.pigutoken.com:5349",
+    })
+
+    const observed: boolean[] = []
+    const unsub = native.netProxy!.onChange((next) => observed.push(next.running))
+    mock.emit({
+      type: "event",
+      ipc: "desktop.netProxy",
+      name: "changed",
+      data: { ...st, running: false },
+    })
+    expect(observed).toEqual([false])
+
+    unsub()
+    mock.emit({
+      type: "event",
+      ipc: "desktop.netProxy",
+      name: "changed",
+      data: { ...st, running: true },
+    })
+    expect(observed).toEqual([false])
+
+    const trafficSamples: { up: number; down: number }[] = []
+    const unsubTraffic = native.netProxy!.onTraffic!((s) =>
+      trafficSamples.push({ up: s.up, down: s.down }),
+    )
+    mock.emit({
+      type: "event",
+      ipc: "desktop.netProxy",
+      name: "traffic",
+      data: { up: 1024, down: 4096, totalUp: 2048, totalDown: 8192 },
+    })
+    expect(trafficSamples).toEqual([{ up: 1024, down: 4096 }])
+    unsubTraffic()
+
+    cleanups.forEach((fn) => fn())
+  })
+
+  test("bridges desktop.video RPCs and forwards export progress events", async () => {
+    const cleanups: (() => void)[] = []
+    const mock = createMockBridge()
+    const native = createDesktopNativeCapabilities(
+      mock.bridge,
+      (fn) => {
+        cleanups.push(fn)
+        return fn
+      },
+      "pigu-cut",
+    )
+
+    const caps = await native.video!.capabilities()
+    expect(caps.available).toBe(true)
+    expect(caps.hwEncoder).toBe("h264_videotoolbox")
+
+    const probed = await native.video!.probe("/Users/test/sample.mp4")
+    expect(probed.durationSec).toBe(12.5)
+    expect(probed.mediaUrl).toContain("/media/m_1")
+
+    const silences = await native.video!.detectSilences("/Users/test/sample.mp4")
+    expect(silences).toEqual([{ startSec: 1.5, endSec: 2.8, durationSec: 1.3 }])
+
+    const percents: number[] = []
+    const unsub = native.video!.onExportProgress((ev) => percents.push(ev.percent))
+    mock.emit({
+      type: "event",
+      ipc: "desktop.video",
+      name: "progress",
+      data: {
+        jobId: "exp_1",
+        percent: 62.5,
+        outTimeSec: 7.8,
+        speed: "3.4x",
+        status: "running",
+        outputPath: "/Users/test/PiguCut/Exports/out.mp4",
+        error: null,
+      },
+    })
+    expect(percents).toEqual([62.5])
+    unsub()
+
+    const asr = await native.video!.asrStatus!()
+    expect(asr.whisperInstalled).toBe(false)
+    expect(asr.modelsDir).toBe("/Volumes/Data/WhisperModels")
+
+    const updatedAsr = await native.video!.setAsrConfig!({ modelsDir: "/Volumes/SSD/Models" })
+    expect(updatedAsr.modelsDir).toBe("/Volumes/SSD/Models")
+
+    const segs = await native.video!.transcribe!({
+      path: "/Users/test/sample.mp4",
+      mode: "api",
+      apiBaseUrl: "https://api.openai.com/v1",
+      apiModel: "whisper-1",
+    })
+    expect(segs).toEqual([{ startSec: 0.5, endSec: 2.4, text: "大家好" }])
+
+    const dlPercents: number[] = []
+    const unsubDl = native.video!.onAsrDownload!((ev) => dlPercents.push(ev.percent))
+    mock.emit({
+      type: "event",
+      ipc: "desktop.video",
+      name: "asrDownload",
+      data: {
+        modelId: "small-q5_1",
+        downloadedBytes: 50_000_000,
+        totalBytes: 199_229_440,
+        percent: 25.1,
+        status: "running",
+        error: null,
+      },
+    })
+    expect(dlPercents).toEqual([25.1])
+    unsubDl()
+
+    const tts = await native.video!.ttsStatus!()
+    expect(tts.edgeVoices[0]!.id).toBe("zh-CN-XiaoxiaoNeural")
+    expect(tts.modelsDir).toBe("/Volumes/Data/TtsModels")
+
+    const voiced = await native.video!.synthesizeSpeech!({
+      text: "你好 Pigu Cut",
+      mode: "edge",
+      voice: "zh-CN-XiaoxiaoNeural",
+      rate: 1.0,
+    })
+    expect(voiced.durationSec).toBe(2.15)
+    expect(voiced.kind).toBe("audio")
+
+    const ttsDlPercents: number[] = []
+    const unsubTtsDl = native.video!.onTtsDownload!((ev) => ttsDlPercents.push(ev.percent))
+    mock.emit({
+      type: "event",
+      ipc: "desktop.video",
+      name: "ttsDownload",
+      data: {
+        modelId: "kokoro-multi-lang-v1_1",
+        downloadedBytes: 100_000_000,
+        totalBytes: 350_000_000,
+        percent: 28.5,
+        status: "running",
+        error: null,
+      },
+    })
+    expect(ttsDlPercents).toEqual([28.5])
+    unsubTtsDl()
+
+    cleanups.forEach((fn) => fn())
   })
 })

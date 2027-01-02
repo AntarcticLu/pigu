@@ -119,6 +119,15 @@ impl ExternalSessionUpsert {
     /// Builds an [`ExternalSessionUpsert`] directly from a discovered [`ExternalSessionSummary`].
     #[must_use]
     pub fn from_summary(summary: &ExternalSessionSummary) -> Self {
+        let synced_mtime_ms = if !summary.file_path.is_empty()
+            && let Ok(meta) = std::fs::metadata(&summary.file_path)
+            && let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            i64::try_from(dur.as_millis()).unwrap_or(summary.updated_at)
+        } else {
+            summary.updated_at
+        };
         Self {
             id: summary.id.clone(),
             source: summary.source.as_str().to_owned(),
@@ -130,7 +139,7 @@ impl ExternalSessionUpsert {
             created_at: summary.created_at,
             updated_at: summary.updated_at,
             synced_file_size: summary.file_size,
-            synced_mtime_ms: summary.updated_at,
+            synced_mtime_ms,
             file_path: summary.file_path.clone(),
             entries: summary.entries.clone(),
         }
@@ -527,21 +536,33 @@ impl PiguDb {
     }
 
     /// Returns the set of external session IDs and transcript file paths owned by active
-    /// Pigu native/external sessions via `kv` (`plugin:%:session:%`), so external sync never
-    /// resurrects Pigu-owned child CLI rollouts as standalone sessions.
+    /// Pigu native/external sessions (both Rust `session_v2.metadata` and legacy TS `kv`
+    /// `plugin:%:session:%`), so external sync never resurrects Pigu-owned child CLI rollouts
+    /// as standalone sessions.
     pub fn list_owned_external_child_refs(&self) -> DbResult<(HashSet<String>, HashSet<String>)> {
         self.with_conn(|conn| {
             let mut active_owners = HashSet::new();
-            let mut owner_stmt = conn.prepare("SELECT id FROM session_v2")?;
-            for id in owner_stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .flatten()
-            {
+            let mut owned_ids = HashSet::new();
+            let mut owned_paths = HashSet::new();
+
+            let mut owner_stmt = conn.prepare("SELECT id, metadata FROM session_v2")?;
+            let owner_rows = owner_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for (id, raw_meta) in owner_rows.flatten() {
+                if let Some(meta_str) = raw_meta.as_deref()
+                    && let Ok(meta_val) = serde_json::from_str::<Value>(meta_str)
+                {
+                    extract_owned_child_refs_from_session_metadata(
+                        &id,
+                        &meta_val,
+                        &mut owned_ids,
+                        &mut owned_paths,
+                    );
+                }
                 active_owners.insert(id);
             }
 
-            let mut owned_ids = HashSet::new();
-            let mut owned_paths = HashSet::new();
             let mut stmt =
                 conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'plugin:%:session:%'")?;
             let rows =
@@ -560,6 +581,104 @@ impl PiguDb {
                 extract_owned_child_refs_from_kv(&val, owner_id, &mut owned_ids, &mut owned_paths);
             }
             Ok((owned_ids, owned_paths))
+        })
+    }
+
+    /// Deletes auto-synced `ses_ext_*` rows that duplicate an upstream CLI thread already owned
+    /// by another active Pigu session, preserving any external row that has native Pigu messages.
+    ///
+    /// Returns the deleted `(session_id, directory)` pairs so callers can notify SSE subscribers.
+    pub fn prune_owned_external_duplicate_sessions(
+        &self,
+        owned_ids: &HashSet<String>,
+        owned_paths: &HashSet<String>,
+    ) -> DbResult<Vec<(String, String)>> {
+        if owned_ids.is_empty() && owned_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn_mut(|conn| {
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, directory, metadata
+                     FROM session_v2
+                     WHERE id LIKE 'ses_ext_%'",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+
+                for (id, directory, raw_meta) in rows.flatten() {
+                    let meta_obj = raw_meta
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| match v {
+                            Value::Object(map) => Some(map),
+                            _ => None,
+                        });
+                    let matches_id = owned_ids.contains(&id)
+                        || meta_obj.as_ref().is_some_and(|map| {
+                            let src = map
+                                .get("source")
+                                .or_else(|| map.get("externalSource"))
+                                .and_then(Value::as_str)
+                                .and_then(ExternalSourceApp::from_slug)
+                                .or_else(|| ExternalSourceApp::from_session_id(&id));
+                            let ext_id = map
+                                .get("externalID")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            matches!(
+                                (src, ext_id),
+                                (Some(s), Some(eid))
+                                    if owned_ids.contains(&external_session_id_for(s, eid))
+                            )
+                        });
+                    let matches_path = meta_obj.as_ref().is_some_and(|map| {
+                        map.get("filePath")
+                            .or_else(|| map.get("externalFilePath"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|fp| owned_paths.contains(fp))
+                    });
+
+                    if !matches_id && !matches_path {
+                        continue;
+                    }
+
+                    let native_msg_count: i64 = conn.query_row(
+                        "SELECT COUNT(*)
+                         FROM session_message
+                         WHERE session_id = ?1 AND id NOT LIKE 'msg_ext_%'",
+                        params![&id],
+                        |r| r.get(0),
+                    )?;
+                    if native_msg_count == 0 {
+                        candidates.push((id, directory));
+                    }
+                }
+            }
+
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let tx = conn.unchecked_transaction()?;
+            let mut pruned = Vec::with_capacity(candidates.len());
+            for (id, directory) in candidates {
+                let deleted = tx.execute("DELETE FROM session_v2 WHERE id = ?1", params![&id])?;
+                if deleted > 0 {
+                    pruned.push((id, directory));
+                }
+            }
+            tx.commit()?;
+            Ok(pruned)
         })
     }
 
@@ -820,9 +939,11 @@ impl PiguDb {
                         &item.entries,
                         EXTERNAL_MESSAGE_SEQ_BASE,
                     )?;
-                } else {
-                    // Existing history is richer or includes native Pigu messages: append only
-                    // genuinely newer transcript entries without wiping existing messages.
+                } else if !has_native_msgs {
+                    // Existing history is richer (e.g. TS-imported tools/compactions) without Pigu
+                    // native turns: append only genuinely newer transcript entries without wiping
+                    // existing messages. Once a `ses_ext_*` session has native Pigu turns, Pigu
+                    // owns subsequent turns directly so external sync never duplicates them.
                     let newer: Vec<ExternalTranscriptEntry> = item
                         .entries
                         .iter()
@@ -1780,6 +1901,191 @@ fn insert_external_entries_in_tx(
     Ok(())
 }
 
+fn external_session_id_for(source: ExternalSourceApp, external_id: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{}:{external_id}", source.as_str()).as_bytes());
+    format!(
+        "ses_ext_{}_{}",
+        source.as_str(),
+        hex::encode(hasher.finalize())
+    )
+}
+
+/// Computes deterministic `ses_ext_*` IDs corresponding to an upstream CLI `native_session_id`
+/// owned by `owner_id`, excluding `owner_id` itself and its own imported `externalID`.
+#[must_use]
+pub fn owned_external_ids_for_native_session(
+    owner_id: &str,
+    own_external_id: Option<&str>,
+    source: Option<ExternalSourceApp>,
+    native_session_id: &str,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let trimmed = native_session_id.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    if owner_id.starts_with("ses_ext_") && own_external_id == Some(trimmed) {
+        return out;
+    }
+    if let Some(src) = source {
+        let eid = external_session_id_for(src, trimmed);
+        if eid != owner_id {
+            out.insert(eid);
+        }
+        return out;
+    }
+    for &src in ExternalSourceApp::all() {
+        let eid = external_session_id_for(src, trimmed);
+        if eid != owner_id {
+            out.insert(eid);
+        }
+    }
+    out
+}
+
+/// Appends `(source, session_id)` to `metadata.ownedNativeSessions` without duplicates so
+/// retired or cross-engine upstream CLI threads stay owned by their parent Pigu session.
+pub fn record_owned_native_session(
+    meta_obj: &mut Map<String, Value>,
+    source: Option<ExternalSourceApp>,
+    session_id: &str,
+) {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let src_slug = source.map(ExternalSourceApp::as_str);
+    let entry = meta_obj
+        .entry("ownedNativeSessions".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !entry.is_array() {
+        *entry = Value::Array(Vec::new());
+    }
+    let Some(items) = entry.as_array_mut() else {
+        return;
+    };
+
+    for existing in items.iter_mut() {
+        let Some(obj) = existing.as_object_mut() else {
+            continue;
+        };
+        let same_id = obj.get("sessionId").and_then(Value::as_str).map(str::trim) == Some(trimmed);
+        if !same_id {
+            continue;
+        }
+        let existing_src = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .and_then(ExternalSourceApp::from_slug)
+            .map(ExternalSourceApp::as_str);
+        if existing_src == src_slug {
+            return;
+        }
+        if existing_src.is_none()
+            && let Some(slug) = src_slug
+        {
+            obj.insert("source".to_owned(), Value::String(slug.to_owned()));
+            return;
+        }
+    }
+
+    let mut rec = Map::new();
+    if let Some(slug) = src_slug {
+        rec.insert("source".to_owned(), Value::String(slug.to_owned()));
+    }
+    rec.insert("sessionId".to_owned(), Value::String(trimmed.to_owned()));
+    items.push(Value::Object(rec));
+}
+
+fn extract_owned_child_refs_from_session_metadata(
+    owner_id: &str,
+    meta: &Value,
+    owned_ids: &mut HashSet<String>,
+    owned_paths: &mut HashSet<String>,
+) {
+    let Some(obj) = meta.as_object() else {
+        return;
+    };
+    let is_external_owner = owner_id.starts_with("ses_ext_");
+    let own_external_id = is_external_owner
+        .then(|| {
+            obj.get("externalID")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let own_file_path = is_external_owner
+        .then(|| {
+            obj.get("filePath")
+                .or_else(|| obj.get("externalFilePath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+
+    if let Some(nsid) = obj
+        .get("nativeSessionID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let explicit_source = obj
+            .get("nativeSessionSource")
+            .and_then(Value::as_str)
+            .and_then(ExternalSourceApp::from_slug);
+        owned_ids.extend(owned_external_ids_for_native_session(
+            owner_id,
+            own_external_id,
+            explicit_source,
+            nsid,
+        ));
+    }
+
+    if let Some(items) = obj.get("ownedNativeSessions").and_then(Value::as_array) {
+        for item in items {
+            let Some(rec) = item.as_object() else {
+                continue;
+            };
+            let src = rec
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(ExternalSourceApp::from_slug);
+            let child_id = rec
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut skipped_self = false;
+            if let Some(cid) = child_id {
+                if is_external_owner && own_external_id == Some(cid) {
+                    skipped_self = true;
+                } else {
+                    let ids =
+                        owned_external_ids_for_native_session(owner_id, own_external_id, src, cid);
+                    if ids.is_empty() {
+                        skipped_self = true;
+                    } else {
+                        owned_ids.extend(ids);
+                    }
+                }
+            }
+            if !skipped_self
+                && let Some(fp) = rec
+                    .get("filePath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && own_file_path != Some(fp)
+            {
+                owned_paths.insert(fp.to_owned());
+            }
+        }
+    }
+}
+
 fn extract_owned_child_refs_from_kv(
     val: &Value,
     owner_id: &str,
@@ -1789,13 +2095,7 @@ fn extract_owned_child_refs_from_kv(
     let mut push = |source_slug: &str, child_id: Option<&str>, child_path: Option<&str>| {
         let ext_id = child_id.and_then(|cid| {
             let src = ExternalSourceApp::from_slug(source_slug)?;
-            let mut hasher = Sha1::new();
-            hasher.update(format!("{}:{cid}", src.as_str()).as_bytes());
-            Some(format!(
-                "ses_ext_{}_{}",
-                src.as_str(),
-                hex::encode(hasher.finalize())
-            ))
+            Some(external_session_id_for(src, cid))
         });
         if let Some(ref eid) = ext_id
             && eid != owner_id
@@ -2356,5 +2656,189 @@ mod tests {
         assert_eq!(msgs[1].message_type(), "assistant");
         assert_eq!(msgs[2].message_type(), "assistant");
         assert_eq!(msgs[3].message_type(), "compaction");
+    }
+
+    #[test]
+    fn list_owned_external_child_refs_reads_session_v2_metadata_and_protects_external_owners() {
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let workspace = dir.path().display().to_string();
+
+        // 1. Rust-native session with explicit nativeSessionSource + retired ownedNativeSessions.
+        let native_s1 = db
+            .create_session(
+                &pigu_schema::session::SessionCreateInput {
+                    metadata: Some(serde_json::json!({
+                        "nativeSessionID": "codex-active-1",
+                        "nativeSessionSource": "codex",
+                        "ownedNativeSessions": [
+                            { "source": "codex", "sessionId": "codex-retired-0" },
+                            { "source": "codex", "sessionId": "codex-active-1" }
+                        ]
+                    })),
+                    ..pigu_schema::session::SessionCreateInput::default()
+                },
+                &workspace,
+            )
+            .unwrap();
+        assert!(!native_s1.id.starts_with("ses_ext_"));
+
+        // 2. Legacy v1.2.7 Rust-native session with ONLY `nativeSessionID` (no source key).
+        let _legacy_v127 = db
+            .create_session(
+                &pigu_schema::session::SessionCreateInput {
+                    metadata: Some(serde_json::json!({
+                        "nativeSessionID": "claude-legacy-127"
+                    })),
+                    ..pigu_schema::session::SessionCreateInput::default()
+                },
+                &workspace,
+            )
+            .unwrap();
+
+        // 3. Imported external session continuing in its own thread AND spawning a cross-engine child.
+        let own_codex_id = external_session_id_for(ExternalSourceApp::Codex, "ext-own-1");
+        let ext_owner = ExternalSessionUpsert {
+            id: own_codex_id.clone(),
+            source: "codex".into(),
+            source_label: "Codex".into(),
+            external_id: "ext-own-1".into(),
+            directory: workspace,
+            title: "Imported Codex".into(),
+            model: Some("gpt-5".into()),
+            created_at: 1000,
+            updated_at: 2000,
+            synced_file_size: 128,
+            synced_mtime_ms: 2000,
+            file_path: "/tmp/ext-own-1.jsonl".into(),
+            entries: vec![ExternalTranscriptEntry::User {
+                text: "hi".into(),
+                time: 1000,
+            }],
+        };
+        assert!(db.upsert_external_session(&ext_owner).unwrap());
+        db.update_session(
+            &own_codex_id,
+            &pigu_schema::session::SessionUpdateInput {
+                metadata: Some(serde_json::json!({
+                    "source": "codex",
+                    "externalID": "ext-own-1",
+                    "filePath": "/tmp/ext-own-1.jsonl",
+                    "nativeSessionID": "ext-own-1",
+                    "nativeSessionSource": "codex",
+                    "ownedNativeSessions": [
+                        { "source": "codex", "sessionId": "ext-own-1" },
+                        { "source": "claude", "sessionId": "child-claude-from-ext" }
+                    ]
+                })),
+                ..pigu_schema::session::SessionUpdateInput::default()
+            },
+        )
+        .unwrap();
+
+        let (owned_ids, _owned_paths) = db.list_owned_external_child_refs().unwrap();
+        assert!(owned_ids.contains(&external_session_id_for(
+            ExternalSourceApp::Codex,
+            "codex-active-1"
+        )));
+        assert!(owned_ids.contains(&external_session_id_for(
+            ExternalSourceApp::Codex,
+            "codex-retired-0"
+        )));
+        assert!(owned_ids.contains(&external_session_id_for(
+            ExternalSourceApp::Claude,
+            "claude-legacy-127"
+        )));
+        assert!(owned_ids.contains(&external_session_id_for(
+            ExternalSourceApp::Claude,
+            "child-claude-from-ext"
+        )));
+        assert!(
+            !owned_ids.contains(&own_codex_id),
+            "imported external session must never classify itself as a duplicate child"
+        );
+    }
+
+    #[test]
+    fn prune_owned_external_duplicate_sessions_deletes_pure_external_duplicates_only() {
+        let dir = TempDir::new().unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let workspace = dir.path().display().to_string();
+
+        // Active Pigu native session owns two upstream Codex threads.
+        let _owner = db
+            .create_session(
+                &pigu_schema::session::SessionCreateInput {
+                    metadata: Some(serde_json::json!({
+                        "nativeSessionID": "dup-pure-1",
+                        "nativeSessionSource": "codex",
+                        "ownedNativeSessions": [
+                            { "source": "codex", "sessionId": "dup-pure-1" },
+                            { "source": "codex", "sessionId": "dup-with-native-2" }
+                        ]
+                    })),
+                    ..pigu_schema::session::SessionCreateInput::default()
+                },
+                &workspace,
+            )
+            .unwrap();
+
+        let pure_dup_id = external_session_id_for(ExternalSourceApp::Codex, "dup-pure-1");
+        let native_touched_id =
+            external_session_id_for(ExternalSourceApp::Codex, "dup-with-native-2");
+        let unrelated_id = external_session_id_for(ExternalSourceApp::Claude, "unrelated-3");
+
+        for (id, source, ext_id) in [
+            (&pure_dup_id, "codex", "dup-pure-1"),
+            (&native_touched_id, "codex", "dup-with-native-2"),
+            (&unrelated_id, "claude", "unrelated-3"),
+        ] {
+            db.upsert_external_session(&ExternalSessionUpsert {
+                id: id.clone(),
+                source: source.into(),
+                source_label: source.into(),
+                external_id: ext_id.into(),
+                directory: workspace.clone(),
+                title: format!("Session {ext_id}"),
+                model: None,
+                created_at: 1000,
+                updated_at: 2000,
+                synced_file_size: 100,
+                synced_mtime_ms: 2000,
+                file_path: format!("/tmp/{ext_id}.jsonl"),
+                entries: vec![ExternalTranscriptEntry::User {
+                    text: "hello".into(),
+                    time: 1000,
+                }],
+            })
+            .unwrap();
+        }
+
+        // Simulate a user having sent a Pigu-native message into `native_touched_id`.
+        db.append_message(
+            &native_touched_id,
+            &pigu_schema::session::SessionMessage::User {
+                id: "msg_native_keep".into(),
+                session_id: native_touched_id.clone(),
+                text: "keep me".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: pigu_schema::session::CreatedTime { created: 3000 },
+            },
+        )
+        .unwrap();
+
+        let (owned_ids, owned_paths) = db.list_owned_external_child_refs().unwrap();
+        let pruned = db
+            .prune_owned_external_duplicate_sessions(&owned_ids, &owned_paths)
+            .unwrap();
+
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].0, pure_dup_id);
+        assert!(db.get_session(&pure_dup_id).unwrap().is_none());
+        assert!(db.get_session(&native_touched_id).unwrap().is_some());
+        assert!(db.get_session(&unrelated_id).unwrap().is_some());
     }
 }

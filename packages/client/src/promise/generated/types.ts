@@ -4380,6 +4380,28 @@ export type ExperimentalFileWriteInput = {
 
 export type ExperimentalFileWriteOutput = { location: LocationPublicRef; data: FileSystemWrite }
 
+export type ExperimentalFileMkdirInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly path: string
+}
+
+export type ExperimentalFileMkdirOutput = { location: LocationPublicRef; data: FileSystemWrite }
+
+export type ExperimentalFileRemoveInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly path: string
+}
+
+export type ExperimentalFileRemoveOutput = { location: LocationPublicRef; data: FileSystemWrite }
+
+export type ExperimentalFileRenameInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly from: string
+  readonly to: string
+}
+
+export type ExperimentalFileRenameOutput = { location: LocationPublicRef; data: FileSystemWrite }
+
 export type ExperimentalFileWatchInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly path: string
@@ -5173,6 +5195,24 @@ export type FileWriteInput = ExperimentalFileWriteInput
 
 /** @deprecated Use `ExperimentalFileWriteOutput`. Removed in the next minor. */
 export type FileWriteOutput = ExperimentalFileWriteOutput
+
+/** @deprecated Use `ExperimentalFileMkdirInput`. Removed in the next minor. */
+export type FileMkdirInput = ExperimentalFileMkdirInput
+
+/** @deprecated Use `ExperimentalFileMkdirOutput`. Removed in the next minor. */
+export type FileMkdirOutput = ExperimentalFileMkdirOutput
+
+/** @deprecated Use `ExperimentalFileRemoveInput`. Removed in the next minor. */
+export type FileRemoveInput = ExperimentalFileRemoveInput
+
+/** @deprecated Use `ExperimentalFileRemoveOutput`. Removed in the next minor. */
+export type FileRemoveOutput = ExperimentalFileRemoveOutput
+
+/** @deprecated Use `ExperimentalFileRenameInput`. Removed in the next minor. */
+export type FileRenameInput = ExperimentalFileRenameInput
+
+/** @deprecated Use `ExperimentalFileRenameOutput`. Removed in the next minor. */
+export type FileRenameOutput = ExperimentalFileRenameOutput
 
 /** @deprecated Use `ExperimentalFileWatchInput`. Removed in the next minor. */
 export type FileWatchInput = ExperimentalFileWatchInput

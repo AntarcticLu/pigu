@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use pigu_schema::provider::ProviderProtocol;
-use pigu_schema::session::{TokenCacheUsage, TokenUsage};
+use pigu_schema::session::{ResponseFormat, TokenCacheUsage, TokenUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -83,7 +83,7 @@ fn build_anthropic_body(request: &ChatRequest) -> (Value, bool) {
             } => {
                 pending_tool_results.push(json!({
                     "type": "tool_result",
-                    "tool_use_id": tool_call_id,
+                    "tool_use_id": sanitize_anthropic_tool_id(tool_call_id),
                     "content": content,
                     "is_error": is_error,
                 }));
@@ -167,7 +167,7 @@ fn build_anthropic_body(request: &ChatRequest) -> (Value, bool) {
                             arguments,
                         } => Some(json!({
                             "type": "tool_use",
-                            "id": id,
+                            "id": sanitize_anthropic_tool_id(id),
                             "name": name,
                             "input": arguments,
                         })),
@@ -205,13 +205,43 @@ fn build_anthropic_body(request: &ChatRequest) -> (Value, bool) {
     }
     body.insert("max_tokens".to_owned(), Value::from(max_tokens));
 
-    let system = request
+    let mut system = request
         .system
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(ref fmt) = request.response_format {
+        let constraint = match fmt {
+            ResponseFormat::Text => None,
+            ResponseFormat::JsonObject => Some(
+                "Output constraint: respond with ONLY a single valid JSON object. Do not wrap it in markdown code fences or include any prose outside the JSON object.".to_owned(),
+            ),
+            ResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                ..
+            } => {
+                let schema_str = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_owned());
+                let desc_part = description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "Output constraint: respond with ONLY a single valid JSON value matching schema `{name}`{desc_part}: {schema_str}. Do not wrap in markdown code fences or include any prose outside the JSON."
+                ))
+            }
+        };
+        if let Some(note) = constraint {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&note);
+        }
+    }
     if !system.is_empty() {
         body.insert(
             "system".to_owned(),
@@ -254,6 +284,24 @@ fn build_anthropic_body(request: &ChatRequest) -> (Value, bool) {
     (Value::Object(body), thinking_enabled)
 }
 
+fn sanitize_anthropic_tool_id(raw: &str) -> String {
+    let scrubbed: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if scrubbed.is_empty() {
+        "tool_0".to_owned()
+    } else {
+        scrubbed
+    }
+}
+
 fn is_manual_thinking_claude(model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     lower.contains("3-7")
@@ -266,6 +314,8 @@ fn is_manual_thinking_claude(model_id: &str) -> bool {
         || lower.contains("-4.2")
         || lower.contains("-4-5")
         || lower.contains("-4.5")
+        || lower.contains("-4-2025")
+        || lower.ends_with("-4")
 }
 
 fn apply_anthropic_thinking_variant(
@@ -429,20 +479,25 @@ async fn handle_anthropic_frame(
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| err_obj.to_string(), ToOwned::to_owned);
-            let status = if err_obj.get("type").and_then(Value::as_str) == Some("overloaded_error")
-            {
-                529
-            } else if err_obj.get("type").and_then(Value::as_str) == Some("rate_limit_error") {
-                429
-            } else {
-                502
+            let err_type = err_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (status, should_retry) = match err_type {
+                "overloaded_error" => (529, None),
+                "rate_limit_error" => (429, None),
+                "invalid_request_error" | "request_too_large" => (400, Some(false)),
+                "authentication_error" => (401, Some(false)),
+                "permission_error" | "billing_error" => (403, Some(false)),
+                "not_found_error" => (404, Some(false)),
+                _ => (502, None),
             };
             return Err(ProviderError::HttpStatus {
                 provider_id: provider_id.to_owned(),
                 status,
                 body: msg,
                 retry_after_ms: None,
-                should_retry: None,
+                should_retry,
             });
         }
         "message_start" => {
@@ -655,6 +710,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: Some(256),
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_a".into(),
             native_session_id: None,

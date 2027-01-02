@@ -72,8 +72,17 @@ export default function SessionMobileFiles(props: { session: MountedSession; scr
                     />
                   }
                 >
-                  <span dir="ltr" class="truncate">
-                    {getFilename(fileTabPath(file, id))}
+                  <span class="inline-flex items-center gap-1.5 min-w-0">
+                    <span dir="ltr" class="truncate">
+                      {getFilename(fileTabPath(file, id))}
+                    </span>
+                    {shared.drafts.dirty(props.session.key, fileTabPath(file, id)) ? (
+                      <span
+                        data-slot="file-tab-dirty-dot"
+                        class="size-1.5 shrink-0 rounded-full bg-[var(--v2-state-fg-info,#3b82f6)]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </span>
                 </Tabs.Trigger>
               )}

@@ -3,9 +3,11 @@ import {
   createSignal,
   ErrorBoundary,
   For,
+  lazy,
   Match,
   onCleanup,
   Show,
+  Suspense,
   Switch,
   untrack,
   type JSX,
@@ -38,6 +40,8 @@ import {
 import { FileViewer } from "@opencode/plugin/gui/file"
 import { ArtifactToolbar } from "./artifact-toolbar"
 
+const NotebookView = lazy(() => import("./notebook-view"))
+
 type ArtifactMode = "preview" | "source"
 
 /** Facts a viewer learns from the decoded media, shown in the toolbar. */
@@ -68,7 +72,7 @@ type MediaProps = {
 }
 
 /** Kinds that render a preview from their text and can toggle back to highlighted source. */
-const previewableKinds: readonly ArtifactKind[] = ["svg", "html", "markdown", "mermaid", "table"]
+const previewableKinds: readonly ArtifactKind[] = ["svg", "html", "markdown", "mermaid", "table", "notebook"]
 
 /**
  * Renders a loaded non-text file: media, documents, and data get a dedicated viewer with a toolbar;
@@ -81,21 +85,30 @@ export default function ArtifactView(props: {
   content: FileContent
   cacheKey?: string
   source: JSX.Element
+  forceSource?: boolean
+  onExitEdit?: () => void
 }) {
   const ctx = usePlugin()
   const locale = ctx.locale
   // Media the browser could not decode falls back to the binary placeholder.
   const initial: ViewerState = { mode: "preview", info: {}, undecodable: false }
-  // The viewer state belongs to one loaded content: a reloaded file starts from the preview again.
-  const [saved, setSaved] = createSignal({ ...initial, content: props.content })
+  // Preserve preview/source mode across saves of the same file; reset decode state on new bytes or path changes.
+  const [saved, setSaved] = createSignal({ ...initial, path: props.path, content: props.content })
 
   const state = () => {
     const value = saved()
 
-    return value.content === props.content ? value : initial
+    if (value.path !== props.path) return initial
+
+    if (value.content !== props.content) return { ...initial, mode: value.mode }
+
+    return value
   }
 
-  const change = (next: Partial<ViewerState>) => setSaved({ ...state(), ...next, content: props.content })
+  const change = (next: Partial<ViewerState>) =>
+    setSaved({ ...state(), ...next, path: props.path, content: props.content })
+
+  const effectiveMode = (): ArtifactMode => (props.forceSource && previewable() ? "source" : state().mode)
 
   const kind = createMemo<ArtifactKind | "binary">(() => {
     if (props.content.type === "binary" && !props.content.mimeType) return "binary"
@@ -180,12 +193,19 @@ export default function ArtifactView(props: {
             ? props.content.content
             : undefined
         }
-        mode={state().mode}
-        onModeChange={previewable() ? (mode) => change({ mode }) : undefined}
+        mode={effectiveMode()}
+        onModeChange={
+          previewable()
+            ? (mode) => {
+                if (mode === "preview" && props.forceSource) props.onExitEdit?.()
+                change({ mode })
+              }
+            : undefined
+        }
         meta={meta()}
         html={kind() === "html"}
       />
-      <Show when={!previewable() || state().mode === "preview"} fallback={props.source}>
+      <Show when={!previewable() || effectiveMode() === "preview"} fallback={props.source}>
         <Switch fallback={<ArtifactBinary path={props.path} size={size()} reason={state().reason} />}>
           <Match when={kind() === "image" || kind() === "svg"}>
             <ArtifactImage path={props.path} content={props.content} {...media} />
@@ -204,6 +224,20 @@ export default function ArtifactView(props: {
           </Match>
           <Match when={table()}>{(parsed) => <ArtifactTable parsed={parsed()} />}</Match>
           <Match when={kind() === "markdown" || kind() === "mermaid"}>{rendered()}</Match>
+          <Match when={kind() === "notebook"}>
+            <ErrorBoundary fallback={() => <ArtifactBinary path={props.path} size={size()} reason={ctx.t("view.loadFailed")} />}>
+              <Suspense fallback={<div class="px-6 py-4 text-text-weak">{ctx.t("common.loading")}…</div>}>
+                <NotebookView
+                  session={props.session}
+                  screen={props.screen}
+                  path={props.path}
+                  content={props.content}
+                  onInfo={(info) => change({ info })}
+                  onOpenSource={() => change({ mode: "source" })}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          </Match>
           {/* Keyed, so another viewer for the file mounts with bytes of its own. */}
           <Match when={viewer()} keyed>
             {(viewer) => (

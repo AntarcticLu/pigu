@@ -1999,12 +1999,49 @@ export interface FileApi<E = never> {
   readonly list: FileListOperation<E>
   readonly find: FileFindOperation<E>
 
+  /** @deprecated Use `client.experimental.file.mkdir`. Removed in the next minor. */
+  readonly mkdir: ExperimentalFileMkdirOperation<E>
+
+  /** @deprecated Use `client.experimental.file.remove`. Removed in the next minor. */
+  readonly remove: ExperimentalFileRemoveOperation<E>
+
+  /** @deprecated Use `client.experimental.file.rename`. Removed in the next minor. */
+  readonly rename: ExperimentalFileRenameOperation<E>
+
   /** @deprecated Use `client.experimental.file.watch`. Removed in the next minor. */
   readonly watch: ExperimentalFileWatchOperation<E>
 
   /** @deprecated Use `client.experimental.file.unwatch`. Removed in the next minor. */
   readonly unwatch: ExperimentalFileUnwatchOperation<E>
 }
+
+export type ExperimentalFileMkdirInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly path: string
+}
+export type ExperimentalFileMkdirOutput = { readonly location: Location.PublicRef; readonly data: FileSystem.Write }
+export type ExperimentalFileMkdirOperation<E = never> = (
+  input: ExperimentalFileMkdirInput,
+) => Effect.Effect<ExperimentalFileMkdirOutput, E>
+
+export type ExperimentalFileRemoveInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly path: string
+}
+export type ExperimentalFileRemoveOutput = { readonly location: Location.PublicRef; readonly data: FileSystem.Write }
+export type ExperimentalFileRemoveOperation<E = never> = (
+  input: ExperimentalFileRemoveInput,
+) => Effect.Effect<ExperimentalFileRemoveOutput, E>
+
+export type ExperimentalFileRenameInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly from: string
+  readonly to: string
+}
+export type ExperimentalFileRenameOutput = { readonly location: Location.PublicRef; readonly data: FileSystem.Write }
+export type ExperimentalFileRenameOperation<E = never> = (
+  input: ExperimentalFileRenameInput,
+) => Effect.Effect<ExperimentalFileRenameOutput, E>
 
 export type ExperimentalFileWatchInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
@@ -2025,6 +2062,9 @@ export type ExperimentalFileUnwatchOperation<E = never> = (
 ) => Effect.Effect<ExperimentalFileUnwatchOutput, E>
 
 export interface ExperimentalFileApi<E = never> {
+  readonly mkdir: ExperimentalFileMkdirOperation<E>
+  readonly remove: ExperimentalFileRemoveOperation<E>
+  readonly rename: ExperimentalFileRenameOperation<E>
   readonly watch: ExperimentalFileWatchOperation<E>
   readonly unwatch: ExperimentalFileUnwatchOperation<E>
 }
@@ -3288,6 +3328,33 @@ export type ProjectRemoveOutput = ExperimentalProjectRemoveOutput
 
 /** @deprecated Use `ExperimentalProjectRemoveOperation`. Removed in the next minor. */
 export type ProjectRemoveOperation<E = never> = ExperimentalProjectRemoveOperation<E>
+
+/** @deprecated Use `ExperimentalFileMkdirInput`. Removed in the next minor. */
+export type FileMkdirInput = ExperimentalFileMkdirInput
+
+/** @deprecated Use `ExperimentalFileMkdirOutput`. Removed in the next minor. */
+export type FileMkdirOutput = ExperimentalFileMkdirOutput
+
+/** @deprecated Use `ExperimentalFileMkdirOperation`. Removed in the next minor. */
+export type FileMkdirOperation<E = never> = ExperimentalFileMkdirOperation<E>
+
+/** @deprecated Use `ExperimentalFileRemoveInput`. Removed in the next minor. */
+export type FileRemoveInput = ExperimentalFileRemoveInput
+
+/** @deprecated Use `ExperimentalFileRemoveOutput`. Removed in the next minor. */
+export type FileRemoveOutput = ExperimentalFileRemoveOutput
+
+/** @deprecated Use `ExperimentalFileRemoveOperation`. Removed in the next minor. */
+export type FileRemoveOperation<E = never> = ExperimentalFileRemoveOperation<E>
+
+/** @deprecated Use `ExperimentalFileRenameInput`. Removed in the next minor. */
+export type FileRenameInput = ExperimentalFileRenameInput
+
+/** @deprecated Use `ExperimentalFileRenameOutput`. Removed in the next minor. */
+export type FileRenameOutput = ExperimentalFileRenameOutput
+
+/** @deprecated Use `ExperimentalFileRenameOperation`. Removed in the next minor. */
+export type FileRenameOperation<E = never> = ExperimentalFileRenameOperation<E>
 
 /** @deprecated Use `ExperimentalFileWatchInput`. Removed in the next minor. */
 export type FileWatchInput = ExperimentalFileWatchInput

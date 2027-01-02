@@ -27,6 +27,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -47,7 +48,11 @@ public final class PiguClient implements AutoCloseable {
     private final HttpClient http;
 
     private final Map<String, PiguToolHandler> toolHandlers = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, Object>> toolSpecs = new ConcurrentHashMap<>();
     private volatile Function<Map<String, Object>, Object> permissionHandler;
+    private final BiFunction<String, Map<String, Object>, Map<String, Object>> beforePromptHook;
+    private final Consumer<Map<String, Object>> afterTurnHook;
+    private final Consumer<Map<String, Object>> onToolCallHook;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean callbackStarted = new AtomicBoolean(false);
     private final CountDownLatch callbackReady = new CountDownLatch(1);
@@ -58,6 +63,8 @@ public final class PiguClient implements AutoCloseable {
         return t;
     });
 
+    private final ConfigNamespace config = new ConfigNamespace();
+    private final CredentialsNamespace credentials = new CredentialsNamespace();
     private final AgentsNamespace agents = new AgentsNamespace();
     private final ToolsNamespace tools = new ToolsNamespace();
     private final SessionsNamespace sessions = new SessionsNamespace();
@@ -80,6 +87,19 @@ public final class PiguClient implements AutoCloseable {
             String ownerId,
             Duration requestTimeout,
             Process managedProcess) {
+        this(baseUrl, password, directory, ownerId, requestTimeout, managedProcess, null, null, null);
+    }
+
+    PiguClient(
+            String baseUrl,
+            String password,
+            String directory,
+            String ownerId,
+            Duration requestTimeout,
+            Process managedProcess,
+            BiFunction<String, Map<String, Object>, Map<String, Object>> beforePromptHook,
+            Consumer<Map<String, Object>> afterTurnHook,
+            Consumer<Map<String, Object>> onToolCallHook) {
         this.baseUrl = baseUrl.replaceAll("/+$", "");
         this.directory = directory;
         this.authHeader = (password != null && !password.isEmpty())
@@ -90,10 +110,21 @@ public final class PiguClient implements AutoCloseable {
                 : "pigu-java-" + UUID.randomUUID().toString().replace("-", "");
         this.requestTimeout = requestTimeout != null ? requestTimeout : Duration.ofSeconds(120);
         this.managedProcess = managedProcess;
+        this.beforePromptHook = beforePromptHook;
+        this.afterTurnHook = afterTurnHook;
+        this.onToolCallHook = onToolCallHook;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(15))
                 .proxy(new LoopbackBypassProxySelector())
                 .build();
+    }
+
+    public ConfigNamespace config() {
+        return config;
+    }
+
+    public CredentialsNamespace credentials() {
+        return credentials;
     }
 
     public String baseUrl() {
@@ -176,6 +207,14 @@ public final class PiguClient implements AutoCloseable {
         return PiguJson.asMapList(PiguJson.asMap(requestJson("GET", "/api/provider", null)).get("data"));
     }
 
+    public Map<String, Object> configureProvider(Map<String, Object> configInput) {
+        return PiguJson.asMap(PiguJson.asMap(requestJson("POST", "/api/sdk/provider", configInput)).get("data"));
+    }
+
+    public void removeProvider(String providerId) {
+        requestJson("DELETE", "/api/sdk/provider/" + encode(providerId), null);
+    }
+
     public List<Map<String, Object>> models() {
         return PiguJson.asMapList(PiguJson.asMap(requestJson("GET", "/api/model", null)).get("data"));
     }
@@ -196,6 +235,7 @@ public final class PiguClient implements AutoCloseable {
         }
         boolean hadTools = !toolHandlers.isEmpty();
         toolHandlers.clear();
+        toolSpecs.clear();
         permissionHandler = null;
         if (hadTools) {
             try {
@@ -221,6 +261,42 @@ public final class PiguClient implements AutoCloseable {
     // =========================================================================
     // Namespaces
     // =========================================================================
+
+    public final class ConfigNamespace {
+        public Object get() {
+            return requestJson("GET", "/api/config", null);
+        }
+
+        public void update(Map<String, Object> patch) {
+            requestJson("PATCH", "/api/experimental/config", patch != null ? patch : PiguJson.obj());
+        }
+    }
+
+    public final class CredentialsNamespace {
+        public List<Map<String, Object>> list() {
+            return PiguJson.asMapList(PiguJson.asMap(requestJson("GET", "/api/credential", null)).get("data"));
+        }
+
+        public Map<String, Object> create(Map<String, Object> payload) {
+            return PiguJson.asMap(PiguJson.asMap(requestJson("POST", "/api/credential", payload)).get("data"));
+        }
+
+        public void connectKey(String integrationId, String key, String label, Map<String, Object> metadata) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("key", key);
+            if (label != null && !label.isEmpty()) {
+                payload.put("label", label);
+            }
+            if (metadata != null) {
+                payload.put("metadata", metadata);
+            }
+            requestJson("POST", "/api/integration/" + encode(integrationId) + "/connect/key", payload);
+        }
+
+        public void remove(String credentialId) {
+            requestJson("DELETE", "/api/credential/" + encode(credentialId), null);
+        }
+    }
 
     public final class AgentsNamespace {
         public List<Map<String, Object>> list() {
@@ -275,16 +351,19 @@ public final class PiguClient implements AutoCloseable {
             if (timeoutMs != null) {
                 spec.put("timeoutMs", timeoutMs);
             }
+            toolSpecs.put(name, spec);
             return PiguJson.asMap(PiguJson.asMap(requestJson("POST", "/api/sdk/tool", spec)).get("data"));
         }
 
         public void unregister(String name) {
             toolHandlers.remove(name);
+            toolSpecs.remove(name);
             requestJson("DELETE", "/api/sdk/tool/" + encode(name), null);
         }
 
         public List<Object> unregisterAll() {
             toolHandlers.clear();
+            toolSpecs.clear();
             Map<String, Object> res = PiguJson.asMap(
                     requestJson("DELETE", "/api/sdk/tool?ownerID=" + encode(ownerId), null));
             return PiguJson.asList(PiguJson.asMap(res.get("data")).get("removed"));
@@ -322,9 +401,16 @@ public final class PiguClient implements AutoCloseable {
         }
 
         public List<Map<String, Object>> list(int limit, String search) {
+            return list(limit, search, null);
+        }
+
+        public List<Map<String, Object>> list(int limit, String search, String namespace) {
             StringBuilder q = new StringBuilder("/api/session?limit=").append(limit);
             if (search != null && !search.isEmpty()) {
                 q.append("&search=").append(encode(search));
+            }
+            if (namespace != null && !namespace.isEmpty()) {
+                q.append("&namespace=").append(encode(namespace));
             }
             return PiguJson.asMapList(PiguJson.asMap(requestJson("GET", q.toString(), null)).get("data"));
         }
@@ -347,8 +433,15 @@ public final class PiguClient implements AutoCloseable {
         }
 
         public Map<String, Object> prompt(String sessionId, Map<String, Object> payload) {
+            Map<String, Object> effective = payload;
+            if (beforePromptHook != null) {
+                Map<String, Object> hooked = beforePromptHook.apply(sessionId, payload);
+                if (hooked != null) {
+                    effective = hooked;
+                }
+            }
             return PiguJson.asMap(PiguJson.asMap(
-                    requestJson("POST", "/api/session/" + encode(sessionId) + "/prompt", payload)).get("data"));
+                    requestJson("POST", "/api/session/" + encode(sessionId) + "/prompt", effective)).get("data"));
         }
 
         public void waitIdle(String sessionId) {
@@ -505,6 +598,7 @@ public final class PiguClient implements AutoCloseable {
             StringBuilder reasoning = new StringBuilder();
             Map<String, Map<String, Object>> byCallId = new LinkedHashMap<>();
             List<Map<String, Object>> anonTools = new ArrayList<>();
+            Map<String, Object> usage = emptyUsage();
             String[] outcome = {"succeeded"};
             String[] errorMsg = {null};
 
@@ -513,6 +607,11 @@ public final class PiguClient implements AutoCloseable {
                 switch (kind) {
                     case "text" -> text.append(PiguJson.asString(item.get("delta")));
                     case "reasoning" -> reasoning.append(PiguJson.asString(item.get("delta")));
+                    case "usage" -> {
+                        if (item.get("usage") instanceof Map<?, ?> um) {
+                            accumulateUsage(usage, PiguJson.asMap(um));
+                        }
+                    }
                     case "tool_called" -> {
                         Map<String, Object> rec = new LinkedHashMap<>();
                         String cid = PiguJson.asString(item.get("callID"));
@@ -537,11 +636,16 @@ public final class PiguClient implements AutoCloseable {
                             byCallId.get(cid).put("error", item.get("error"));
                         }
                     }
+                    case "completed" -> overrideUsageIfNonZero(usage, item.get("usage"));
                     case "failed" -> {
                         outcome[0] = "failed";
                         errorMsg[0] = PiguJson.asString(item.get("message"));
+                        overrideUsageIfNonZero(usage, item.get("usage"));
                     }
-                    case "interrupted" -> outcome[0] = "interrupted";
+                    case "interrupted" -> {
+                        outcome[0] = "interrupted";
+                        overrideUsageIfNonZero(usage, item.get("usage"));
+                    }
                     default -> {
                         // ignore informational events
                     }
@@ -550,13 +654,19 @@ public final class PiguClient implements AutoCloseable {
 
             List<Map<String, Object>> toolCalls = new ArrayList<>(byCallId.values());
             toolCalls.addAll(anonTools);
+            String finalText = text.toString();
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("sessionID", sessionId);
-            out.put("text", text.toString());
+            out.put("text", finalText);
             out.put("reasoning", reasoning.toString());
             out.put("toolCalls", toolCalls);
+            out.put("usage", usage);
+            out.put("json", tryParseStructuredJson(finalText));
             out.put("outcome", outcome[0]);
             out.put("error", errorMsg[0]);
+            if (afterTurnHook != null) {
+                afterTurnHook.accept(out);
+            }
             return out;
         }
     }
@@ -668,6 +778,10 @@ public final class PiguClient implements AutoCloseable {
         }
 
         public Map<String, Object> toggle(String id, Boolean enabled, Boolean pinned) {
+            return toggle(id, enabled, pinned, null);
+        }
+
+        public Map<String, Object> toggle(String id, Boolean enabled, Boolean pinned, String namespace) {
             Map<String, Object> params = new LinkedHashMap<>();
             params.put("id", id);
             if (enabled != null) {
@@ -676,11 +790,21 @@ public final class PiguClient implements AutoCloseable {
             if (pinned != null) {
                 params.put("pinned", pinned);
             }
+            if (namespace != null && !namespace.isEmpty()) {
+                params.put("namespace", namespace);
+            }
             return PiguJson.asMap(rpc("toggle", params));
         }
 
         public boolean remove(String id) {
-            return PiguJson.asBool(rpc("remove", PiguJson.obj("id", id)));
+            return remove(id, null);
+        }
+
+        public boolean remove(String id, String namespace) {
+            Map<String, Object> params = (namespace != null && !namespace.isEmpty())
+                    ? PiguJson.obj("id", id, "namespace", namespace)
+                    : PiguJson.obj("id", id);
+            return PiguJson.asBool(rpc("remove", params));
         }
     }
 
@@ -893,6 +1017,8 @@ public final class PiguClient implements AutoCloseable {
     }
 
     private void runCallbackLoop() {
+        boolean wasConnected = false;
+        long backoffMs = 300L;
         while (!closed.get()) {
             HttpRequest req = baseRequestBuilder("/api/event?types=" + encode("sdk.tool.requested,permission.asked"))
                     .header("Accept", "text/event-stream")
@@ -902,7 +1028,8 @@ public final class PiguClient implements AutoCloseable {
                 HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
                 if (resp.statusCode() >= 400) {
                     resp.body().close();
-                    Thread.sleep(500);
+                    Thread.sleep(backoffMs);
+                    backoffMs = Math.min(backoffMs * 2L, 5_000L);
                     continue;
                 }
                 try (InputStream in = resp.body();
@@ -921,6 +1048,17 @@ public final class PiguClient implements AutoCloseable {
                                 }
                                 String evType = PiguJson.asString(ev.get("type"));
                                 if ("server.connected".equals(evType)) {
+                                    backoffMs = 300L;
+                                    if (wasConnected && !toolSpecs.isEmpty()) {
+                                        for (Map<String, Object> spec : toolSpecs.values()) {
+                                            try {
+                                                requestJson("POST", "/api/sdk/tool", spec);
+                                            } catch (RuntimeException ignored) {
+                                                // best-effort re-registration on reconnect
+                                            }
+                                        }
+                                    }
+                                    wasConnected = true;
                                     callbackReady.countDown();
                                 } else if ("sdk.tool.requested".equals(evType)) {
                                     Map<String, Object> data = PiguJson.asMap(ev.get("data"));
@@ -944,6 +1082,10 @@ public final class PiguClient implements AutoCloseable {
                         }
                     }
                 }
+                if (!closed.get()) {
+                    Thread.sleep(backoffMs);
+                    backoffMs = Math.min(backoffMs * 2L, 5_000L);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -952,7 +1094,8 @@ public final class PiguClient implements AutoCloseable {
                     break;
                 }
                 try {
-                    Thread.sleep(500);
+                    Thread.sleep(backoffMs);
+                    backoffMs = Math.min(backoffMs * 2L, 5_000L);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -978,6 +1121,9 @@ public final class PiguClient implements AutoCloseable {
             return;
         }
         try {
+            if (onToolCallHook != null) {
+                onToolCallHook.accept(data);
+            }
             Object result = handler.execute(PiguJson.asMap(data.get("input")));
             tools.reply(callId, result != null ? result : "ok", null);
         } catch (Exception err) {
@@ -1017,6 +1163,104 @@ public final class PiguClient implements AutoCloseable {
         }
     }
 
+    static Map<String, Object> emptyUsage() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("input", 0L);
+        m.put("output", 0L);
+        m.put("reasoning", 0L);
+        m.put("cacheRead", 0L);
+        m.put("cacheWrite", 0L);
+        m.put("total", 0L);
+        m.put("cost", 0.0);
+        return m;
+    }
+
+    static Map<String, Object> extractTurnUsage(Map<String, Object> data) {
+        if (!(data.get("tokens") instanceof Map<?, ?> tokensRaw)) {
+            return null;
+        }
+        Map<String, Object> tokens = PiguJson.asMap(tokensRaw);
+        long inp = toLong(tokens.get("input"));
+        long out = toLong(tokens.get("output"));
+        long reas = toLong(tokens.get("reasoning"));
+        long cr = 0L;
+        long cw = 0L;
+        if (tokens.get("cache") instanceof Map<?, ?> cacheRaw) {
+            Map<String, Object> cache = PiguJson.asMap(cacheRaw);
+            cr = toLong(cache.get("read"));
+            cw = toLong(cache.get("write"));
+        }
+        double cost = data.get("cost") instanceof Number n ? n.doubleValue() : 0.0;
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("input", inp);
+        m.put("output", out);
+        m.put("reasoning", reas);
+        m.put("cacheRead", cr);
+        m.put("cacheWrite", cw);
+        m.put("total", inp + out + reas + cr + cw);
+        m.put("cost", cost);
+        return m;
+    }
+
+    static void accumulateUsage(Map<String, Object> target, Map<String, Object> delta) {
+        long inp = toLong(target.get("input")) + toLong(delta.get("input"));
+        long out = toLong(target.get("output")) + toLong(delta.get("output"));
+        long reas = toLong(target.get("reasoning")) + toLong(delta.get("reasoning"));
+        long cr = toLong(target.get("cacheRead")) + toLong(delta.get("cacheRead"));
+        long cw = toLong(target.get("cacheWrite")) + toLong(delta.get("cacheWrite"));
+        double cost = toDouble(target.get("cost")) + toDouble(delta.get("cost"));
+        target.put("input", inp);
+        target.put("output", out);
+        target.put("reasoning", reas);
+        target.put("cacheRead", cr);
+        target.put("cacheWrite", cw);
+        target.put("total", inp + out + reas + cr + cw);
+        target.put("cost", cost);
+    }
+
+    static void overrideUsageIfNonZero(Map<String, Object> target, Object maybeUsage) {
+        if (maybeUsage instanceof Map<?, ?> um) {
+            Map<String, Object> u = PiguJson.asMap(um);
+            if (toLong(u.get("total")) > 0L) {
+                target.clear();
+                target.putAll(u);
+            }
+        }
+    }
+
+    static Object tryParseStructuredJson(String text) {
+        if (text == null) {
+            return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        String candidate = trimmed;
+        if (candidate.startsWith("```") && candidate.endsWith("```")) {
+            int firstNl = candidate.indexOf('\n');
+            if (firstNl > 0 && candidate.length() > firstNl + 4) {
+                candidate = candidate.substring(firstNl + 1, candidate.length() - 3).trim();
+            }
+        }
+        if (!candidate.startsWith("{") && !candidate.startsWith("[")) {
+            return null;
+        }
+        try {
+            return PiguJson.parse(candidate);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static long toLong(Object value) {
+        return value instanceof Number n ? n.longValue() : 0L;
+    }
+
+    private static double toDouble(Object value) {
+        return value instanceof Number n ? n.doubleValue() : 0.0;
+    }
+
     static Map<String, Object> mapStreamEvent(String sessionId, Map<String, Object> event) {
         String evType = PiguJson.asString(event.get("type"));
         Map<String, Object> data = PiguJson.asMap(event.get("data"));
@@ -1028,14 +1272,14 @@ public final class PiguClient implements AutoCloseable {
             case "session.tool.called" -> PiguJson.obj(
                     "type", "tool_called",
                     "name", PiguJson.asString(data.get("name")),
-                    "callID", data.get("callID"),
+                    "callID", data.get("callID") != null ? data.get("callID") : data.get("id"),
                     "input", data.get("input"),
                     "event", event);
             case "session.tool.success" -> PiguJson.obj(
                     "type", "tool_success",
                     "name", PiguJson.asString(data.get("name")),
-                    "callID", data.get("callID"),
-                    "output", data.get("output"),
+                    "callID", data.get("callID") != null ? data.get("callID") : data.get("id"),
+                    "output", data.containsKey("output") ? data.get("output") : data.get("content"),
                     "event", event);
             case "session.tool.failed" -> {
                 Object errObj = data.get("error");
@@ -1045,22 +1289,33 @@ public final class PiguClient implements AutoCloseable {
                 yield PiguJson.obj(
                         "type", "tool_failed",
                         "name", PiguJson.asString(data.get("name")),
-                        "callID", data.get("callID"),
+                        "callID", data.get("callID") != null ? data.get("callID") : data.get("id"),
                         "error", msg,
                         "event", event);
             }
+            case "session.step.ended" -> {
+                Map<String, Object> usage = extractTurnUsage(data);
+                yield usage != null
+                        ? PiguJson.obj("type", "usage", "usage", usage, "event", event)
+                        : PiguJson.obj("type", "event", "event", event);
+            }
             case "permission.asked" -> PiguJson.obj("type", "permission_asked", "request", data, "event", event);
             case "session.execution.succeeded" -> PiguJson.obj(
-                    "type", "completed", "sessionID", sessionId, "event", event);
+                    "type", "completed", "sessionID", sessionId, "usage", extractTurnUsage(data), "event", event);
             case "session.execution.failed" -> {
                 Object errObj = data.get("error");
                 String msg = errObj instanceof Map<?, ?>
                         ? PiguJson.asString(PiguJson.asMap(errObj).get("message"))
                         : "Session execution failed";
-                yield PiguJson.obj("type", "failed", "sessionID", sessionId, "message", msg, "event", event);
+                yield PiguJson.obj(
+                        "type", "failed",
+                        "sessionID", sessionId,
+                        "message", msg,
+                        "usage", extractTurnUsage(data),
+                        "event", event);
             }
             case "session.execution.interrupted" -> PiguJson.obj(
-                    "type", "interrupted", "sessionID", sessionId, "event", event);
+                    "type", "interrupted", "sessionID", sessionId, "usage", extractTurnUsage(data), "event", event);
             default -> PiguJson.obj("type", "event", "event", event);
         };
     }

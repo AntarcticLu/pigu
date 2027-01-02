@@ -1,4 +1,4 @@
-//! Dynamic tool registry combining built-in tools, top-level VS Code bridge tools, and live MCP tools.
+//! Dynamic tool registry combining built-in tools, host tools, SDK callback tools, and live MCP tools.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -10,7 +10,6 @@ use crate::builtins::all_builtin_tools;
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpManager;
 use crate::traits::{Tool, ToolContext, ToolOutput};
-use crate::vscode::{all_vscode_tools, default_bridge_config_path, read_bridge_config};
 
 #[derive(Clone)]
 struct SdkRegisteredTool {
@@ -23,12 +22,24 @@ struct SdkRegisteredTool {
 #[derive(Clone)]
 pub struct ToolRegistry {
     builtins: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
-    vscode_tools: Arc<BTreeMap<String, Arc<dyn Tool>>>,
+    host_tools: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
     sdk_tools: Arc<RwLock<BTreeMap<String, SdkRegisteredTool>>>,
     mcp: McpManager,
 }
 
 impl ToolRegistry {
+    /// Builds an empty tool registry containing zero built-in host filesystem/shell tools,
+    /// intended for embedded server hosts that register only explicit native tools and/or MCP tools.
+    #[must_use]
+    pub fn empty(mcp: McpManager) -> Self {
+        Self {
+            builtins: Arc::new(RwLock::new(BTreeMap::new())),
+            host_tools: Arc::new(RwLock::new(BTreeMap::new())),
+            sdk_tools: Arc::new(RwLock::new(BTreeMap::new())),
+            mcp,
+        }
+    }
+
     /// Builds the standard Pigu tool registry wired to `mcp`.
     #[must_use]
     pub fn with_defaults(mcp: McpManager) -> Self {
@@ -36,31 +47,43 @@ impl ToolRegistry {
         for tool in all_builtin_tools() {
             builtins.insert(tool.name().to_owned(), tool);
         }
-        let mut vscode_tools = BTreeMap::new();
-        for tool in all_vscode_tools() {
-            vscode_tools.insert(tool.name().to_owned(), tool);
-        }
         Self {
             builtins: Arc::new(RwLock::new(builtins)),
-            vscode_tools: Arc::new(vscode_tools),
+            host_tools: Arc::new(RwLock::new(BTreeMap::new())),
             sdk_tools: Arc::new(RwLock::new(BTreeMap::new())),
             mcp,
         }
     }
 
-    /// Registers an additional custom tool (e.g. Phase 3 `SubAgent` / Team tools or test tools).
+    /// Registers an additional built-in/extension tool (e.g. `SubAgent` / Team tools or test tools).
     pub fn register_tool(&self, tool: Arc<dyn Tool>) {
         if let Ok(mut guard) = self.builtins.write() {
             guard.insert(tool.name().to_owned(), tool);
         }
     }
 
-    /// Returns `true` if `name` is already registered as a built-in or VS Code bridge tool.
+    /// Registers a host-provided native Rust tool (e.g. domain tools injected by an embedded server).
+    ///
+    /// Host tools are treated on par with SDK/MCP tools under `ToolProfile::Chat` and can be
+    /// selectively allowlisted under `ToolProfile::None`, while still never overriding server-blocked
+    /// host-privileged tool names.
+    pub fn register_host_tool(&self, tool: Arc<dyn Tool>) {
+        if let Ok(mut guard) = self.host_tools.write() {
+            guard.insert(tool.name().to_owned(), tool);
+        }
+    }
+
+    /// Returns `true` if `name` is registered as an embedded host native tool.
+    #[must_use]
+    pub fn is_host_tool(&self, name: &str) -> bool {
+        self.host_tools
+            .read()
+            .is_ok_and(|guard| guard.contains_key(name))
+    }
+
+    /// Returns `true` if `name` is already registered as a built-in tool.
     #[must_use]
     pub fn has_builtin(&self, name: &str) -> bool {
-        if self.vscode_tools.contains_key(name) {
-            return true;
-        }
         self.builtins
             .read()
             .is_ok_and(|guard| guard.contains_key(name))
@@ -125,9 +148,6 @@ impl ToolRegistry {
     }
 
     /// Collects all tool definitions available for a session step.
-    ///
-    /// Automatically omits `vscode_*` tools in headless environments (no `bridge.json`) and in
-    /// delegated child sessions (`!is_top_level_session`).
     pub async fn definitions_for(&self, ctx: &ToolContext) -> Vec<ToolDefinition> {
         let mut defs: Vec<ToolDefinition> = self
             .builtins
@@ -135,10 +155,8 @@ impl ToolRegistry {
             .map(|guard| guard.values().map(|t| t.definition()).collect())
             .unwrap_or_default();
 
-        if ctx.is_top_level_session
-            && read_bridge_config(&default_bridge_config_path(&ctx.home_dir)).is_some()
-        {
-            defs.extend(self.vscode_tools.values().map(|t| t.definition()));
+        if let Ok(guard) = self.host_tools.read() {
+            defs.extend(guard.values().map(|t| t.definition()));
         }
 
         if let Ok(guard) = self.sdk_tools.read() {
@@ -173,7 +191,12 @@ impl ToolRegistry {
         if let Some(tool) = builtin {
             return tool.execute(input, ctx).await;
         }
-        if let Some(tool) = self.vscode_tools.get(name) {
+        let host_tool = self
+            .host_tools
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(name).cloned());
+        if let Some(tool) = host_tool {
             return tool.execute(input, ctx).await;
         }
         let sdk_tool = self.sdk_tools.read().ok().and_then(|guard| {
@@ -227,6 +250,9 @@ mod tests {
             http_client: reqwest::Client::new(),
             permission_checker: None,
             form_prompter: None,
+            session_metadata: None,
+            turn_metadata: None,
+            extensions: Arc::new(crate::traits::ToolExtensions::new()),
             cancel: CancellationToken::new(),
         }
     }
@@ -305,5 +331,49 @@ mod tests {
             .unwrap();
         let todo_read = registry.execute("todo", json!({}), &ctx).await.unwrap();
         assert!(todo_read.as_combined_text().contains("Finish Phase 2"));
+    }
+
+    #[tokio::test]
+    async fn empty_registry_excludes_builtins_and_executes_host_tools() {
+        struct CustomHostTool;
+        #[async_trait::async_trait]
+        impl Tool for CustomHostTool {
+            fn name(&self) -> &'static str {
+                "pipenet_query"
+            }
+            fn description(&self) -> &'static str {
+                "Custom domain query"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object", "properties": {} })
+            }
+            async fn execute(&self, _input: Value, ctx: &ToolContext) -> ToolResult<ToolOutput> {
+                let tag = ctx.extension::<String>().map_or("none", String::as_str);
+                Ok(ToolOutput::text(format!("host:{tag}")))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut ctx = test_ctx(&dir);
+        ctx.extensions = Arc::new(crate::traits::ToolExtensions::new().with("orgA".to_owned()));
+
+        let registry = ToolRegistry::empty(McpManager::new());
+        assert!(!registry.has_builtin("bash"));
+        assert!(!registry.has_builtin("read"));
+        assert_eq!(registry.definitions_for(&ctx).await.len(), 0);
+
+        registry.register_host_tool(Arc::new(CustomHostTool));
+        assert!(registry.is_host_tool("pipenet_query"));
+        assert!(!registry.has_builtin("pipenet_query"));
+
+        let defs = registry.definitions_for(&ctx).await;
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "pipenet_query");
+
+        let out = registry
+            .execute("pipenet_query", json!({}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.as_combined_text(), "host:orgA");
     }
 }

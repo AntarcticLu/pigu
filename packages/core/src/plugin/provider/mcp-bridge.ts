@@ -56,7 +56,7 @@ export function shouldExposeCoreToolToMcp(
     readonly name: string
     readonly options?: Tool.Options
   },
-  options?: { readonly enableSubagent?: boolean; readonly enableSwarm?: boolean; readonly enableVsCode?: boolean },
+  options?: { readonly enableSubagent?: boolean; readonly enableSwarm?: boolean },
 ): boolean {
   const fullName = effectiveName(tool)
 
@@ -65,8 +65,6 @@ export function shouldExposeCoreToolToMcp(
   const ns = tool.options?.namespace
 
   if (options?.enableSwarm && ns === "swarm") return true
-
-  if (options?.enableVsCode && ns === "vscode") return true
 
   if (ns === "sandbox" || ns === "memory") return true
 
@@ -144,7 +142,6 @@ export type BridgeLease = {
   readonly stdioArgs: readonly string[]
   readonly enableSubagent?: boolean
   readonly enableSwarm?: boolean
-  readonly enableVsCode?: boolean
   readonly availableSubagents?: readonly string[]
   readonly release: () => void
 }
@@ -157,7 +154,6 @@ type ActiveLease = {
   readonly expiresAt: number
   readonly enableSubagent?: boolean
   readonly enableSwarm?: boolean
-  readonly enableVsCode?: boolean
   readonly onToolCall?: (toolName: string) => void
 }
 
@@ -359,7 +355,6 @@ export type BridgeServer = {
     readonly home: string
     readonly enableSubagent?: boolean
     readonly enableSwarm?: boolean
-    readonly enableVsCode?: boolean
     readonly onToolCall?: (toolName: string) => void
   }) => Promise<BridgeLease>
   readonly close: () => Promise<void>
@@ -436,7 +431,6 @@ export function createBridgeServer(deps: {
           !shouldExposeCoreToolToMcp(tool, {
             enableSubagent: exposeSubagent,
             enableSwarm: lease?.enableSwarm,
-            enableVsCode: lease?.enableVsCode,
           })
         )
           return
@@ -809,7 +803,6 @@ export function createBridgeServer(deps: {
         expiresAt,
         enableSubagent: input.enableSubagent,
         enableSwarm: input.enableSwarm,
-        enableVsCode: input.enableVsCode,
         onToolCall: input.onToolCall,
       }
       leases.set(token, lease)
@@ -846,7 +839,6 @@ export function createBridgeServer(deps: {
         stdioArgs: stdio.args,
         enableSubagent: input.enableSubagent,
         enableSwarm: input.enableSwarm,
-        enableVsCode: input.enableVsCode,
         availableSubagents,
         release,
       }

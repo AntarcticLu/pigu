@@ -6,7 +6,7 @@ use axum::routing::{delete, get, patch, post, put};
 use tokio::net::TcpListener;
 use tracing::info;
 
-use crate::auth::basic_auth_middleware;
+use crate::auth::{basic_auth_middleware, cors_middleware};
 use crate::handlers;
 use crate::phase2_handlers;
 use crate::phase3_handlers;
@@ -26,6 +26,34 @@ pub fn build_strangler_router(state: PiguServerState) -> Router {
         .route("/api/fs/find", get(handlers::fs_find))
         .route("/api/fs/read/{*path}", get(handlers::fs_read))
         .route("/api/experimental/fs/write", post(handlers::fs_write))
+        .route("/api/experimental/fs/mkdir", post(handlers::fs_mkdir))
+        .route("/api/experimental/fs/remove", delete(handlers::fs_remove))
+        .route("/api/experimental/fs/rename", post(handlers::fs_rename))
+        .route(
+            "/api/experimental/fs/watch",
+            post(handlers::fs_watch_noop).delete(handlers::fs_watch_noop),
+        )
+        // Jupyter / Python Notebook kernels
+        .route(
+            "/api/experimental/notebook/kernels",
+            get(handlers::notebook_kernels),
+        )
+        .route(
+            "/api/experimental/notebook/execute",
+            post(handlers::notebook_execute),
+        )
+        .route(
+            "/api/experimental/notebook/interrupt",
+            post(handlers::notebook_interrupt),
+        )
+        .route(
+            "/api/experimental/notebook/restart",
+            post(handlers::notebook_restart),
+        )
+        .route(
+            "/api/experimental/notebook/kernel",
+            delete(handlers::notebook_shutdown),
+        )
         // Git / VCS read routes
         .route("/api/vcs", get(handlers::vcs_get))
         .route("/api/vcs/base", get(handlers::vcs_base_handler))
@@ -160,6 +188,14 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
         .route(
             "/api/sdk/tool/call/{call_id}/reply",
             post(sdk_handlers::sdk_tool_call_reply),
+        )
+        .route(
+            "/api/sdk/provider",
+            post(sdk_handlers::sdk_provider_configure),
+        )
+        .route(
+            "/api/sdk/provider/{provider_id}",
+            delete(sdk_handlers::sdk_provider_remove),
         )
         // Phase 2: Sessions, Inbox, Messages, Execution Control
         .route(
@@ -514,7 +550,11 @@ pub fn build_standalone_router(state: PiguServerState) -> Router {
 
     build_strangler_router(state.clone())
         .merge(db_routes)
-        .layer(middleware::from_fn_with_state(state, basic_auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            basic_auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(state, cors_middleware))
 }
 
 /// Binds a TCP listener and runs the standalone Pigu Rust HTTP/WebSocket server until shutdown.
@@ -588,6 +628,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: None,
+            cors_origins: Vec::new(),
         };
         let app = build_standalone_router(PiguServerState::with_db(cfg, db));
 
@@ -725,6 +766,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: Some("topsecret".into()),
+            cors_origins: Vec::new(),
         };
         let state = PiguServerState::with_db(cfg, db);
         let app = build_standalone_router(state.clone());
@@ -931,6 +973,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: None,
+            cors_origins: Vec::new(),
         };
         let state = PiguServerState::with_engine_parts(cfg, db, providers, McpManager::new(), true);
         let app = build_standalone_router(state.clone());
@@ -1170,6 +1213,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: None,
+            cors_origins: Vec::new(),
         };
         let state = PiguServerState::with_db(cfg, db);
         let app = build_standalone_router(state.clone());
@@ -1479,6 +1523,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: None,
+            cors_origins: Vec::new(),
         };
         let state = PiguServerState::with_engine_parts(
             cfg,
@@ -1782,6 +1827,7 @@ mod tests {
             memory_data_dir: dir.path().join("data"),
             advertised_urls: vec!["http://127.0.0.1:4096".into()],
             password: None,
+            cors_origins: Vec::new(),
         };
         let state = PiguServerState::with_engine_parts(cfg, db, providers, McpManager::new(), true);
         let app = build_standalone_router(state.clone());
@@ -2014,5 +2060,221 @@ mod tests {
         assert_eq!(del_agent.status(), StatusCode::NO_CONTENT);
 
         state.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn strangler_router_supports_fs_mkdir_and_remove() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("docs");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let cfg = PiguServerConfig {
+            default_directory: workspace.clone(),
+            home_dir: dir.path().join("home"),
+            config_dir: dir.path().join("config"),
+            memory_data_dir: dir.path().join("data"),
+            advertised_urls: vec!["http://127.0.0.1:4096".into()],
+            password: None,
+            cors_origins: Vec::new(),
+        };
+        let app = build_strangler_router(PiguServerState::stateless(cfg));
+
+        // 1. Create folder via POST /api/experimental/fs/mkdir
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/experimental/fs/mkdir?path=projects/q4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(workspace.join("projects/q4").is_dir());
+
+        // 2. Write a file inside the folder
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/experimental/fs/write?path=projects/q4/plan.md")
+                    .body(Body::from("# Q4 Plan"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(workspace.join("projects/q4/plan.md").is_file());
+
+        // 2b. Rename the file via POST /api/experimental/fs/rename
+        let rename = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/experimental/fs/rename?from=projects/q4/plan.md&to=projects/q4/roadmap.md")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rename.status(), StatusCode::OK);
+        assert!(!workspace.join("projects/q4/plan.md").exists());
+        assert!(workspace.join("projects/q4/roadmap.md").is_file());
+
+        // 2c. Renaming onto an existing path returns 409 Conflict
+        std::fs::write(workspace.join("projects/q4/other.md"), "other").unwrap();
+        let conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/experimental/fs/rename?from=projects/q4/roadmap.md&to=projects/q4/other.md")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // 3. Reject removing root or escaping path
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/experimental/fs/remove?path=..")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Delete the whole non-empty directory via DELETE /api/experimental/fs/remove
+        let del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/experimental/fs/remove?path=projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(!workspace.join("projects").exists());
+
+        // 5. Removing again returns 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/experimental/fs/remove?path=projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn standalone_router_enforces_cors_and_handles_options_preflight_before_auth() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+        let cfg = PiguServerConfig {
+            default_directory: workspace,
+            home_dir: dir.path().join("home"),
+            config_dir: dir.path().join("config"),
+            memory_data_dir: dir.path().join("data"),
+            advertised_urls: vec!["http://127.0.0.1:4096".into()],
+            password: Some("topsecret".into()),
+            cors_origins: vec!["https://studio.example.test".into()],
+        };
+        let app = build_standalone_router(PiguServerState::with_db(cfg, db));
+
+        // 1. OPTIONS preflight from loopback succeeds with 204 even without Basic Auth.
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/info")
+                    .header("origin", "http://127.0.0.1:14200")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization, content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:14200")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 2. Unauthenticated request still gets 401 AND includes CORS headers for allowed origin.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/info")
+                    .header("origin", "https://studio.example.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://studio.example.test")
+        );
+
+        // 3. Untrusted origin and spoofed loopback prefix receive no Allow-Origin header.
+        for bad_origin in ["https://evil.example", "http://127.0.0.1:80.evil.example"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/global/health")
+                        .header("origin", bad_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                resp.headers().get("access-control-allow-origin").is_none(),
+                "expected no CORS header for {bad_origin}"
+            );
+        }
     }
 }

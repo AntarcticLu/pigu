@@ -130,9 +130,95 @@ export interface TokenUsage {
   }
 }
 
+export type ToolProfile = "full" | "chat" | "none"
+
+export type ProviderProtocol = "openai-chat" | "openai-responses" | "anthropic" | "gemini"
+
+export type ResponseFormat =
+  | { readonly type: "text" }
+  | { readonly type: "json_object" }
+  | {
+      readonly type: "json_schema"
+      readonly name: string
+      readonly description?: string
+      readonly schema: JsonObject
+      readonly strict?: boolean
+    }
+
+export interface SdkProviderConfigInput {
+  readonly id: string
+  readonly name?: string
+  readonly protocol?: ProviderProtocol
+  readonly apiKey: string
+  readonly baseUrl?: string
+  readonly proxy?: string
+  readonly models?: ReadonlyArray<string>
+  readonly defaultModel?: string
+  readonly persist?: boolean
+}
+
+export interface PromptFileAttachment {
+  readonly uri?: string
+  readonly data?: string
+  readonly mime?: string
+  readonly name?: string
+  readonly description?: string
+}
+
+export interface PromptSkillAttachment {
+  readonly id: string
+  readonly name?: string
+  readonly text?: string
+}
+
+export interface TurnUsage {
+  readonly input: number
+  readonly output: number
+  readonly reasoning: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly total: number
+  readonly cost: number
+}
+
+export interface PiguClientHooks {
+  /** Called before submitting a prompt; may return a modified prompt or throw to block (e.g. quota/moderation). */
+  readonly beforePrompt?: (ctx: {
+    readonly sessionID: string
+    readonly input: SessionPromptInput
+  }) => SessionPromptInput | void | Promise<SessionPromptInput | void>
+  /** Called after `ask()` completes (succeeded, failed, or interrupted) with final text and token usage. */
+  readonly afterTurn?: (result: PiguAskResult) => void | Promise<void>
+  /** Called immediately before an SDK callback tool handler runs. */
+  readonly onToolCall?: (ctx: {
+    readonly sessionID: string
+    readonly callID: string
+    readonly name: string
+    readonly input: JsonValue
+  }) => void | Promise<void>
+}
+
+export interface EnsureBinaryOptions {
+  /** Explicit path to the `pigu` binary (skips lookup and download). */
+  readonly bin?: string
+  /** Release version tag (e.g. `"1.2.7"` or `"latest"`). Defaults to `"latest"`. */
+  readonly version?: string
+  /** When `true`, downloads the standalone `< 6 MB` pure-CLI archive if `pigu` is not installed locally. */
+  readonly autoDownload?: boolean
+  /** Optional custom mirror/base URL hosting `pigu-cli-<platform>-<arch>.(tar.gz|zip)` and `SHA256SUMS.txt`. */
+  readonly downloadBaseUrl?: string
+  /** Optional cache directory for downloaded binaries (defaults to `~/.pigu/cache/bin`). */
+  readonly cacheDir?: string
+  /** Verify SHA-256 against `SHA256SUMS.txt` when available (default `true`). */
+  readonly verifySha256?: boolean
+  /** Custom `fetch` implementation. */
+  readonly fetch?: typeof globalThis.fetch
+}
+
 export interface SessionInfo {
   readonly id: string
   readonly projectID: string
+  readonly namespace?: string
   readonly parentID?: string
   readonly slug: string
   readonly agent?: string
@@ -149,6 +235,11 @@ export interface SessionInfo {
 export interface SessionCreateInput {
   readonly id?: string
   readonly parentID?: string
+  readonly namespace?: string
+  readonly toolProfile?: ToolProfile
+  readonly allowedTools?: ReadonlyArray<string>
+  readonly disabledTools?: ReadonlyArray<string>
+  readonly responseFormat?: ResponseFormat
   readonly directory?: string
   readonly location?: LocationRef
   readonly title?: string
@@ -169,6 +260,10 @@ export interface SessionUpdateInput {
 export interface SessionPromptInput {
   readonly id?: string
   readonly text: string
+  readonly files?: ReadonlyArray<PromptFileAttachment>
+  readonly skills?: ReadonlyArray<PromptSkillAttachment>
+  readonly reasoningEffort?: string
+  readonly responseFormat?: ResponseFormat
   readonly delivery?: "steer" | "queue"
   readonly resume?: boolean
   readonly metadata?: JsonObject
@@ -236,9 +331,10 @@ export type PiguStreamEvent =
   | { readonly type: "tool_success"; readonly name: string; readonly callID?: string; readonly output?: JsonValue; readonly event: ServerEvent }
   | { readonly type: "tool_failed"; readonly name: string; readonly callID?: string; readonly error?: string; readonly event: ServerEvent }
   | { readonly type: "permission_asked"; readonly request: PermissionRequest; readonly event: ServerEvent }
-  | { readonly type: "completed"; readonly sessionID: string; readonly event: ServerEvent }
-  | { readonly type: "failed"; readonly sessionID: string; readonly message: string; readonly event: ServerEvent }
-  | { readonly type: "interrupted"; readonly sessionID: string; readonly event: ServerEvent }
+  | { readonly type: "usage"; readonly usage: TurnUsage; readonly event: ServerEvent }
+  | { readonly type: "completed"; readonly sessionID: string; readonly usage?: TurnUsage; readonly event: ServerEvent }
+  | { readonly type: "failed"; readonly sessionID: string; readonly message: string; readonly usage?: TurnUsage; readonly event: ServerEvent }
+  | { readonly type: "interrupted"; readonly sessionID: string; readonly usage?: TurnUsage; readonly event: ServerEvent }
   | { readonly type: "event"; readonly event: ServerEvent }
 
 export interface PiguAskResult {
@@ -246,6 +342,8 @@ export interface PiguAskResult {
   readonly text: string
   readonly reasoning: string
   readonly toolCalls: ReadonlyArray<StreamToolRecord>
+  readonly usage: TurnUsage
+  readonly json?: JsonValue
   readonly outcome: "succeeded" | "failed" | "interrupted"
   readonly error?: string
 }
@@ -255,6 +353,7 @@ export interface PiguClientOptions {
   readonly password?: string
   readonly directory?: string
   readonly ownerID?: string
+  readonly hooks?: PiguClientHooks
   readonly fetch?: typeof globalThis.fetch
   readonly onClose?: () => Promise<void> | void
 }
@@ -264,18 +363,33 @@ export interface ConnectOptions {
   readonly password?: string
   readonly directory?: string
   readonly stateDir?: string
+  readonly hooks?: PiguClientHooks
   readonly fetch?: typeof globalThis.fetch
 }
 
 export interface SpawnOptions {
-  /** Path to the `pigu` binary (defaults to `PIGU_BIN` env or `"pigu"` on PATH). */
+  /** Path to the `pigu` binary (defaults to `PIGU_BIN`, `~/.pigu/bin/pigu`, or `PATH`). */
   readonly bin?: string
+  /** Download the standalone `< 6 MB` pure-CLI archive automatically if `pigu` is not found locally. */
+  readonly autoDownload?: boolean
+  /** Optional custom mirror/base URL for `autoDownload`. */
+  readonly downloadBaseUrl?: string
+  /** Optional release version tag for `autoDownload` (defaults to `"latest"`). */
+  readonly version?: string
   /** Default workspace directory passed as header and working directory. */
   readonly directory?: string
   /** Isolated data directory (`--data-dir`) for SQLite DB & memories. */
   readonly dataDir?: string
-  /** Optional isolated config directory (`PIGU_CONFIG_DIR`). */
+  /** Isolated config directory (`--config-dir`, keeps host `~/.config/pigu` untouched). */
   readonly configDir?: string
+  /** Process-wide security ceiling & default tool profile (`"full"`, `"chat"`, or `"none"`). */
+  readonly toolProfile?: ToolProfile
+  /** Optional default multi-tenant / user isolation namespace (`--namespace`). */
+  readonly namespace?: string
+  /** Cloud providers configured automatically immediately after server startup. */
+  readonly providers?: ReadonlyArray<SdkProviderConfigInput>
+  /** Client lifecycle hooks (`beforePrompt`, `afterTurn`, `onToolCall`). */
+  readonly hooks?: PiguClientHooks
   /** Bind hostname (default `127.0.0.1`). */
   readonly hostname?: string
   /** Bind port (`0` selects a free ephemeral port; default `0`). */
@@ -291,14 +405,28 @@ export interface SpawnOptions {
 }
 
 export interface RpcSpawnOptions {
-  /** Path to the `pigu` binary (defaults to `PIGU_BIN` env or `"pigu"` on PATH). */
+  /** Path to the `pigu` binary (defaults to `PIGU_BIN`, `~/.pigu/bin/pigu`, or `PATH`). */
   readonly bin?: string
+  /** Download the standalone `< 6 MB` pure-CLI archive automatically if `pigu` is not found locally. */
+  readonly autoDownload?: boolean
+  /** Optional custom mirror/base URL for `autoDownload`. */
+  readonly downloadBaseUrl?: string
+  /** Optional release version tag for `autoDownload` (defaults to `"latest"`). */
+  readonly version?: string
   /** Workspace directory (`--dir`). */
   readonly directory?: string
   /** Isolated data directory (`--data-dir`). */
   readonly dataDir?: string
-  /** Optional isolated config directory (`PIGU_CONFIG_DIR`). */
+  /** Isolated config directory (`--config-dir`, keeps host `~/.config/pigu` untouched). */
   readonly configDir?: string
+  /** Process-wide security ceiling & default tool profile (`"full"`, `"chat"`, or `"none"`). */
+  readonly toolProfile?: ToolProfile
+  /** Optional default multi-tenant / user isolation namespace (`--namespace`). */
+  readonly namespace?: string
+  /** Cloud providers configured automatically right after `initialize`. */
+  readonly providers?: ReadonlyArray<SdkProviderConfigInput>
+  /** Client lifecycle hooks (`beforePrompt`, `afterTurn`, `onToolCall`). */
+  readonly hooks?: PiguClientHooks
   /** Automatically approve all tool permission prompts (`--auto-approve`). */
   readonly autoApprove?: boolean
   /** Extra environment variables for the spawned `pigu rpc` process. */

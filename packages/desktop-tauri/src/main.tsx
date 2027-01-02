@@ -1,3 +1,4 @@
+import "./polyfills"
 import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import type { EnableState } from "@opencode/plugin/gui/host"

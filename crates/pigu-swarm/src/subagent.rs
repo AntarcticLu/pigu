@@ -112,14 +112,12 @@ impl SubagentManager {
         }
         // Hydrate persisted local child SubAgent sessions from SQLite when not in memory (e.g. after restart).
         if let Some(parent_sid) = input.session_id.as_deref()
-            && let Ok((children, _)) =
-                self.inner
-                    .engine
-                    .list_sessions(&pigu_db::SessionListFilter {
-                        parent_id: Some(parent_sid.to_owned()),
-                        limit: 50,
-                        ..pigu_db::SessionListFilter::default()
-                    })
+            && let Some(db) = self.inner.engine.db()
+            && let Ok((children, _)) = db.list_sessions_full(&pigu_db::SessionListFilter {
+                parent_id: Some(parent_sid.to_owned()),
+                limit: 50,
+                ..pigu_db::SessionListFilter::default()
+            })
         {
             for child in children {
                 if !seen_run_ids.insert(child.id.clone()) {
@@ -565,39 +563,45 @@ impl SubagentManager {
 
         // Local child session execution. When no role/call override is configured, inherit
         // the parent session's active model instead of falling back to an unrelated global default.
-        let resolved_model = parse_model_ref_str(model_str).or_else(|| {
-            self.inner
+        let resolved_model = match parse_model_ref_str(model_str) {
+            Some(m) => Some(m),
+            None => self
+                .inner
                 .engine
                 .get_session(parent_session_id)
+                .await
                 .ok()
-                .and_then(|parent| parent.model)
-        });
+                .and_then(|parent| parent.model),
+        };
         let child_session = if let Some(sid) = existing_session_id {
-            let existing = self.inner.engine.get_session(sid)?;
+            let existing = self.inner.engine.get_session(sid).await?;
             if let Some(m) = &resolved_model {
-                let _ = self.inner.engine.switch_model(sid, m);
+                let _ = self.inner.engine.switch_model(sid, m).await;
             }
             existing
         } else {
-            self.inner.engine.create_session(&SessionCreateInput {
-                parent_id: Some(parent_session_id.to_owned()),
-                location: Some(LocationRef {
-                    directory: dir.clone(),
-                }),
-                title: Some(description.to_owned()),
-                agent: Some(if self.inner.engine.agents().get(&role.id).is_some() {
-                    role.id.clone()
-                } else {
-                    "pigu".to_owned()
-                }),
-                model: resolved_model.clone(),
-                permissions: (!role.permissions.is_empty()).then(|| role.permissions.clone()),
-                metadata: Some(json!({
-                    "piguSubagentRole": role.id,
-                    "piguSubagentParentSessionID": parent_session_id,
-                })),
-                ..SessionCreateInput::default()
-            })?
+            self.inner
+                .engine
+                .create_session(&SessionCreateInput {
+                    parent_id: Some(parent_session_id.to_owned()),
+                    location: Some(LocationRef {
+                        directory: dir.clone(),
+                    }),
+                    title: Some(description.to_owned()),
+                    agent: Some(if self.inner.engine.agents().get(&role.id).is_some() {
+                        role.id.clone()
+                    } else {
+                        "pigu".to_owned()
+                    }),
+                    model: resolved_model.clone(),
+                    permissions: (!role.permissions.is_empty()).then(|| role.permissions.clone()),
+                    metadata: Some(json!({
+                        "piguSubagentRole": role.id,
+                        "piguSubagentParentSessionID": parent_session_id,
+                    })),
+                    ..SessionCreateInput::default()
+                })
+                .await?
         };
 
         let now = now_millis();
@@ -652,7 +656,7 @@ impl SubagentManager {
             let dir_clone = dir.clone();
             tokio::spawn(async move {
                 let _ = mgr.inner.engine.wait(&child_sid).await;
-                let text = mgr.collect_local_assistant_text(&child_sid);
+                let text = mgr.collect_local_assistant_text(&child_sid).await;
                 mgr.update_run_status(&dir_clone, &child_sid, SubagentRunStatus::Completed);
                 let _ = mgr
                     .inner
@@ -684,7 +688,7 @@ impl SubagentManager {
         }
 
         self.inner.engine.wait(&child_session.id).await?;
-        let text = self.collect_local_assistant_text(&child_session.id);
+        let text = self.collect_local_assistant_text(&child_session.id).await;
         self.update_run_status(&dir, &child_session.id, SubagentRunStatus::Completed);
 
         Ok(json!({
@@ -920,8 +924,13 @@ impl SubagentManager {
         })
     }
 
-    fn collect_local_assistant_text(&self, session_id: &str) -> String {
-        let Ok((messages, _)) = self.inner.engine.list_messages(session_id, 50, 0, true) else {
+    async fn collect_local_assistant_text(&self, session_id: &str) -> String {
+        let Ok((messages, _)) = self
+            .inner
+            .engine
+            .list_messages(session_id, 50, 0, true)
+            .await
+        else {
             return "(unable to read subagent messages)".to_owned();
         };
         for msg in messages {
@@ -1477,6 +1486,7 @@ mod tests {
                 config_dir: cfg.clone(),
                 memory_data_dir: dir.path().join("mem"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             ProviderRegistry::empty(),

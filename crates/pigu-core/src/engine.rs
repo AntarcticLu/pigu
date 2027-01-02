@@ -1,16 +1,17 @@
 //! Explicit single-step session execution engine, durable inbox promoter, compaction, and
 //! process-local [`SessionEngine`] run coordinator.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use pigu_db::{
     DbError, EnqueueInboxOutcome, PiguDb, SessionListFilter, generate_ascending_message_id,
+    owned_external_ids_for_native_session, record_owned_native_session,
 };
 use pigu_providers::{
     AssistantMessageBlock, ChatMessage, ChatRequest, NativeCliContext, NativeMcpBridgeConfig,
@@ -27,31 +28,33 @@ use pigu_schema::provider::{AgentInfo, ModelRef};
 use pigu_schema::sdk::AgentUpsertInput;
 use pigu_schema::session::{
     AssistantContent, AssistantTime, CreatedTime, ExternalSourceApp, InboxDelivery,
-    PromptFileAttachment, ReasoningTime, SessionCompactInput, SessionCreateInput, SessionError,
-    SessionInboxItem, SessionInfo, SessionMessage, SessionOutcome, SessionPromptInput,
-    SessionRevert, SessionRevertStageInput, SessionSyntheticInput, SessionUpdateInput, ShellTime,
-    StepSnapshot, TokenUsage, ToolCallState, ToolOutputContent, ToolTime,
+    PromptFileAttachment, ReasoningTime, ResponseFormat, SessionCompactInput, SessionCreateInput,
+    SessionError, SessionInboxItem, SessionInfo, SessionMessage, SessionOutcome,
+    SessionPromptInput, SessionRevert, SessionRevertStageInput, SessionSyntheticInput,
+    SessionUpdateInput, ShellTime, StepSnapshot, TokenUsage, ToolCallState, ToolOutputContent,
+    ToolProfile, ToolTime,
 };
 use pigu_schema::swarm::{
     SWARM_MEMBER_METADATA_KEY, SWARM_ROLE_METADATA_KEY, SWARM_ROOT_SESSION_METADATA_KEY,
 };
 use pigu_schema::vcs::FileDiffInfo;
-use pigu_tools::vscode::{default_bridge_config_path, fetch_vscode_state, format_vscode_context};
-use pigu_tools::{McpManager, TodoStore, ToolContext, ToolRegistry};
+use pigu_tools::{McpManager, TodoStore, ToolContext, ToolExtensions, ToolRegistry};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{Instrument as _, debug, info_span, warn};
 use uuid::Uuid;
 
 use crate::agent::AgentRegistry;
 use crate::bus::EventBus;
+use crate::context::{ContextInjectRequest, ContextInjector};
 use crate::error::{CoreError, CoreResult};
 use crate::form::FormBroker;
 use crate::mcp_bridge::{BuiltinMcpBridge, McpBridgeLeaseSpec};
 use crate::permission::PermissionBroker;
 use crate::sdk_tool::SdkToolBroker;
+use crate::store::{SessionStore, SqliteSessionStore};
 
 const DEFAULT_MAX_STEPS: u32 = 40;
 const MAX_RECOVERY_ATTEMPTS: u32 = 3;
@@ -67,7 +70,7 @@ const CONTINUE_AFTER_INCOMPLETE_STREAM: &str = "The previous response was interr
 pub struct SessionEngineConfig {
     /// Default working directory used when a session creation omits `location`.
     pub default_directory: PathBuf,
-    /// User home directory (used for VS Code bridge, skills, memory, native CLIs).
+    /// User home directory (used for skills, memory, native CLIs).
     pub home_dir: PathBuf,
     /// Pigu configuration directory (`~/.config/pigu`).
     pub config_dir: PathBuf,
@@ -75,16 +78,150 @@ pub struct SessionEngineConfig {
     pub memory_data_dir: PathBuf,
     /// Automatically allow all permission requests (useful for non-interactive CLI `--yes` or tests).
     pub auto_approve_permissions: bool,
+    /// Enable local filesystem discovery (skills directories, VS Code loopback bridge, Swarm
+    /// board files, and local `file://` / workspace-path prompt attachments). Defaults to `true`
+    /// for desktop/CLI; set `false` in multi-tenant embedded server mode.
+    pub enable_local_fs_discovery: bool,
+    /// Enable local Markdown memory store disk reads (`MemoryStore::snapshot`). Defaults to `true`
+    /// for desktop/CLI; set `false` in embedded server mode.
+    pub enable_local_memory_store: bool,
+    /// Enable shadow-Git workspace snapshots before/after each step (`SnapshotStore::capture`).
+    /// Defaults to `true` for desktop/CLI; set `false` in embedded server mode.
+    pub enable_shadow_git_snapshots: bool,
+    /// Optional defensive character budget applied when feeding tool text results back to the LLM
+    /// (preserves persisted `ToolOutput.metadata` intact for UI rendering). `None` disables capping.
+    pub max_tool_result_chars: Option<usize>,
+}
+
+impl Default for SessionEngineConfig {
+    fn default() -> Self {
+        Self {
+            default_directory: PathBuf::from("."),
+            home_dir: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            memory_data_dir: PathBuf::new(),
+            auto_approve_permissions: false,
+            enable_local_fs_discovery: true,
+            enable_local_memory_store: true,
+            enable_shadow_git_snapshots: true,
+            max_tool_result_chars: None,
+        }
+    }
+}
+
+impl SessionEngineConfig {
+    /// Preset configuration for stateless multi-tenant embedded servers (zero local disk discovery,
+    /// zero local memory reads, zero shadow-Git snapshots, auto-approved tool execution).
+    #[must_use]
+    pub fn embedded_server() -> Self {
+        Self {
+            default_directory: PathBuf::from("."),
+            home_dir: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            memory_data_dir: PathBuf::new(),
+            auto_approve_permissions: true,
+            enable_local_fs_discovery: false,
+            enable_local_memory_store: false,
+            enable_shadow_git_snapshots: false,
+            max_tool_result_chars: None,
+        }
+    }
+}
+
+/// Per-turn execution controls supplied by embedded server callers to [`SessionEngine::run_turn`].
+#[derive(Debug, Default, Clone)]
+pub struct RunTurnOptions {
+    /// Optional external cancellation token (e.g. driven by HTTP disconnect or cross-Pod Redis Pub/Sub).
+    pub cancel: Option<CancellationToken>,
+    /// Type-safe host extensions forwarded to [`ContextInjector`] and every [`ToolContext`] in this turn.
+    pub extensions: Arc<ToolExtensions>,
+    /// Optional per-turn tool allowlist override (still strictly bounded by server `ToolProfile`
+    /// ceiling and session `disabledTools`).
+    pub allowed_tools_override: Option<Vec<String>>,
+}
+
+/// Terminal summary returned once [`SessionEngine::run_turn`] has persisted all messages,
+/// emitted terminal events, and released the local active execution slot.
+#[derive(Debug, Clone)]
+pub struct RunTurnOutcome {
+    /// Durable inbox / user message ID admitted for this turn.
+    pub message_id: String,
+    /// Terminal execution outcome (`Succeeded`, `Interrupted`, or `Failed`).
+    pub outcome: SessionOutcome,
+    /// `true` when the turn ended early because a tool returned `ToolOutput.suspend_turn = true`.
+    pub suspended: bool,
+    /// Cumulative token usage across all LLM steps executed in this turn.
+    pub usage: TokenUsage,
+    /// Cumulative estimated cost (USD) across all LLM steps executed in this turn.
+    pub cost: f64,
+    /// Structured error when `outcome == SessionOutcome::Failed`.
+    pub error: Option<SessionError>,
+}
+
+#[derive(Clone, Default)]
+struct TurnRuntimeContext {
+    extensions: Arc<ToolExtensions>,
+    allowed_tools_override: Option<Vec<String>>,
+}
+
+struct DrainLaunch {
+    session_id: String,
+    cancel: CancellationToken,
+    shutdown_flag: Arc<AtomicBool>,
+    done_tx: watch::Sender<bool>,
+    pending_rewake: Arc<AtomicBool>,
+    force_resume: bool,
+    runtime: TurnRuntimeContext,
+}
+
+struct StepExecutionParams<'a> {
+    step_index: u32,
+    allow_mid_stream_continue: bool,
+    suppress_tools: bool,
+    runtime: &'a TurnRuntimeContext,
+}
+
+struct DrainOutcome {
+    outcome: SessionOutcome,
+    suspended: bool,
+    usage: TokenUsage,
+    cost: f64,
+    error: Option<SessionError>,
 }
 
 struct ActiveDrain {
     cancel: CancellationToken,
     shutdown_flag: Arc<AtomicBool>,
-    done: Arc<Notify>,
+    done_rx: watch::Receiver<bool>,
     pending_rewake: Arc<AtomicBool>,
 }
 
-/// Core Pigu session engine coordinating durable SQLite state, SSE events, tools, MCP,
+struct ActiveDrainGuard {
+    active: Arc<StdMutex<BTreeMap<String, ActiveDrain>>>,
+    session_id: String,
+    done_tx: watch::Sender<bool>,
+    armed: bool,
+}
+
+impl ActiveDrainGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveDrainGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.session_id);
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+/// Core Pigu session engine coordinating durable state ([`SessionStore`]), SSE events, tools, MCP,
 /// permissions, forms, and explicit single-step LLM execution.
 #[derive(Clone)]
 pub struct SessionEngine {
@@ -93,7 +230,9 @@ pub struct SessionEngine {
 
 struct EngineInner {
     config: SessionEngineConfig,
-    db: PiguDb,
+    store: Arc<dyn SessionStore>,
+    db: Option<PiguDb>,
+    context_injector: Option<Arc<dyn ContextInjector>>,
     bus: EventBus,
     providers: ProviderRegistry,
     agents: AgentRegistry,
@@ -106,12 +245,15 @@ struct EngineInner {
     skill_config: SkillDiscoveryConfig,
     snapshots: SnapshotStore,
     todos: TodoStore,
-    active: Mutex<BTreeMap<String, ActiveDrain>>,
+    default_tool_profile: RwLock<ToolProfile>,
+    default_namespace: RwLock<Option<String>>,
+    active: Arc<StdMutex<BTreeMap<String, ActiveDrain>>>,
     shutting_down: AtomicBool,
 }
 
 impl SessionEngine {
-    /// Constructs a new [`SessionEngine`] wiring DB, SSE bus, providers, tools, MCP, permissions, and forms.
+    /// Constructs a new [`SessionEngine`] wiring SQLite [`PiguDb`], SSE bus, providers, default
+    /// tools, MCP, permissions, and forms (standard desktop / CLI / standalone server mode).
     #[must_use]
     pub fn new(
         config: SessionEngineConfig,
@@ -119,18 +261,49 @@ impl SessionEngine {
         providers: ProviderRegistry,
         mcp: McpManager,
     ) -> Self {
+        let store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(db.clone()));
+        Self::from_parts(
+            config,
+            store,
+            Some(db),
+            providers,
+            ToolRegistry::with_defaults(mcp),
+            None,
+        )
+    }
+
+    /// Constructs an embedded [`SessionEngine`] backed by an arbitrary async [`SessionStore`],
+    /// explicit [`ToolRegistry`] (e.g. [`ToolRegistry::empty`]), and optional [`ContextInjector`].
+    #[must_use]
+    pub fn with_store(
+        config: SessionEngineConfig,
+        store: Arc<dyn SessionStore>,
+        providers: ProviderRegistry,
+        tools: ToolRegistry,
+        context_injector: Option<Arc<dyn ContextInjector>>,
+    ) -> Self {
+        Self::from_parts(config, store, None, providers, tools, context_injector)
+    }
+
+    fn from_parts(
+        config: SessionEngineConfig,
+        store: Arc<dyn SessionStore>,
+        db: Option<PiguDb>,
+        providers: ProviderRegistry,
+        tools: ToolRegistry,
+        context_injector: Option<Arc<dyn ContextInjector>>,
+    ) -> Self {
         let bus = EventBus::default();
         let agents = AgentRegistry::with_builtins();
-        let tools = ToolRegistry::with_defaults(mcp);
         let sdk_tools = SdkToolBroker::new(tools.clone(), bus.clone());
         let mcp_bridge = BuiltinMcpBridge::new(tools.clone());
         let permissions = PermissionBroker::new(
-            db.clone(),
+            Arc::clone(&store),
             bus.clone(),
             agents.clone(),
             config.auto_approve_permissions,
         );
-        let forms = FormBroker::new(db.clone(), bus.clone());
+        let forms = FormBroker::new(Arc::clone(&store), bus.clone());
         let memory = MemoryStore::new(MemoryStoreConfig {
             data_dir: config.memory_data_dir.clone(),
             home_dir: config.home_dir.clone(),
@@ -144,7 +317,9 @@ impl SessionEngine {
         Self {
             inner: Arc::new(EngineInner {
                 config,
+                store,
                 db,
+                context_injector,
                 bus,
                 providers,
                 agents,
@@ -157,16 +332,66 @@ impl SessionEngine {
                 skill_config,
                 snapshots,
                 todos: TodoStore::new(),
-                active: Mutex::new(BTreeMap::new()),
+                default_tool_profile: RwLock::new(ToolProfile::Full),
+                default_namespace: RwLock::new(None),
+                active: Arc::new(StdMutex::new(BTreeMap::new())),
                 shutting_down: AtomicBool::new(false),
             }),
         }
     }
 
-    /// Reference to the underlying SQLite database.
+    /// Sets the process-wide default/ceiling [`ToolProfile`] (`Full`, `Chat`, or `None`).
+    /// Sessions may further restrict tools, but cannot weaken this ceiling.
+    pub fn set_default_tool_profile(&self, profile: ToolProfile) {
+        if let Ok(mut guard) = self.inner.default_tool_profile.write() {
+            *guard = profile;
+        }
+    }
+
+    /// Returns the process-wide default/ceiling [`ToolProfile`].
     #[must_use]
-    pub fn db(&self) -> &PiguDb {
-        &self.inner.db
+    pub fn default_tool_profile(&self) -> ToolProfile {
+        self.inner
+            .default_tool_profile
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    /// Sets the default isolation namespace applied to sessions created without an explicit namespace.
+    pub fn set_default_namespace(&self, namespace: Option<&str>) {
+        let normalized = namespace.and_then(MemoryStore::sanitize_namespace);
+        if let Ok(mut guard) = self.inner.default_namespace.write() {
+            *guard = normalized;
+        }
+    }
+
+    /// Returns the process-wide default isolation namespace, if configured.
+    #[must_use]
+    pub fn default_namespace(&self) -> Option<String> {
+        self.inner
+            .default_namespace
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Reference to the visual Markdown [`MemoryStore`].
+    #[must_use]
+    pub fn memory(&self) -> &MemoryStore {
+        &self.inner.memory
+    }
+
+    /// Reference to the underlying SQLite database, when constructed via [`SessionEngine::new`].
+    #[must_use]
+    pub fn db(&self) -> Option<&PiguDb> {
+        self.inner.db.as_ref()
+    }
+
+    /// Reference to the active async [`SessionStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn SessionStore> {
+        &self.inner.store
     }
 
     /// Reference to the real-time SSE [`EventBus`].
@@ -242,14 +467,31 @@ impl SessionEngine {
     }
 
     /// Creates a new session (or adopts an existing one when `input.id` already exists).
-    pub fn create_session(&self, input: &SessionCreateInput) -> CoreResult<SessionInfo> {
+    pub async fn create_session(&self, input: &SessionCreateInput) -> CoreResult<SessionInfo> {
         let fallback = self.inner.config.default_directory.display().to_string();
-        let existed = input
-            .id
-            .as_deref()
-            .and_then(|id| self.inner.db.get_session(id).ok().flatten())
-            .is_some();
+        let existed = if let Some(id) = input.id.as_deref() {
+            self.inner
+                .store
+                .get_session(id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
         let mut normalized = input.clone();
+        let resolved_ns = normalized
+            .namespace
+            .as_deref()
+            .and_then(MemoryStore::sanitize_namespace)
+            .or_else(|| self.default_namespace());
+        normalized.namespace.clone_from(&resolved_ns);
+
+        let mut meta_map = match normalized.metadata.take() {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
         if let Some(system_prompt) = normalized
             .system
             .as_deref()
@@ -257,14 +499,37 @@ impl SessionEngine {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
         {
-            let mut meta = match normalized.metadata.take() {
-                Some(Value::Object(map)) => map,
-                _ => serde_json::Map::new(),
-            };
-            meta.insert("systemPrompt".to_owned(), Value::String(system_prompt));
-            normalized.metadata = Some(Value::Object(meta));
+            meta_map.insert("systemPrompt".to_owned(), Value::String(system_prompt));
         }
-        let session = self.inner.db.create_session(&normalized, &fallback)?;
+        if let Some(ref ns) = resolved_ns {
+            meta_map.insert("namespace".to_owned(), Value::String(ns.clone()));
+        }
+        if let Some(profile) = normalized.tool_profile {
+            meta_map.insert(
+                "piguToolProfile".to_owned(),
+                Value::String(profile.as_str().to_owned()),
+            );
+        }
+        if let Some(ref allowed) = normalized.allowed_tools {
+            meta_map.insert("piguAllowedTools".to_owned(), json!(allowed));
+        }
+        if let Some(ref disabled) = normalized.disabled_tools {
+            meta_map.insert("piguDisabledTools".to_owned(), json!(disabled));
+        }
+        if let Some(ref fmt) = normalized.response_format
+            && let Ok(val) = serde_json::to_value(fmt)
+        {
+            meta_map.insert("piguResponseFormat".to_owned(), val);
+        }
+        if !meta_map.is_empty() {
+            normalized.metadata = Some(Value::Object(meta_map));
+        }
+        let session = self
+            .inner
+            .store
+            .create_session(&normalized, &fallback)
+            .await
+            .map_err(map_db_err)?;
         if !existed {
             let mut payload = serde_json::to_value(&session).unwrap_or_else(|_| json!({}));
             if let Some(obj) = payload.as_object_mut() {
@@ -280,24 +545,30 @@ impl SessionEngine {
     }
 
     /// Fetches one session by ID.
-    pub fn get_session(&self, session_id: &str) -> CoreResult<SessionInfo> {
+    pub async fn get_session(&self, session_id: &str) -> CoreResult<SessionInfo> {
         self.inner
-            .db
-            .get_session(session_id)?
+            .store
+            .get_session(session_id)
+            .await
+            .map_err(map_db_err)?
             .ok_or_else(|| CoreError::SessionNotFound(session_id.to_owned()))
     }
 
     /// Lists sessions matching `filter`.
-    pub fn list_sessions(
+    pub async fn list_sessions(
         &self,
         filter: &SessionListFilter,
     ) -> CoreResult<(Vec<SessionInfo>, bool)> {
-        Ok(self.inner.db.list_sessions_full(filter)?)
+        self.inner
+            .store
+            .list_sessions_full(filter)
+            .await
+            .map_err(map_db_err)
     }
 
     /// Creates a new session from an imported snapshot (`POST /api/experimental/session/import`),
     /// preserving its messages and emitting `session.created`.
-    pub fn import_session(
+    pub async fn import_session(
         &self,
         info: &SessionInfo,
         messages: &[SessionMessage],
@@ -325,21 +596,30 @@ impl SessionEngine {
             metadata: info.metadata.clone(),
             ..SessionCreateInput::default()
         };
-        let created = self.inner.db.create_session(&create_input, &fallback)?;
+        let created = self
+            .inner
+            .store
+            .create_session(&create_input, &fallback)
+            .await
+            .map_err(map_db_err)?;
         for msg in messages {
             let mut rebound = msg.clone();
             rebind_message_session_id(&mut rebound, &created.id);
-            let _ = self.inner.db.append_message(&created.id, &rebound);
+            let _ = self.inner.store.append_message(&created.id, &rebound).await;
         }
-        let mut payload = serde_json::to_value(&created).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("sessionID".to_owned(), Value::String(created.id.clone()));
+        // Only emit `session.created` when the imported session has no messages; the frontend
+        // marks `session.message:<id>` complete upon receiving `session.created` (assuming 0 msgs).
+        if messages.is_empty() {
+            let mut payload = serde_json::to_value(&created).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("sessionID".to_owned(), Value::String(created.id.clone()));
+            }
+            self.inner.bus.publish(
+                event_types::SESSION_CREATED,
+                Some(&created.location.directory),
+                payload,
+            );
         }
-        self.inner.bus.publish(
-            event_types::SESSION_CREATED,
-            Some(&created.location.directory),
-            payload,
-        );
         Ok(created)
     }
 
@@ -353,7 +633,7 @@ impl SessionEngine {
         model_override: Option<ModelRef>,
         cancel: CancellationToken,
     ) -> CoreResult<String> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         let agent = session
             .agent
             .as_deref()
@@ -368,25 +648,30 @@ impl SessionEngine {
             })?;
         let provider = self.inner.providers.resolve_provider(&model)?;
 
-        let context_messages = self.inner.db.load_session_context(&session.id)?;
+        let context_messages = self
+            .inner
+            .store
+            .load_session_context(&session.id)
+            .await
+            .map_err(map_db_err)?;
         let workspace_dir = PathBuf::from(&session.location.directory);
-        let skill_cfg = self.inner.skill_config.clone();
-        let db_for_history = self.inner.db.clone();
-        let mut chat_messages = tokio::task::spawn_blocking(move || {
-            build_chat_history(
-                &context_messages,
-                &workspace_dir,
-                &skill_cfg,
-                &db_for_history,
-            )
-        })
-        .await
-        .unwrap_or_default();
+        let mut chat_messages = self
+            .build_chat_history_for_session(&context_messages, &workspace_dir)
+            .await;
         chat_messages.push(ChatMessage::User(vec![UserContentPart::Text(
             prompt.to_owned(),
         )]));
 
-        let (mut system_blocks, _) = self.build_system_prompts(&session, &agent).await;
+        let empty_ext = ToolExtensions::new();
+        let (mut system_blocks, _) = self
+            .build_system_prompts(
+                &session,
+                &agent,
+                &resolve_effective_tool_policy(&session, self.default_tool_profile(), None),
+                None,
+                &empty_ext,
+            )
+            .await?;
         if let Some(extra) = extra_system.map(str::trim).filter(|s| !s.is_empty()) {
             system_blocks.push(extra.to_owned());
         }
@@ -398,6 +683,7 @@ impl SessionEngine {
             tools: Vec::new(),
             max_tokens: Some(4_096),
             temperature: agent.temperature,
+            response_format: resolve_session_response_format(&session),
             cwd: PathBuf::from(&session.location.directory),
             session_id: session.id.clone(),
             native_session_id: None,
@@ -423,22 +709,23 @@ impl SessionEngine {
     }
 
     /// Updates mutable session attributes (`title`, `metadata`, `permissions`, `archived`).
-    pub fn update_session(
+    pub async fn update_session(
         &self,
         session_id: &str,
         patch: &SessionUpdateInput,
     ) -> CoreResult<SessionInfo> {
         let updated = self
             .inner
-            .db
+            .store
             .update_session(session_id, patch)
+            .await
             .map_err(map_db_err)?;
         let dir = Some(updated.location.directory.as_str());
         if let Some(title) = &patch.title {
             let trimmed = title.trim();
             if trimmed.is_empty() {
                 // Explicit empty title clears & regenerates from the first user prompt.
-                if let Ok(ctx_msgs) = self.inner.db.load_session_context(session_id)
+                if let Ok(ctx_msgs) = self.inner.store.load_session_context(session_id).await
                     && let Some(first_text) = ctx_msgs.iter().find_map(|m| match m {
                         SessionMessage::User { text, .. } if !text.trim().is_empty() => {
                             Some(text.trim())
@@ -447,13 +734,17 @@ impl SessionEngine {
                     })
                 {
                     let regen: String = first_text.chars().take(60).collect();
-                    let _ = self.inner.db.update_session(
-                        session_id,
-                        &SessionUpdateInput {
-                            title: Some(regen.clone()),
-                            ..SessionUpdateInput::default()
-                        },
-                    );
+                    let _ = self
+                        .inner
+                        .store
+                        .update_session(
+                            session_id,
+                            &SessionUpdateInput {
+                                title: Some(regen.clone()),
+                                ..SessionUpdateInput::default()
+                            },
+                        )
+                        .await;
                     self.inner.bus.publish(
                         event_types::SESSION_RENAMED,
                         dir,
@@ -496,15 +787,16 @@ impl SessionEngine {
     }
 
     /// Switches the active agent on a session and records a durable `agent-switched` marker.
-    pub fn switch_agent(&self, session_id: &str, agent_id: &str) -> CoreResult<()> {
+    pub async fn switch_agent(&self, session_id: &str, agent_id: &str) -> CoreResult<()> {
         if self.inner.agents.get(agent_id).is_none() {
             return Err(CoreError::AgentNotFound(agent_id.to_owned()));
         }
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         let prev = self
             .inner
-            .db
+            .store
             .set_session_agent(session_id, agent_id)
+            .await
             .map_err(map_db_err)?;
         let marker_id = generate_ascending_message_id();
         let marker = SessionMessage::AgentSwitched {
@@ -517,7 +809,7 @@ impl SessionEngine {
                 created: now_millis(),
             },
         };
-        let _ = self.inner.db.append_message(session_id, &marker);
+        let _ = self.inner.store.append_message(session_id, &marker).await;
         let event_id = marker_id.replacen("msg_", "evt_", 1);
         self.inner.bus.publish_with_id(
             event_id,
@@ -529,12 +821,13 @@ impl SessionEngine {
     }
 
     /// Switches the active model on a session and records a durable `model-switched` marker.
-    pub fn switch_model(&self, session_id: &str, model: &ModelRef) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+    pub async fn switch_model(&self, session_id: &str, model: &ModelRef) -> CoreResult<()> {
+        let session = self.get_session(session_id).await?;
         let prev = self
             .inner
-            .db
+            .store
             .set_session_model(session_id, model)
+            .await
             .map_err(map_db_err)?;
         let marker_id = generate_ascending_message_id();
         let marker = SessionMessage::ModelSwitched {
@@ -547,7 +840,7 @@ impl SessionEngine {
                 created: now_millis(),
             },
         };
-        let _ = self.inner.db.append_message(session_id, &marker);
+        let _ = self.inner.store.append_message(session_id, &marker).await;
         let event_id = marker_id.replacen("msg_", "evt_", 1);
         self.inner.bus.publish_with_id(
             event_id,
@@ -560,12 +853,13 @@ impl SessionEngine {
 
     /// Moves a session to another workspace directory, persists a `location-switched` marker,
     /// and publishes `session.moved` with a matching event ID.
-    pub fn move_session(&self, session_id: &str, directory: &str) -> CoreResult<SessionInfo> {
-        let previous = self.get_session(session_id)?;
+    pub async fn move_session(&self, session_id: &str, directory: &str) -> CoreResult<SessionInfo> {
+        let previous = self.get_session(session_id).await?;
         let updated = self
             .inner
-            .db
+            .store
             .move_session_directory(session_id, directory)
+            .await
             .map_err(map_db_err)?;
         let marker_id = generate_ascending_message_id();
         let marker = SessionMessage::LocationSwitched {
@@ -584,7 +878,7 @@ impl SessionEngine {
                 created: now_millis(),
             },
         };
-        let _ = self.inner.db.append_message(session_id, &marker);
+        let _ = self.inner.store.append_message(session_id, &marker).await;
         let event_id = marker_id.replacen("msg_", "evt_", 1);
         self.inner.bus.publish_with_id(
             event_id,
@@ -601,11 +895,12 @@ impl SessionEngine {
     }
 
     /// Marks the viewer's observed idle watermark.
-    pub fn mark_viewed(&self, session_id: &str, idle: i64) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+    pub async fn mark_viewed(&self, session_id: &str, idle: i64) -> CoreResult<()> {
+        let session = self.get_session(session_id).await?;
         self.inner
-            .db
+            .store
             .mark_session_viewed(session_id, idle)
+            .await
             .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_VIEWED,
@@ -615,29 +910,71 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Deletes a session (interrupting any active drain first).
+    /// Deletes a session and all descendant child sessions (interrupting and settling active drains first).
     pub async fn remove_session(&self, session_id: &str) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
-        let _ = self.interrupt(session_id).await;
-        self.inner.db.remove_session(session_id)?;
-        self.inner.bus.publish(
-            event_types::SESSION_DELETED,
-            Some(&session.location.directory),
-            json!({ "sessionID": session_id }),
-        );
+        let session = self.get_session(session_id).await?;
+        let mut tree = self
+            .inner
+            .store
+            .list_session_tree_ids(session_id)
+            .await
+            .map_err(map_db_err)?;
+        if tree.is_empty() {
+            tree.push((session.id.clone(), session.location.directory.clone()));
+        }
+
+        // Cancel all active drains in the tree and wait briefly for teardown so trailing
+        // `session.execution.interrupted` events do not arrive after `session.deleted`.
+        let mut wait_receivers = Vec::new();
+        if let Ok(guard) = self.inner.active.lock() {
+            for (sid, _) in &tree {
+                if let Some(entry) = guard.get(sid) {
+                    entry.cancel.cancel();
+                    wait_receivers.push(entry.done_rx.clone());
+                }
+            }
+        }
+        for mut rx in wait_receivers {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(3), rx.wait_for(|&done| done))
+                    .await;
+        }
+
+        let ids: Vec<String> = tree.iter().map(|(id, _)| id.clone()).collect();
+        self.inner
+            .store
+            .remove_sessions(&ids)
+            .await
+            .map_err(map_db_err)?;
+        for (sid, dir) in tree {
+            self.inner.bus.publish(
+                event_types::SESSION_DELETED,
+                Some(&dir),
+                json!({ "sessionID": sid }),
+            );
+        }
         Ok(())
     }
 
     /// Returns the IDs of all sessions currently actively draining in this process.
-    pub async fn active_sessions(&self) -> Vec<String> {
-        let guard = self.inner.active.lock().await;
-        guard.keys().cloned().collect()
+    pub fn active_sessions(&self) -> impl std::future::Future<Output = Vec<String>> + Send {
+        let keys = self
+            .inner
+            .active
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        std::future::ready(keys)
     }
 
     /// Returns whether `session_id` currently has an active drain loop in this process.
-    pub async fn is_active(&self, session_id: &str) -> bool {
-        let guard = self.inner.active.lock().await;
-        guard.contains_key(session_id)
+    pub fn is_active(&self, session_id: &str) -> impl std::future::Future<Output = bool> + Send {
+        let active = self
+            .inner
+            .active
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(session_id));
+        std::future::ready(active)
     }
 
     /// Stages (or moves) a reversible rollback boundary at `input.message_id`, restoring workspace
@@ -647,78 +984,83 @@ impl SessionEngine {
         session_id: &str,
         input: SessionRevertStageInput,
     ) -> CoreResult<SessionRevert> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         if self.is_active(session_id).await {
             return Err(CoreError::SessionBusy(session_id.to_owned()));
         }
 
         let next_files = self
             .inner
-            .db
+            .store
             .plan_revert_files(session_id, &input.message_id)
+            .await
             .map_err(map_db_err)?;
         let apply_files = input.files.unwrap_or(true);
 
-        let snapshots = self.inner.snapshots.clone();
-        let project_id = session.project_id.clone();
-        let cwd = PathBuf::from(&session.location.directory);
-        let prior_revert = session.revert.clone();
-        let next_files_clone = next_files.clone();
+        let (original_snapshot, diff_files) = if self.inner.config.enable_shadow_git_snapshots {
+            let snapshots = self.inner.snapshots.clone();
+            let project_id = session.project_id.clone();
+            let cwd = PathBuf::from(&session.location.directory);
+            let prior_revert = session.revert.clone();
+            let next_files_clone = next_files.clone();
 
-        let (original_snapshot, diff_files) = tokio::task::spawn_blocking(move || {
-            let original = prior_revert
-                .as_ref()
-                .and_then(|r| r.snapshot.clone())
-                .or_else(|| match snapshots.capture(&project_id, &cwd) {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        warn!(error = %err, "failed to capture pre-revert workspace snapshot");
-                        None
+            tokio::task::spawn_blocking(move || {
+                let original = prior_revert
+                    .as_ref()
+                    .and_then(|r| r.snapshot.clone())
+                    .or_else(|| match snapshots.capture(&project_id, &cwd) {
+                        Ok(snap) => snap,
+                        Err(err) => {
+                            warn!(error = %err, "failed to capture pre-revert workspace snapshot");
+                            None
+                        }
+                    });
+
+                let mut restore_map: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(ref orig) = original
+                    && let Some(ref prior) = prior_revert
+                {
+                    for file in prior.files.as_deref().unwrap_or_default() {
+                        restore_map.insert(file.file.clone(), orig.clone());
                     }
-                });
-
-            let mut restore_map: BTreeMap<String, String> = BTreeMap::new();
-            if let Some(ref orig) = original
-                && let Some(ref prior) = prior_revert
-            {
-                for file in prior.files.as_deref().unwrap_or_default() {
-                    restore_map.insert(file.file.clone(), orig.clone());
                 }
-            }
-            if apply_files {
-                for (file, start_tree) in &next_files_clone {
-                    restore_map.insert(file.clone(), start_tree.clone());
+                if apply_files {
+                    for (file, start_tree) in &next_files_clone {
+                        restore_map.insert(file.clone(), start_tree.clone());
+                    }
                 }
-            }
-            if !restore_map.is_empty()
-                && let Err(err) = snapshots.restore_files(&project_id, &cwd, &restore_map)
-            {
-                warn!(error = %err, "failed to restore workspace files during revert.stage");
-            }
+                if !restore_map.is_empty()
+                    && let Err(err) = snapshots.restore_files(&project_id, &cwd, &restore_map)
+                {
+                    warn!(error = %err, "failed to restore workspace files during revert.stage");
+                }
 
-            let paths: Vec<String> = if apply_files {
-                next_files_clone.keys().cloned().collect()
-            } else {
-                Vec::new()
-            };
-            let diffs = if let Some(ref orig) = original
-                && !paths.is_empty()
-            {
-                let after = snapshots
-                    .capture(&project_id, &cwd)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| orig.clone());
-                snapshots
-                    .diff_trees(&project_id, &cwd, orig, &after, &paths)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (original, diffs)
-        })
-        .await
-        .map_err(|err| CoreError::InvalidRequest(format!("snapshot task failed: {err}")))?;
+                let paths: Vec<String> = if apply_files {
+                    next_files_clone.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let diffs = if let Some(ref orig) = original
+                    && !paths.is_empty()
+                {
+                    let after = snapshots
+                        .capture(&project_id, &cwd)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| orig.clone());
+                    snapshots
+                        .diff_trees(&project_id, &cwd, orig, &after, &paths)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (original, diffs)
+            })
+            .await
+            .map_err(|err| CoreError::InvalidRequest(format!("snapshot task failed: {err}")))?
+        } else {
+            (None, Vec::new())
+        };
 
         let revert = SessionRevert {
             message_id: input.message_id,
@@ -728,8 +1070,9 @@ impl SessionEngine {
         };
         let _ = self
             .inner
-            .db
+            .store
             .set_session_revert(session_id, Some(&revert))
+            .await
             .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_REVERT_STAGED,
@@ -745,7 +1088,7 @@ impl SessionEngine {
     /// Clears a staged revert (redo), restoring any reverted workspace files back to the
     /// pre-revert snapshot and resuming queued work if present.
     pub async fn revert_clear(&self, session_id: &str) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         if self.is_active(session_id).await {
             return Err(CoreError::SessionBusy(session_id.to_owned()));
         }
@@ -753,7 +1096,8 @@ impl SessionEngine {
             return Ok(());
         };
 
-        if let Some(original) = revert.snapshot
+        if self.inner.config.enable_shadow_git_snapshots
+            && let Some(original) = revert.snapshot
             && let Some(files) = revert.files
             && !files.is_empty()
         {
@@ -774,8 +1118,9 @@ impl SessionEngine {
 
         let _ = self
             .inner
-            .db
+            .store
             .set_session_revert(session_id, None)
+            .await
             .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_REVERT_CLEARED,
@@ -784,8 +1129,9 @@ impl SessionEngine {
         );
         if !self
             .inner
-            .db
+            .store
             .list_inbox(session_id)
+            .await
             .unwrap_or_default()
             .is_empty()
         {
@@ -798,14 +1144,23 @@ impl SessionEngine {
     /// drops hidden pending inputs, and detaches any upstream native CLI session ID so the next
     /// prompt continues from the surviving history in a fresh upstream thread.
     pub async fn revert_commit(&self, session_id: &str) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         if self.is_active(session_id).await {
             return Err(CoreError::SessionBusy(session_id.to_owned()));
         }
+        self.commit_staged_revert_inner(session_id, &session).await
+    }
+
+    async fn commit_staged_revert_inner(
+        &self,
+        session_id: &str,
+        session: &SessionInfo,
+    ) -> CoreResult<()> {
         let Some(committed) = self
             .inner
-            .db
+            .store
             .commit_session_revert(session_id)
+            .await
             .map_err(map_db_err)?
         else {
             return Ok(());
@@ -834,24 +1189,29 @@ impl SessionEngine {
 
     /// Forks a session by copying projected history before `before` (or full active history when
     /// omitted) into a new independent session with detached upstream native CLI state.
-    pub fn fork_session(
+    pub async fn fork_session(
         &self,
         source_session_id: &str,
         before: Option<&str>,
     ) -> CoreResult<SessionInfo> {
         let forked = self
             .inner
-            .db
+            .store
             .fork_session(source_session_id, before)
+            .await
             .map_err(map_db_err)?;
-        let mut payload = serde_json::to_value(&forked).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("sessionID".to_owned(), Value::String(forked.id.clone()));
-        }
+        let boundary = forked.fork.as_ref().map_or_else(
+            || json!({ "kind": "through", "messageID": before.unwrap_or_default() }),
+            |f| serde_json::to_value(&f.boundary).unwrap_or(Value::Null),
+        );
         self.inner.bus.publish(
-            event_types::SESSION_CREATED,
+            event_types::SESSION_FORKED,
             Some(&forked.location.directory),
-            payload,
+            json!({
+                "sessionID": forked.id,
+                "parentID": source_session_id,
+                "boundary": boundary,
+            }),
         );
         Ok(forked)
     }
@@ -867,11 +1227,15 @@ impl SessionEngine {
         to: Option<&str>,
         context: Option<u32>,
     ) -> CoreResult<Option<Vec<FileDiffInfo>>> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
+        if !self.inner.config.enable_shadow_git_snapshots {
+            return Ok((from.is_some() || to.is_some()).then(Vec::new));
+        }
         let range = self
             .inner
-            .db
+            .store
             .resolve_turn_snapshot_range(session_id, from, to)
+            .await
             .map_err(map_db_err)?;
         let Some(range) = range else {
             if from.is_some() || to.is_some() {
@@ -960,22 +1324,48 @@ impl SessionEngine {
         session_id: &str,
         input: SessionPromptInput,
     ) -> CoreResult<SessionInboxItem> {
-        let session = self.get_session(session_id)?;
-        if session.revert.is_some() {
-            self.revert_commit(session_id).await?;
+        let should_resume = input.resume;
+        let item = self.admit_prompt_item(session_id, input, true).await?;
+        if should_resume {
+            self.wake(session_id).await;
         }
-        let materialized_files = materialize_prompt_attachments(&self.inner.db, input.files);
+        Ok(item)
+    }
+
+    async fn admit_prompt_item(
+        &self,
+        session_id: &str,
+        input: SessionPromptInput,
+        check_active_on_revert: bool,
+    ) -> CoreResult<SessionInboxItem> {
+        let session = self.get_session(session_id).await?;
+        if session.revert.is_some() {
+            if check_active_on_revert {
+                self.revert_commit(session_id).await?;
+            } else {
+                self.commit_staged_revert_inner(session_id, &session)
+                    .await?;
+            }
+        }
+        let materialized_files =
+            materialize_prompt_attachments(self.inner.store.as_ref(), input.files).await;
+        let merged_metadata = merge_prompt_metadata(
+            input.metadata,
+            input.reasoning_effort.as_deref(),
+            input.response_format.as_ref(),
+        );
         let payload = json!({
             "text": input.text,
             "files": materialized_files,
             "agents": input.agents,
             "skills": input.skills,
-            "metadata": input.metadata,
+            "metadata": merged_metadata,
         });
         let outcome = self
             .inner
-            .db
+            .store
             .enqueue_inbox(session_id, input.id, "user", &payload, input.delivery)
+            .await
             .map_err(map_db_err)?;
 
         let item = match outcome {
@@ -1005,10 +1395,6 @@ impl SessionEngine {
                 });
             }
         };
-
-        if input.resume {
-            self.wake(session_id).await;
-        }
         Ok(item)
     }
 
@@ -1017,13 +1403,100 @@ impl SessionEngine {
         Ok(self.prompt_item(session_id, input).await?.id)
     }
 
+    /// Admits a user prompt and explicitly executes one complete turn in-place until every message,
+    /// tool result, terminal event, and local execution slot has settled.
+    ///
+    /// Designed for embedded server hosts coordinating external session locks (e.g. Redis `SET NX`)
+    /// and cross-Pod cancellation via [`RunTurnOptions::cancel`]:
+    /// - Rejects concurrent local execution on the same `session_id` with [`CoreError::SessionBusy`]
+    ///   so in-memory [`ToolExtensions`] are never silently dropped.
+    /// - Safe to pair with [`EventBus::subscribe_session`] called **before** `run_turn` so zero
+    ///   initial SSE frames are missed.
+    /// - Returns only after durable writes and terminal lifecycle events have completed.
+    pub async fn run_turn(
+        &self,
+        session_id: &str,
+        mut input: SessionPromptInput,
+        options: RunTurnOptions,
+    ) -> CoreResult<RunTurnOutcome> {
+        let _ = self.get_session(session_id).await?;
+        if self.inner.shutting_down.load(Ordering::Relaxed) {
+            return Err(CoreError::SessionBusy(session_id.to_owned()));
+        }
+
+        let cancel = options
+            .cancel
+            .as_ref()
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = watch::channel(false);
+        let pending_rewake = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut guard = self
+                .inner
+                .active
+                .lock()
+                .map_err(|_| CoreError::Db(DbError::LockPoisoned))?;
+            if guard.contains_key(session_id) {
+                return Err(CoreError::SessionBusy(session_id.to_owned()));
+            }
+            guard.insert(
+                session_id.to_owned(),
+                ActiveDrain {
+                    cancel: cancel.clone(),
+                    shutdown_flag: Arc::clone(&shutdown_flag),
+                    done_rx,
+                    pending_rewake: Arc::clone(&pending_rewake),
+                },
+            );
+        }
+
+        let mut active_guard = ActiveDrainGuard {
+            active: Arc::clone(&self.inner.active),
+            session_id: session_id.to_owned(),
+            done_tx: done_tx.clone(),
+            armed: true,
+        };
+
+        input.resume = false;
+        let item = self.admit_prompt_item(session_id, input, false).await?;
+        let runtime = TurnRuntimeContext {
+            extensions: options.extensions,
+            allowed_tools_override: options.allowed_tools_override,
+        };
+
+        let drain = self
+            .clone()
+            .run_session_drain_inner(DrainLaunch {
+                session_id: session_id.to_owned(),
+                cancel,
+                shutdown_flag,
+                done_tx,
+                pending_rewake,
+                force_resume: false,
+                runtime,
+            })
+            .await;
+        active_guard.disarm();
+
+        Ok(RunTurnOutcome {
+            message_id: item.id,
+            outcome: drain.outcome,
+            suspended: drain.suspended,
+            usage: drain.usage,
+            cost: drain.cost,
+            error: drain.error,
+        })
+    }
+
     /// Admits a durable synthetic input item into `session_inbox`, returning the durable item.
     pub async fn synthetic_item(
         &self,
         session_id: &str,
         input: SessionSyntheticInput,
     ) -> CoreResult<SessionInboxItem> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         let payload = json!({
             "text": input.text,
             "description": input.description,
@@ -1031,8 +1504,9 @@ impl SessionEngine {
         });
         let outcome = self
             .inner
-            .db
+            .store
             .enqueue_inbox(session_id, input.id, "synthetic", &payload, input.delivery)
+            .await
             .map_err(map_db_err)?;
 
         let item = match outcome {
@@ -1063,7 +1537,7 @@ impl SessionEngine {
             }
         };
 
-        if input.resume && self.get_session(session_id)?.revert.is_none() {
+        if input.resume && self.get_session(session_id).await?.revert.is_none() {
             self.wake(session_id).await;
         }
         Ok(item)
@@ -1085,13 +1559,13 @@ impl SessionEngine {
         session_id: &str,
         input: SessionCompactInput,
     ) -> CoreResult<SessionInboxItem> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         if session.revert.is_some() {
             self.revert_commit(session_id).await?;
         }
         let outcome = self
             .inner
-            .db
+            .store
             .enqueue_inbox(
                 session_id,
                 input.id,
@@ -1099,6 +1573,7 @@ impl SessionEngine {
                 &json!({}),
                 input.delivery,
             )
+            .await
             .map_err(map_db_err)?;
         let item = match outcome {
             EnqueueInboxOutcome::Enqueued(item) => {
@@ -1139,17 +1614,22 @@ impl SessionEngine {
     }
 
     /// Lists unconsumed durable inbox items for `session_id`.
-    pub fn list_inbox(&self, session_id: &str) -> CoreResult<Vec<SessionInboxItem>> {
-        self.inner.db.list_inbox(session_id).map_err(map_db_err)
+    pub async fn list_inbox(&self, session_id: &str) -> CoreResult<Vec<SessionInboxItem>> {
+        self.inner
+            .store
+            .list_inbox(session_id)
+            .await
+            .map_err(map_db_err)
     }
 
     /// Cancels a pending inbox item before delivery.
-    pub fn cancel_inbox(&self, session_id: &str, inbox_id: &str) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+    pub async fn cancel_inbox(&self, session_id: &str, inbox_id: &str) -> CoreResult<()> {
+        let session = self.get_session(session_id).await?;
         let removed = self
             .inner
-            .db
+            .store
             .cancel_inbox_item(session_id, inbox_id)
+            .await
             .map_err(map_db_err)?;
         if removed {
             self.inner.bus.publish(
@@ -1161,28 +1641,33 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Changes delivery mode (`steer` <-> `queue`) of a pending inbox item.
-    pub fn update_inbox_delivery(
+    /// Changes delivery mode (`steer` <-> `queue`) of a pending inbox item and wakes an idle
+    /// session when promoted to `steer`.
+    pub async fn update_inbox_delivery(
         &self,
         session_id: &str,
         inbox_id: &str,
         delivery: InboxDelivery,
     ) -> CoreResult<()> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         self.inner
-            .db
+            .store
             .update_inbox_delivery(session_id, inbox_id, delivery)
+            .await
             .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_INBOX_DELIVERY_CHANGED,
             Some(&session.location.directory),
             json!({ "sessionID": session_id, "inboxID": inbox_id, "delivery": delivery }),
         );
+        if delivery == InboxDelivery::Steer {
+            self.wake(session_id).await;
+        }
         Ok(())
     }
 
     /// Lists messages for `session_id` with pagination.
-    pub fn list_messages(
+    pub async fn list_messages(
         &self,
         session_id: &str,
         limit: usize,
@@ -1190,13 +1675,14 @@ impl SessionEngine {
         descending: bool,
     ) -> CoreResult<(Vec<SessionMessage>, bool)> {
         self.inner
-            .db
+            .store
             .list_messages(session_id, limit, offset, descending)
+            .await
             .map_err(map_db_err)
     }
 
     /// Lists messages for `session_id` with keyset cursor or offset pagination.
-    pub fn list_messages_with_cursor(
+    pub async fn list_messages_with_cursor(
         &self,
         session_id: &str,
         limit: usize,
@@ -1206,7 +1692,7 @@ impl SessionEngine {
         direction: Option<&str>,
     ) -> CoreResult<(Vec<SessionMessage>, bool)> {
         self.inner
-            .db
+            .store
             .list_messages_with_cursor(
                 session_id,
                 limit,
@@ -1215,40 +1701,63 @@ impl SessionEngine {
                 anchor_message_id,
                 direction,
             )
+            .await
             .map_err(map_db_err)
     }
 
     /// Fetches one message by ID.
-    pub fn get_message(&self, session_id: &str, message_id: &str) -> CoreResult<SessionMessage> {
+    pub async fn get_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> CoreResult<SessionMessage> {
         self.inner
-            .db
+            .store
             .get_message(session_id, message_id)
+            .await
             .map_err(map_db_err)?
             .ok_or_else(|| CoreError::MessageNotFound(message_id.to_owned()))
     }
 
     /// Returns the active context window (post-compaction) for `session_id`.
-    pub fn load_context(&self, session_id: &str) -> CoreResult<Vec<SessionMessage>> {
+    pub async fn load_context(&self, session_id: &str) -> CoreResult<Vec<SessionMessage>> {
         self.inner
-            .db
+            .store
             .load_session_context(session_id)
+            .await
             .map_err(map_db_err)
     }
 
     /// Schedules an advisory process-local drain for `session_id` (coalescing concurrent wakes).
-    pub async fn wake(&self, session_id: &str) {
+    pub fn wake(&self, session_id: &str) -> impl std::future::Future<Output = ()> + Send {
+        self.wake_with_resume_sync(session_id, false);
+        std::future::ready(())
+    }
+
+    fn wake_with_resume_sync(&self, session_id: &str, force_resume: bool) {
         if self.inner.shutting_down.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.inner.active.lock().await;
+        let Ok(mut guard) = self.inner.active.lock() else {
+            return;
+        };
         if let Some(running) = guard.get(session_id) {
             running.pending_rewake.store(true, Ordering::SeqCst);
             return;
         }
 
+        self.spawn_drain_locked(&mut guard, session_id, force_resume);
+    }
+
+    fn spawn_drain_locked(
+        &self,
+        guard: &mut BTreeMap<String, ActiveDrain>,
+        session_id: &str,
+        force_resume: bool,
+    ) {
         let cancel = CancellationToken::new();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
         let pending_rewake = Arc::new(AtomicBool::new(false));
 
         guard.insert(
@@ -1256,30 +1765,39 @@ impl SessionEngine {
             ActiveDrain {
                 cancel: cancel.clone(),
                 shutdown_flag: Arc::clone(&shutdown_flag),
-                done: Arc::clone(&done),
+                done_rx,
                 pending_rewake: Arc::clone(&pending_rewake),
             },
         );
-        drop(guard);
 
         let engine = self.clone();
         let sid = session_id.to_owned();
         tokio::spawn(async move {
-            engine
-                .run_session_drain(sid, cancel, shutdown_flag, done, pending_rewake)
+            let _ = engine
+                .run_session_drain_inner(DrainLaunch {
+                    session_id: sid,
+                    cancel,
+                    shutdown_flag,
+                    done_tx,
+                    pending_rewake,
+                    force_resume,
+                    runtime: TurnRuntimeContext::default(),
+                })
                 .await;
         });
     }
 
     /// Joins an active drain for `session_id` and resolves once it returns to idle.
     pub async fn wait(&self, session_id: &str) -> CoreResult<()> {
-        let _ = self.get_session(session_id)?;
-        let notified = {
-            let guard = self.inner.active.lock().await;
-            guard.get(session_id).map(|a| Arc::clone(&a.done))
-        };
-        if let Some(notify) = notified {
-            notify.notified().await;
+        let _ = self.get_session(session_id).await?;
+        let done_rx = self
+            .inner
+            .active
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(session_id).map(|a| a.done_rx.clone()));
+        if let Some(mut rx) = done_rx {
+            let _ = rx.wait_for(|&done| done).await;
         }
         Ok(())
     }
@@ -1293,29 +1811,31 @@ impl SessionEngine {
     /// Interrupts an active drain for `session_id`; when `resume` is `true`, schedules a fresh
     /// wake once the cancelled drain settles if steered/control inbox items are waiting.
     pub async fn interrupt_with_resume(&self, session_id: &str, resume: bool) -> CoreResult<bool> {
-        let _ = self.get_session(session_id)?;
-        let active = {
-            let guard = self.inner.active.lock().await;
+        let _ = self.get_session(session_id).await?;
+        let active = self.inner.active.lock().ok().and_then(|guard| {
             guard
                 .get(session_id)
-                .map(|a| (a.cancel.clone(), Arc::clone(&a.done)))
-        };
-        let interrupted = if let Some((tok, done)) = active {
+                .map(|a| (a.cancel.clone(), a.done_rx.clone()))
+        });
+        let interrupted = if let Some((tok, mut done_rx)) = active {
             tok.cancel();
             if resume {
                 let engine = self.clone();
                 let sid = session_id.to_owned();
                 tokio::spawn(async move {
-                    let _ =
-                        tokio::time::timeout(std::time::Duration::from_secs(5), done.notified())
-                            .await;
-                    let has_steers = engine.inner.db.list_inbox(&sid).is_ok_and(|items| {
-                        items.iter().any(|i| {
-                            i.delivery == InboxDelivery::Steer
-                                || i.item_type == "compaction"
-                                || i.item_type == "move"
-                        })
-                    });
+                    let _ = done_rx.wait_for(|&done| done).await;
+                    let has_steers = engine
+                        .inner
+                        .store
+                        .list_inbox(&sid)
+                        .await
+                        .is_ok_and(|items| {
+                            items.iter().any(|i| {
+                                i.delivery == InboxDelivery::Steer
+                                    || i.item_type == "compaction"
+                                    || i.item_type == "move"
+                            })
+                        });
                     if has_steers {
                         engine.wake(&sid).await;
                     }
@@ -1324,13 +1844,18 @@ impl SessionEngine {
             true
         } else {
             if resume {
-                let has_steers = self.inner.db.list_inbox(session_id).is_ok_and(|items| {
-                    items.iter().any(|i| {
-                        i.delivery == InboxDelivery::Steer
-                            || i.item_type == "compaction"
-                            || i.item_type == "move"
-                    })
-                });
+                let has_steers = self
+                    .inner
+                    .store
+                    .list_inbox(session_id)
+                    .await
+                    .is_ok_and(|items| {
+                        items.iter().any(|i| {
+                            i.delivery == InboxDelivery::Steer
+                                || i.item_type == "compaction"
+                                || i.item_type == "move"
+                        })
+                    });
                 if has_steers {
                     self.wake(session_id).await;
                 }
@@ -1340,78 +1865,142 @@ impl SessionEngine {
         Ok(interrupted)
     }
 
-    /// Resumes any unfinished top-level sessions whose execution claim survived an unexpected restart.
+    async fn settle_crashed_assistant_message(&self, sid: &str, now: i64) {
+        let Ok((messages, _)) = self.inner.store.list_messages(sid, 10, 0, true).await else {
+            return;
+        };
+        for mut msg in messages {
+            if let SessionMessage::Assistant {
+                ref mut content,
+                ref mut finish,
+                ref mut time,
+                ..
+            } = msg
+            {
+                let mut mutated = false;
+                for part in content.iter_mut() {
+                    if let AssistantContent::Tool {
+                        state,
+                        time: tool_time,
+                        ..
+                    } = part
+                    {
+                        let pending_input = match state {
+                            ToolCallState::Running { input, .. } => Some(input.clone()),
+                            ToolCallState::Streaming { .. } => Some(json!({})),
+                            ToolCallState::Completed { .. } | ToolCallState::Error { .. } => None,
+                        };
+                        if let Some(input) = pending_input {
+                            *state = ToolCallState::Error {
+                                input,
+                                error: SessionError {
+                                    error_type: "interrupted".to_owned(),
+                                    message: "Tool execution interrupted by server restart"
+                                        .to_owned(),
+                                    status: None,
+                                    response: None,
+                                    retry_after_ms: None,
+                                },
+                                content: None,
+                                metadata: None,
+                                started: tool_time.as_ref().and_then(|t| t.ran),
+                                completed: Some(now),
+                            };
+                            if let Some(t) = tool_time.as_mut() {
+                                t.completed = Some(now);
+                            }
+                            mutated = true;
+                        }
+                    }
+                }
+                if finish.is_none() {
+                    *finish = Some("interrupted".to_owned());
+                    mutated = true;
+                }
+                if time.completed.is_none() {
+                    time.completed = Some(now);
+                    mutated = true;
+                }
+                if mutated {
+                    let _ = self.inner.store.update_message(sid, &msg).await;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Resumes any unfinished top-level sessions whose execution claim survived an unexpected restart,
+    /// and terminalizes exhausted top-level claims and orphaned child claims.
     pub async fn recover_claimed_sessions(&self) -> Vec<String> {
+        let now = now_millis();
+
+        // 1. Terminalize top-level sessions that exceeded MAX_RECOVERY_ATTEMPTS so claims don't stay stuck.
+        if let Ok(exhausted) = self
+            .inner
+            .store
+            .list_exhausted_claimed_top_level_sessions(MAX_RECOVERY_ATTEMPTS)
+            .await
+        {
+            for sid in exhausted {
+                self.settle_crashed_assistant_message(&sid, now).await;
+                let err = SessionError {
+                    error_type: "recovery_exhausted".to_owned(),
+                    message: "Session interrupted repeatedly across restarts; please send a follow-up prompt to continue.".to_owned(),
+                    status: None,
+                    response: None,
+                    retry_after_ms: None,
+                };
+                let idle_msg = SessionMessage::Idle {
+                    id: generate_ascending_message_id(),
+                    session_id: sid.clone(),
+                    outcome: SessionOutcome::Failed,
+                    error: Some(err),
+                    metadata: None,
+                    time: CreatedTime { created: now },
+                };
+                let _ = self.inner.store.append_message(&sid, &idle_msg).await;
+                let _ = self
+                    .inner
+                    .store
+                    .release_session_execution(&sid, SessionOutcome::Failed)
+                    .await;
+            }
+        }
+
+        // 2. Release orphaned child session claims (parent_id IS NOT NULL) so they don't spin forever.
+        if let Ok(children) = self.inner.store.list_claimed_child_sessions().await {
+            for sid in children {
+                self.settle_crashed_assistant_message(&sid, now).await;
+                let idle_msg = SessionMessage::Idle {
+                    id: generate_ascending_message_id(),
+                    session_id: sid.clone(),
+                    outcome: SessionOutcome::Interrupted,
+                    error: None,
+                    metadata: None,
+                    time: CreatedTime { created: now },
+                };
+                let _ = self.inner.store.append_message(&sid, &idle_msg).await;
+                let _ = self
+                    .inner
+                    .store
+                    .release_session_execution(&sid, SessionOutcome::Interrupted)
+                    .await;
+            }
+        }
+
+        // 3. Resume recoverable top-level sessions with `force_resume = true` so already-delivered
+        //    prompts actually continue instead of immediately settling as Succeeded.
         let Ok(claimed) = self
             .inner
-            .db
+            .store
             .list_claimed_top_level_sessions(MAX_RECOVERY_ATTEMPTS)
+            .await
         else {
             return Vec::new();
         };
-        let now = now_millis();
         for sid in &claimed {
-            // Settle any stale Running/Streaming tool blocks left behind by the crash before waking.
-            if let Ok((messages, _)) = self.inner.db.list_messages(sid, 10, 0, true) {
-                for mut msg in messages {
-                    if let SessionMessage::Assistant {
-                        ref mut content,
-                        ref mut finish,
-                        ref mut time,
-                        ..
-                    } = msg
-                    {
-                        let mut mutated = false;
-                        for part in content.iter_mut() {
-                            if let AssistantContent::Tool {
-                                state,
-                                time: tool_time,
-                                ..
-                            } = part
-                            {
-                                let pending_input = match state {
-                                    ToolCallState::Running { input, .. } => Some(input.clone()),
-                                    ToolCallState::Streaming { .. } => Some(json!({})),
-                                    ToolCallState::Completed { .. }
-                                    | ToolCallState::Error { .. } => None,
-                                };
-                                if let Some(input) = pending_input {
-                                    *state = ToolCallState::Error {
-                                        input,
-                                        error: SessionError {
-                                            error_type: "interrupted".to_owned(),
-                                            message: "Tool execution interrupted by server restart"
-                                                .to_owned(),
-                                            status: None,
-                                            response: None,
-                                            retry_after_ms: None,
-                                        },
-                                        content: None,
-                                        metadata: None,
-                                        started: tool_time.as_ref().and_then(|t| t.ran),
-                                        completed: Some(now),
-                                    };
-                                    if let Some(t) = tool_time.as_mut() {
-                                        t.completed = Some(now);
-                                    }
-                                    mutated = true;
-                                }
-                            }
-                        }
-                        if mutated {
-                            if finish.is_none() {
-                                *finish = Some("interrupted".to_owned());
-                            }
-                            if time.completed.is_none() {
-                                time.completed = Some(now);
-                            }
-                            let _ = self.inner.db.update_message(sid, &msg);
-                        }
-                        break;
-                    }
-                }
-            }
-            self.wake(sid).await;
+            self.settle_crashed_assistant_message(sid, now).await;
+            self.wake_with_resume_sync(sid, true);
         }
         claimed
     }
@@ -1419,13 +2008,17 @@ impl SessionEngine {
     /// Gracefully shuts down active drains, preserving write-ahead execution claims for next startup.
     pub async fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
-        let drains: Vec<(CancellationToken, Arc<AtomicBool>)> = {
-            let guard = self.inner.active.lock().await;
-            guard
-                .values()
-                .map(|a| (a.cancel.clone(), Arc::clone(&a.shutdown_flag)))
-                .collect()
-        };
+        let drains: Vec<(CancellationToken, Arc<AtomicBool>)> = self
+            .inner
+            .active
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .map(|a| (a.cancel.clone(), Arc::clone(&a.shutdown_flag)))
+                    .collect()
+            })
+            .unwrap_or_default();
         for (cancel, flag) in drains {
             flag.store(true, Ordering::SeqCst);
             cancel.cancel();
@@ -1442,7 +2035,7 @@ impl SessionEngine {
         id: Option<String>,
         command: String,
     ) -> CoreResult<SessionMessage> {
-        let session = self.get_session(session_id)?;
+        let session = self.get_session(session_id).await?;
         let dir = Some(session.location.directory.as_str());
         let msg_id = id.unwrap_or_else(generate_ascending_message_id);
         let shell_id = format!("shl_{}", Uuid::new_v4().simple());
@@ -1465,7 +2058,15 @@ impl SessionEngine {
             }),
         );
 
-        let ctx = self.build_tool_context(&session, CancellationToken::new());
+        // Direct `!command` invocations are explicitly submitted by the user in the composer,
+        // so bypass LLM tool permission prompts (otherwise `!ls` hangs waiting for approval).
+        let mut ctx = self.build_tool_context(
+            &session,
+            None,
+            Arc::new(ToolExtensions::new()),
+            CancellationToken::new(),
+        );
+        ctx.permission_checker = None;
         let output = self
             .inner
             .tools
@@ -1474,23 +2075,26 @@ impl SessionEngine {
         let exit_code = output
             .metadata
             .as_ref()
-            .and_then(|m| m.get("exitCode"))
+            .and_then(|m| m.get("exit").or_else(|| m.get("exitCode")))
             .and_then(Value::as_i64)
             .and_then(|c| i32::try_from(c).ok());
         let output_text = output.as_combined_text();
+        let output_len = output_text.len();
+        let output_obj = json!({
+            "output": output_text,
+            "cursor": output_len,
+            "size": output_len,
+            "truncated": false,
+        });
         let completed_at = now_millis();
-        let status = if exit_code.unwrap_or(0) == 0 {
-            "completed"
-        } else {
-            "failed"
-        };
+        let status = "exited";
         let msg = SessionMessage::Shell {
             id: msg_id,
             session_id: session_id.to_owned(),
             shell_id: Some(shell_id.clone()),
             command: command.clone(),
             status: Some(status.to_owned()),
-            output: Value::String(output_text.clone()),
+            output: output_obj.clone(),
             exit_code,
             metadata: None,
             time: ShellTime {
@@ -1498,7 +2102,11 @@ impl SessionEngine {
                 completed: Some(completed_at),
             },
         };
-        self.inner.db.append_message(session_id, &msg)?;
+        self.inner
+            .store
+            .append_message(session_id, &msg)
+            .await
+            .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_SHELL_ENDED,
             dir,
@@ -1511,406 +2119,552 @@ impl SessionEngine {
                     "exit": exit_code,
                     "metadata": {},
                 },
-                "output": output_text,
+                "output": output_obj,
             }),
         );
         Ok(msg)
     }
 
-    async fn run_session_drain(
-        self,
-        session_id: String,
-        cancel: CancellationToken,
-        shutdown_flag: Arc<AtomicBool>,
-        done: Arc<Notify>,
-        pending_rewake: Arc<AtomicBool>,
-    ) {
-        let Ok(initial_session) = self.get_session(&session_id) else {
-            self.finish_coordinator_entry(&session_id, &done).await;
-            return;
-        };
-        let dir = initial_session.location.directory.clone();
-
-        if let Err(err) = self.inner.db.claim_session_execution(&session_id) {
-            warn!(session_id = %session_id, error = %err, "failed to claim session execution");
-            self.finish_coordinator_entry(&session_id, &done).await;
-            return;
-        }
-        self.inner.bus.publish(
-            event_types::SESSION_EXECUTION_STARTED,
-            Some(&dir),
-            json!({ "sessionID": session_id }),
-        );
-
-        let mut steps_used: u32 = 0;
-        let mut continue_after_tools = false;
-        let mut mid_stream_continuations: u32 = 0;
-        let mut wrapup_step_pending = false;
-        let mut final_outcome = SessionOutcome::Succeeded;
-        let mut final_error: Option<SessionError> = None;
-
-        loop {
-            if cancel.is_cancelled() {
-                final_outcome = SessionOutcome::Interrupted;
-                break;
-            }
-
-            let Ok(session) = self.get_session(&session_id) else {
-                break;
+    async fn run_session_drain_inner(self, launch: DrainLaunch) -> DrainOutcome {
+        let DrainLaunch {
+            session_id,
+            cancel,
+            shutdown_flag,
+            done_tx,
+            pending_rewake,
+            mut force_resume,
+            runtime,
+        } = launch;
+        let drain_span = info_span!("pigu.session.drain", session_id = %session_id);
+        async move {
+            let Ok(initial_session) = self.get_session(&session_id).await else {
+                self.finish_coordinator_entry(&session_id, &done_tx, &pending_rewake)
+                    .await;
+                return DrainOutcome {
+                    outcome: SessionOutcome::Failed,
+                    suspended: false,
+                    usage: TokenUsage::default(),
+                    cost: 0.0,
+                    error: Some(SessionError {
+                        error_type: "not_found".to_owned(),
+                        message: format!("session not found: {session_id}"),
+                        status: Some(404),
+                        response: None,
+                        retry_after_ms: None,
+                    }),
+                };
             };
-            let agent = session
-                .agent
-                .as_deref()
-                .and_then(|id| self.inner.agents.get(id))
-                .unwrap_or_else(|| self.inner.agents.default_agent());
-            let max_steps = agent.steps.unwrap_or(DEFAULT_MAX_STEPS);
+            let dir = initial_session.location.directory.clone();
 
-            // 1. Promote durable inbox items according to Session Core delivery rules.
-            let inbox = self.inner.db.list_inbox(&session_id).unwrap_or_default();
-            let mut promoted_user_input = false;
-            let mut ran_control_only = false;
+            if let Err(err) = self.inner.store.claim_session_execution(&session_id).await {
+                warn!(session_id = %session_id, error = %err, "failed to claim session execution");
+                let core_err = map_db_err(err);
+                self.finish_coordinator_entry(&session_id, &done_tx, &pending_rewake)
+                    .await;
+                return DrainOutcome {
+                    outcome: SessionOutcome::Failed,
+                    suspended: false,
+                    usage: TokenUsage::default(),
+                    cost: 0.0,
+                    error: Some(core_error_to_session_error(&core_err)),
+                };
+            }
+            self.inner.bus.publish(
+                event_types::SESSION_EXECUTION_STARTED,
+                Some(&dir),
+                json!({ "sessionID": session_id }),
+            );
 
-            // Priority A: steered compaction items first (before any steered move).
-            let steered_compactions: Vec<SessionInboxItem> = inbox
-                .iter()
-                .filter(|item| item.delivery == InboxDelivery::Steer)
-                .take_while(|item| item.item_type != "move")
-                .filter(|item| item.item_type == "compaction")
-                .cloned()
-                .collect();
+            let mut steps_used: u32 = 0;
+            let mut continue_after_tools = false;
+            let mut mid_stream_continuations: u32 = 0;
+            let mut wrapup_step_pending = false;
+            let mut final_outcome = SessionOutcome::Succeeded;
+            let mut turn_suspended = false;
+            let mut final_error: Option<SessionError> = None;
+            let mut turn_usage = TokenUsage::default();
+            let mut turn_cost = 0.0_f64;
 
-            for item in steered_compactions {
-                if self
+            loop {
+                if cancel.is_cancelled() {
+                    final_outcome = SessionOutcome::Interrupted;
+                    break;
+                }
+
+                let Ok(session) = self.get_session(&session_id).await else {
+                    break;
+                };
+                let agent = session
+                    .agent
+                    .as_deref()
+                    .and_then(|id| self.inner.agents.get(id))
+                    .unwrap_or_else(|| self.inner.agents.default_agent());
+                let max_steps = agent.steps.unwrap_or(DEFAULT_MAX_STEPS);
+
+                // 1. Promote durable inbox items according to Session Core delivery rules.
+                let inbox = self
                     .inner
-                    .db
-                    .deliver_inbox_item(&session_id, &item.id, None)
-                    .unwrap_or(false)
-                {
-                    self.inner.bus.publish(
-                        event_types::SESSION_INBOX_DELIVERED,
-                        Some(&session.location.directory),
-                        json!({ "sessionID": session_id, "inboxID": item.id }),
-                    );
-                    if let Err(err) = self
-                        .run_compaction(&session, Some(&item.id), "manual", cancel.clone())
-                        .await
-                    {
-                        final_outcome = SessionOutcome::Failed;
-                        final_error = Some(core_error_to_session_error(&err));
-                        break;
-                    }
-                    ran_control_only = true;
-                }
-            }
-            if final_outcome != SessionOutcome::Succeeded {
-                break;
-            }
+                    .store
+                    .list_inbox(&session_id)
+                    .await
+                    .unwrap_or_default();
+                let mut promoted_user_input = false;
+                let mut ran_control_only = false;
 
-            // Priority B: other steered user / synthetic inputs in enqueue order, stopping before the first steered `move`.
-            let steered_inputs: Vec<SessionInboxItem> = inbox
-                .iter()
-                .filter(|item| item.delivery == InboxDelivery::Steer)
-                .take_while(|item| item.item_type != "move")
-                .filter(|item| matches!(item.item_type.as_str(), "user" | "synthetic"))
-                .cloned()
-                .collect();
-            for item in steered_inputs {
-                if let Some(msg) = inbox_item_to_message(&item)
-                    && self
-                        .inner
-                        .db
-                        .deliver_inbox_item(&session_id, &item.id, Some(&msg))
-                        .unwrap_or(false)
-                {
-                    self.inner.bus.publish(
-                        event_types::SESSION_INBOX_DELIVERED,
-                        Some(&session.location.directory),
-                        json!({ "sessionID": session_id, "inboxID": item.id }),
-                    );
-                    promoted_user_input = true;
-                }
-            }
-
-            // Handle any steered `move` control item once preceding steers have delivered.
-            if !promoted_user_input
-                && let Some(move_item) = inbox
+                // Priority A: steered compaction items first (before any steered move).
+                let steered_compactions: Vec<SessionInboxItem> = inbox
                     .iter()
-                    .find(|item| item.delivery == InboxDelivery::Steer && item.item_type == "move")
-                && self
-                    .inner
-                    .db
-                    .deliver_inbox_item(&session_id, &move_item.id, None)
-                    .unwrap_or(false)
-            {
-                self.inner.bus.publish(
-                    event_types::SESSION_INBOX_DELIVERED,
-                    Some(&session.location.directory),
-                    json!({ "sessionID": session_id, "inboxID": move_item.id }),
-                );
-                if let Some(target_dir) = move_item
-                    .payload
-                    .get("directory")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let _ = self.move_session(&session_id, target_dir);
-                }
-                ran_control_only = true;
-            }
+                    .filter(|item| item.delivery == InboxDelivery::Steer)
+                    .take_while(|item| item.item_type != "move")
+                    .filter(|item| item.item_type == "compaction")
+                    .cloned()
+                    .collect();
 
-            // Priority C: at idle boundary (not mid-tool-chain and no steers), deliver AT MOST ONE queued item.
-            if !promoted_user_input && !ran_control_only && !continue_after_tools {
-                if let Some(queued) = inbox.iter().find(|i| i.delivery == InboxDelivery::Queue) {
-                    if queued.item_type == "compaction" {
-                        if self
-                            .inner
-                            .db
-                            .deliver_inbox_item(&session_id, &queued.id, None)
-                            .unwrap_or(false)
+                for item in steered_compactions {
+                    if self
+                        .inner
+                        .store
+                        .deliver_inbox_item(&session_id, &item.id, None)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.inner.bus.publish(
+                            event_types::SESSION_INBOX_DELIVERED,
+                            Some(&session.location.directory),
+                            json!({ "sessionID": session_id, "inboxID": item.id }),
+                        );
+                        if let Err(err) = self
+                            .run_compaction(&session, Some(&item.id), "manual", cancel.clone())
+                            .await
                         {
-                            self.inner.bus.publish(
-                                event_types::SESSION_INBOX_DELIVERED,
-                                Some(&session.location.directory),
-                                json!({ "sessionID": session_id, "inboxID": queued.id }),
-                            );
-                            if let Err(err) = self
-                                .run_compaction(
-                                    &session,
-                                    Some(&queued.id),
-                                    "manual",
-                                    cancel.clone(),
-                                )
-                                .await
+                            if matches!(
+                                err,
+                                CoreError::Provider(pigu_providers::ProviderError::Cancelled)
+                            ) || cancel.is_cancelled()
                             {
+                                final_outcome = SessionOutcome::Interrupted;
+                            } else {
                                 final_outcome = SessionOutcome::Failed;
                                 final_error = Some(core_error_to_session_error(&err));
-                                break;
                             }
-                            continue;
+                            break;
                         }
-                    } else if queued.item_type == "move" {
-                        if self
-                            .inner
-                            .db
-                            .deliver_inbox_item(&session_id, &queued.id, None)
-                            .unwrap_or(false)
-                        {
-                            self.inner.bus.publish(
-                                event_types::SESSION_INBOX_DELIVERED,
-                                Some(&session.location.directory),
-                                json!({ "sessionID": session_id, "inboxID": queued.id }),
-                            );
-                            if let Some(target_dir) = queued
-                                .payload
-                                .get("directory")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                let _ = self.move_session(&session_id, target_dir);
-                            }
-                            continue;
-                        }
-                    } else if let Some(msg) = inbox_item_to_message(queued)
+                        ran_control_only = true;
+                    }
+                }
+                if final_outcome != SessionOutcome::Succeeded {
+                    break;
+                }
+
+                // Priority B: other steered user / synthetic inputs in enqueue order, stopping before the first steered `move`.
+                let steered_inputs: Vec<SessionInboxItem> = inbox
+                    .iter()
+                    .filter(|item| item.delivery == InboxDelivery::Steer)
+                    .take_while(|item| item.item_type != "move")
+                    .filter(|item| matches!(item.item_type.as_str(), "user" | "synthetic"))
+                    .cloned()
+                    .collect();
+                for item in steered_inputs {
+                    if let Some(msg) = inbox_item_to_message(&item)
                         && self
                             .inner
-                            .db
-                            .deliver_inbox_item(&session_id, &queued.id, Some(&msg))
+                            .store
+                            .deliver_inbox_item(&session_id, &item.id, Some(&msg))
+                            .await
                             .unwrap_or(false)
                     {
                         self.inner.bus.publish(
                             event_types::SESSION_INBOX_DELIVERED,
                             Some(&session.location.directory),
-                            json!({ "sessionID": session_id, "inboxID": queued.id }),
+                            json!({ "sessionID": session_id, "inboxID": item.id }),
                         );
                         promoted_user_input = true;
                     }
                 }
-            }
 
-            // Reset step allowance once when new user/synthetic input is promoted.
-            if promoted_user_input {
-                steps_used = 0;
-                mid_stream_continuations = 0;
-                wrapup_step_pending = false;
-                // Auto-populate session title from first prompt for top-level sessions only.
-                if session.parent_id.is_none()
-                    && session.title.is_none()
-                    && let Ok(ctx_msgs) = self.inner.db.load_session_context(&session_id)
-                    && let Some(first_text) = ctx_msgs.iter().find_map(|m| match m {
-                        SessionMessage::User { text, .. } if !text.trim().is_empty() => {
-                            Some(text.trim())
-                        }
-                        _ => None,
+                // Handle any steered `move` control item once preceding steers have delivered.
+                if !promoted_user_input
+                    && let Some(move_item) = inbox.iter().find(|item| {
+                        item.delivery == InboxDelivery::Steer && item.item_type == "move"
                     })
-                {
-                    let title: String = first_text.chars().take(60).collect();
-                    let _ = self.update_session(
-                        &session_id,
-                        &SessionUpdateInput {
-                            title: Some(title),
-                            ..SessionUpdateInput::default()
-                        },
-                    );
-                }
-            }
-
-            if !promoted_user_input && !continue_after_tools {
-                if (ran_control_only || pending_rewake.swap(false, Ordering::SeqCst))
                     && self
                         .inner
-                        .db
-                        .list_inbox(&session_id)
-                        .is_ok_and(|items| !items.is_empty())
+                        .store
+                        .deliver_inbox_item(&session_id, &move_item.id, None)
+                        .await
+                        .unwrap_or(false)
                 {
-                    continue;
+                    self.inner.bus.publish(
+                        event_types::SESSION_INBOX_DELIVERED,
+                        Some(&session.location.directory),
+                        json!({ "sessionID": session_id, "inboxID": move_item.id }),
+                    );
+                    if let Some(target_dir) = move_item
+                        .payload
+                        .get("directory")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let _ = self.move_session(&session_id, target_dir).await;
+                    }
+                    ran_control_only = true;
                 }
-                break;
-            }
-            let suppress_tools = if steps_used >= max_steps {
-                if wrapup_step_pending {
-                    debug!(session_id = %session_id, max_steps, "step allowance reached after wrap-up");
+
+                // Priority C: at idle boundary (not mid-tool-chain and no steers), deliver AT MOST ONE queued item.
+                if !promoted_user_input && !ran_control_only && !continue_after_tools {
+                    if let Some(queued) = inbox.iter().find(|i| i.delivery == InboxDelivery::Queue)
+                    {
+                        if queued.item_type == "compaction" {
+                            if self
+                                .inner
+                                .store
+                                .deliver_inbox_item(&session_id, &queued.id, None)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_INBOX_DELIVERED,
+                                    Some(&session.location.directory),
+                                    json!({ "sessionID": session_id, "inboxID": queued.id }),
+                                );
+                                if let Err(err) = self
+                                    .run_compaction(
+                                        &session,
+                                        Some(&queued.id),
+                                        "manual",
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    if matches!(
+                                        err,
+                                        CoreError::Provider(
+                                            pigu_providers::ProviderError::Cancelled
+                                        )
+                                    ) || cancel.is_cancelled()
+                                    {
+                                        final_outcome = SessionOutcome::Interrupted;
+                                    } else {
+                                        final_outcome = SessionOutcome::Failed;
+                                        final_error = Some(core_error_to_session_error(&err));
+                                    }
+                                    break;
+                                }
+                                continue;
+                            }
+                        } else if queued.item_type == "move" {
+                            if self
+                                .inner
+                                .store
+                                .deliver_inbox_item(&session_id, &queued.id, None)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                self.inner.bus.publish(
+                                    event_types::SESSION_INBOX_DELIVERED,
+                                    Some(&session.location.directory),
+                                    json!({ "sessionID": session_id, "inboxID": queued.id }),
+                                );
+                                if let Some(target_dir) = queued
+                                    .payload
+                                    .get("directory")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    let _ = self.move_session(&session_id, target_dir).await;
+                                }
+                                continue;
+                            }
+                        } else if let Some(msg) = inbox_item_to_message(queued)
+                            && self
+                                .inner
+                                .store
+                                .deliver_inbox_item(&session_id, &queued.id, Some(&msg))
+                                .await
+                                .unwrap_or(false)
+                        {
+                            self.inner.bus.publish(
+                                event_types::SESSION_INBOX_DELIVERED,
+                                Some(&session.location.directory),
+                                json!({ "sessionID": session_id, "inboxID": queued.id }),
+                            );
+                            promoted_user_input = true;
+                        }
+                    }
+                }
+
+                // Reset step allowance once when new user/synthetic input is promoted.
+                if promoted_user_input {
+                    steps_used = 0;
+                    mid_stream_continuations = 0;
+                    wrapup_step_pending = false;
+                    turn_usage = TokenUsage::default();
+                    turn_cost = 0.0;
+                    // Auto-populate session title from first prompt for top-level sessions only.
+                    if session.parent_id.is_none()
+                        && session.title.is_none()
+                        && let Ok(ctx_msgs) =
+                            self.inner.store.load_session_context(&session_id).await
+                        && let Some(first_text) = ctx_msgs.iter().find_map(|m| match m {
+                            SessionMessage::User { text, .. } if !text.trim().is_empty() => {
+                                Some(text.trim())
+                            }
+                            _ => None,
+                        })
+                    {
+                        let title: String = first_text.chars().take(60).collect();
+                        let _ = self
+                            .update_session(
+                                &session_id,
+                                &SessionUpdateInput {
+                                    title: Some(title),
+                                    ..SessionUpdateInput::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+
+                let resuming_recovered = std::mem::take(&mut force_resume);
+                if !promoted_user_input && !continue_after_tools && !resuming_recovered {
+                    if (ran_control_only || pending_rewake.swap(false, Ordering::SeqCst))
+                        && self
+                            .inner
+                            .store
+                            .list_inbox(&session_id)
+                            .await
+                            .is_ok_and(|items| !items.is_empty())
+                    {
+                        continue;
+                    }
                     break;
                 }
-                // Inject one final no-tool wrap-up prompt so the user gets a clean summary
-                // instead of an abrupt silent stop at the step budget boundary.
-                wrapup_step_pending = true;
-                let wrapup_text = "You have reached the maximum step limit for this turn. Do not call any more tools; provide a concise final summary of what you completed and any remaining next steps.";
-                let synthetic_msg = SessionMessage::Synthetic {
-                    id: generate_ascending_message_id(),
+                let suppress_tools = if steps_used >= max_steps {
+                    if wrapup_step_pending {
+                        debug!(session_id = %session_id, max_steps, "step allowance reached after wrap-up");
+                        break;
+                    }
+                    // Inject one final no-tool wrap-up prompt so the user gets a clean summary
+                    // instead of an abrupt silent stop at the step budget boundary.
+                    wrapup_step_pending = true;
+                    let wrapup_text = "You have reached the maximum step limit for this turn. Do not call any more tools; provide a concise final summary of what you completed and any remaining next steps.";
+                    let synthetic_id = generate_ascending_message_id();
+                    let synthetic_msg = SessionMessage::Synthetic {
+                        id: synthetic_id.clone(),
+                        session_id: session_id.clone(),
+                        text: wrapup_text.to_owned(),
+                        description: Some("Step limit reached — final summary".to_owned()),
+                        metadata: None,
+                        time: CreatedTime {
+                            created: now_millis(),
+                        },
+                    };
+                    let _ = self
+                        .inner
+                        .store
+                        .append_message(&session_id, &synthetic_msg)
+                        .await;
+                    self.inner.bus.publish_with_id(
+                        synthetic_id.replacen("msg_", "evt_", 1),
+                        event_types::SESSION_SYNTHETIC,
+                        Some(&session.location.directory),
+                        json!({
+                            "sessionID": session_id,
+                            "text": wrapup_text,
+                            "description": "Step limit reached — final summary",
+                        }),
+                    );
+                    true
+                } else {
+                    false
+                };
+
+                // 2. Execute ONE explicit LLM step from reloaded session history.
+                steps_used += 1;
+                let allow_mid_stream_continue =
+                    !suppress_tools && mid_stream_continuations < MAX_MID_STREAM_CONTINUATIONS;
+                match Box::pin(self.execute_single_step(
+                    &session,
+                    &agent,
+                    StepExecutionParams {
+                        step_index: steps_used,
+                        allow_mid_stream_continue,
+                        suppress_tools,
+                        runtime: &runtime,
+                    },
+                    cancel.clone(),
+                ))
+                .await
+                {
+                    Ok((StepOutcome::ContinueWithToolResults, step_usage, step_cost)) => {
+                        turn_usage.add_assign(step_usage);
+                        turn_cost += step_cost;
+                        continue_after_tools = !suppress_tools;
+                        mid_stream_continuations = 0;
+                    }
+                    Ok((StepOutcome::ContinueAfterIncompleteStream, step_usage, step_cost)) => {
+                        turn_usage.add_assign(step_usage);
+                        turn_cost += step_cost;
+                        mid_stream_continuations += 1;
+                        continue_after_tools = true;
+                    }
+                    Ok((StepOutcome::Suspended, step_usage, step_cost)) => {
+                        turn_usage.add_assign(step_usage);
+                        turn_cost += step_cost;
+                        turn_suspended = true;
+                        break;
+                    }
+                    Ok((StepOutcome::Done, step_usage, step_cost)) => {
+                        turn_usage.add_assign(step_usage);
+                        turn_cost += step_cost;
+                        continue_after_tools = false;
+                        mid_stream_continuations = 0;
+                        if suppress_tools {
+                            break;
+                        }
+                    }
+                    Err(CoreError::Provider(pigu_providers::ProviderError::Cancelled)) => {
+                        final_outcome = SessionOutcome::Interrupted;
+                        break;
+                    }
+                    Err(err) => {
+                        final_outcome = SessionOutcome::Failed;
+                        final_error = Some(core_error_to_session_error(&err));
+                        break;
+                    }
+                }
+            }
+
+            // 3. Finalize claim & publish execution lifecycle event.
+            if shutdown_flag.load(Ordering::SeqCst) {
+                // Preserve claim and skip Idle marker so next startup resumes seamlessly.
+                self.inner.bus.publish(
+                    event_types::SESSION_EXECUTION_INTERRUPTED,
+                    Some(&dir),
+                    json!({
+                        "sessionID": session_id,
+                        "reason": "shutdown",
+                        "tokens": turn_usage,
+                        "cost": turn_cost,
+                    }),
+                );
+            } else {
+                let idle_id = generate_ascending_message_id();
+                let idle_evt_id = idle_id.replacen("msg_", "evt_", 1);
+                let idle_msg = SessionMessage::Idle {
+                    id: idle_id,
                     session_id: session_id.clone(),
-                    text: wrapup_text.to_owned(),
-                    description: Some("Step limit reached — final summary".to_owned()),
-                    metadata: None,
+                    outcome: final_outcome,
+                    error: final_error.clone(),
+                    metadata: turn_suspended.then(|| json!({ "suspended": true })),
                     time: CreatedTime {
                         created: now_millis(),
                     },
                 };
-                let _ = self.inner.db.append_message(&session_id, &synthetic_msg);
-                self.inner.bus.publish(
-                    event_types::SESSION_SYNTHETIC,
-                    Some(&session.location.directory),
-                    json!({
-                        "sessionID": session_id,
-                        "text": wrapup_text,
-                        "description": "Step limit reached — final summary",
-                    }),
-                );
-                true
-            } else {
-                false
-            };
+                let _ = self.inner.store.append_message(&session_id, &idle_msg).await;
+                let _ = self
+                    .inner
+                    .store
+                    .release_session_execution(&session_id, final_outcome)
+                    .await;
 
-            // 2. Execute ONE explicit LLM step from reloaded SQLite history.
-            steps_used += 1;
-            let allow_mid_stream_continue =
-                !suppress_tools && mid_stream_continuations < MAX_MID_STREAM_CONTINUATIONS;
-            match self
-                .execute_single_step(
-                    &session,
-                    &agent,
-                    allow_mid_stream_continue,
-                    suppress_tools,
-                    cancel.clone(),
-                )
-                .await
-            {
-                Ok(StepOutcome::ContinueWithToolResults) => {
-                    continue_after_tools = !suppress_tools;
-                    mid_stream_continuations = 0;
-                }
-                Ok(StepOutcome::ContinueAfterIncompleteStream) => {
-                    mid_stream_continuations += 1;
-                    continue_after_tools = true;
-                }
-                Ok(StepOutcome::Done) => {
-                    continue_after_tools = false;
-                    mid_stream_continuations = 0;
-                    if suppress_tools {
-                        break;
+                match final_outcome {
+                    SessionOutcome::Succeeded => {
+                        self.inner.bus.publish_with_id(
+                            idle_evt_id,
+                            event_types::SESSION_EXECUTION_SUCCEEDED,
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "suspended": turn_suspended,
+                                "tokens": turn_usage,
+                                "cost": turn_cost,
+                            }),
+                        );
+                    }
+                    SessionOutcome::Failed => {
+                        self.inner.bus.publish_with_id(
+                            idle_evt_id,
+                            event_types::SESSION_EXECUTION_FAILED,
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "error": final_error,
+                                "tokens": turn_usage,
+                                "cost": turn_cost,
+                            }),
+                        );
+                    }
+                    SessionOutcome::Interrupted => {
+                        self.inner.bus.publish_with_id(
+                            idle_evt_id,
+                            event_types::SESSION_EXECUTION_INTERRUPTED,
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "reason": "user",
+                                "tokens": turn_usage,
+                                "cost": turn_cost,
+                            }),
+                        );
                     }
                 }
-                Err(CoreError::Provider(pigu_providers::ProviderError::Cancelled)) => {
-                    final_outcome = SessionOutcome::Interrupted;
-                    break;
-                }
-                Err(err) => {
-                    final_outcome = SessionOutcome::Failed;
-                    final_error = Some(core_error_to_session_error(&err));
-                    break;
-                }
             }
-        }
 
-        // 3. Finalize claim & publish execution lifecycle event.
-        if shutdown_flag.load(Ordering::SeqCst) {
-            // Preserve claim and skip Idle marker so next startup resumes seamlessly.
-            self.inner.bus.publish(
-                event_types::SESSION_EXECUTION_INTERRUPTED,
-                Some(&dir),
-                json!({ "sessionID": session_id, "reason": "shutdown" }),
-            );
-        } else {
-            let idle_msg = SessionMessage::Idle {
-                id: generate_ascending_message_id(),
-                session_id: session_id.clone(),
+            self.finish_coordinator_entry(&session_id, &done_tx, &pending_rewake)
+                .await;
+
+            DrainOutcome {
                 outcome: final_outcome,
-                error: final_error.clone(),
-                metadata: None,
-                time: CreatedTime {
-                    created: now_millis(),
-                },
-            };
-            let _ = self.inner.db.append_message(&session_id, &idle_msg);
-            let _ = self
-                .inner
-                .db
-                .release_session_execution(&session_id, final_outcome);
-
-            match final_outcome {
-                SessionOutcome::Succeeded => {
-                    self.inner.bus.publish(
-                        event_types::SESSION_EXECUTION_SUCCEEDED,
-                        Some(&dir),
-                        json!({ "sessionID": session_id }),
-                    );
-                }
-                SessionOutcome::Failed => {
-                    self.inner.bus.publish(
-                        event_types::SESSION_EXECUTION_FAILED,
-                        Some(&dir),
-                        json!({ "sessionID": session_id, "error": final_error }),
-                    );
-                }
-                SessionOutcome::Interrupted => {
-                    self.inner.bus.publish(
-                        event_types::SESSION_EXECUTION_INTERRUPTED,
-                        Some(&dir),
-                        json!({ "sessionID": session_id, "reason": "user" }),
-                    );
-                }
+                suspended: turn_suspended,
+                usage: turn_usage,
+                cost: turn_cost,
+                error: final_error,
             }
         }
-
-        self.finish_coordinator_entry(&session_id, &done).await;
+        .instrument(drain_span)
+        .await
     }
 
-    async fn finish_coordinator_entry(&self, session_id: &str, done: &Arc<Notify>) {
-        {
-            let mut guard = self.inner.active.lock().await;
+    async fn finish_coordinator_entry(
+        &self,
+        session_id: &str,
+        done_tx: &watch::Sender<bool>,
+        pending_rewake: &Arc<AtomicBool>,
+    ) {
+        if let Ok(mut guard) = self.inner.active.lock() {
             guard.remove(session_id);
         }
-        done.notify_waiters();
+        let _ = done_tx.send(true);
+        // Honor any wake() that arrived during drain teardown (after the loop exited but before
+        // `active` was released) so follow-up / post-Stop prompts are never stranded in inbox.
+        if pending_rewake.swap(false, Ordering::SeqCst)
+            && !self.inner.shutting_down.load(Ordering::SeqCst)
+            && self
+                .inner
+                .store
+                .list_inbox(session_id)
+                .await
+                .is_ok_and(|items| !items.is_empty())
+        {
+            self.wake(session_id).await;
+        }
     }
 
     async fn execute_single_step(
         &self,
         session: &SessionInfo,
         agent: &pigu_schema::provider::AgentInfo,
-        allow_mid_stream_continue: bool,
-        suppress_tools: bool,
+        params: StepExecutionParams<'_>,
         cancel: CancellationToken,
-    ) -> CoreResult<StepOutcome> {
-        let model = session
+    ) -> CoreResult<(StepOutcome, TokenUsage, f64)> {
+        let StepExecutionParams {
+            step_index,
+            allow_mid_stream_continue,
+            suppress_tools,
+            runtime,
+        } = params;
+        let mut model = session
             .model
             .clone()
             .or_else(|| agent.model.clone())
@@ -1921,6 +2675,43 @@ impl SessionEngine {
                         .to_owned(),
                 )
             })?;
+        let effective_ns = self.effective_namespace_for(session);
+        let step_span = info_span!(
+            "pigu.session.step",
+            session_id = %session.id,
+            namespace = ?effective_ns,
+            agent = %agent.id,
+            model = %format!("{}/{}", model.provider_id, model.id),
+            step_index
+        );
+        async move {
+        let tool_policy = resolve_effective_tool_policy(
+            session,
+            self.default_tool_profile(),
+            runtime.allowed_tools_override.as_deref(),
+        );
+        if tool_policy.profile != ToolProfile::Full && is_native_cli_model(&model) {
+            return Err(CoreError::InvalidRequest(format!(
+                "native CLI model `{}/{}` is blocked under toolProfile `{}`; select a cloud model or use toolProfile `full`",
+                model.provider_id,
+                model.id,
+                tool_policy.profile.as_str()
+            )));
+        }
+
+        let mut context_messages = self
+            .inner
+            .store
+            .load_session_context(&session.id)
+            .await
+            .map_err(map_db_err)?;
+        let turn_metadata = extract_latest_user_metadata(&context_messages);
+        if let Some(turn_effort) = extract_latest_user_reasoning_effort(&context_messages) {
+            model.variant = Some(turn_effort);
+        }
+        let response_format = extract_latest_user_response_format(&context_messages)
+            .or_else(|| resolve_session_response_format(session));
+
         let provider = self.inner.providers.resolve_provider(&model)?;
         let resolved_model_info = self
             .inner
@@ -1928,18 +2719,20 @@ impl SessionEngine {
             .get_provider(&model.provider_id)
             .and_then(|p| p.models.get(&model.id).cloned());
 
-        let (system_blocks, native_context) = self.build_system_prompts(session, agent).await;
+        let (system_blocks, native_context) = self
+            .build_system_prompts(
+                session,
+                agent,
+                &tool_policy,
+                turn_metadata.as_ref(),
+                &runtime.extensions,
+            )
+            .await?;
 
-        let mut context_messages = self.inner.db.load_session_context(&session.id)?;
         let workspace_dir = PathBuf::from(&session.location.directory);
-        let skill_cfg = self.inner.skill_config.clone();
-        let db_for_history = self.inner.db.clone();
-        let ws_clone = workspace_dir.clone();
-        let mut chat_messages = tokio::task::spawn_blocking(move || {
-            build_chat_history(&context_messages, &ws_clone, &skill_cfg, &db_for_history)
-        })
-        .await
-        .unwrap_or_default();
+        let mut chat_messages = self
+            .build_chat_history_for_session(&context_messages, &workspace_dir)
+            .await;
 
         // Proactive auto-compaction for cloud models when estimated context approaches model window.
         if !is_native_cli_model(&model)
@@ -1965,27 +2758,40 @@ impl SessionEngine {
                     .await
                     .is_ok()
                 {
-                    context_messages = self.inner.db.load_session_context(&session.id)?;
-                    let skill_cfg2 = self.inner.skill_config.clone();
-                    let db_for_history2 = self.inner.db.clone();
-                    let ws_clone2 = workspace_dir.clone();
-                    chat_messages = tokio::task::spawn_blocking(move || {
-                        build_chat_history(
-                            &context_messages,
-                            &ws_clone2,
-                            &skill_cfg2,
-                            &db_for_history2,
-                        )
-                    })
-                    .await
-                    .unwrap_or_default();
+                    context_messages = self
+                        .inner
+                        .store
+                        .load_session_context(&session.id)
+                        .await
+                        .map_err(map_db_err)?;
+                    chat_messages = self
+                        .build_chat_history_for_session(&context_messages, &workspace_dir)
+                        .await;
+                } else if cancel.is_cancelled() {
+                    return Err(CoreError::Provider(
+                        pigu_providers::ProviderError::Cancelled,
+                    ));
                 }
             }
         }
 
-        let tool_ctx = self.build_tool_context(session, cancel.clone());
+        let tool_ctx = self.build_tool_context(
+            session,
+            turn_metadata.clone(),
+            Arc::clone(&runtime.extensions),
+            cancel.clone(),
+        );
         let collab_mode = resolve_collaboration_mode(session);
         let (enable_subagent, enable_swarm) = collab_mode.tool_flags();
+        let mcp_tool_names: HashSet<String> = self
+            .inner
+            .tools
+            .mcp()
+            .export_tools()
+            .await
+            .into_iter()
+            .map(|t| t.name().to_owned())
+            .collect();
         let tool_defs: Vec<_> = if suppress_tools {
             Vec::new()
         } else {
@@ -1998,21 +2804,44 @@ impl SessionEngine {
                     if matches!(
                         def.name.as_str(),
                         "subagent" | "subagent_create" | "subagent_list"
-                    ) {
-                        return enable_subagent;
+                    ) && !enable_subagent
+                    {
+                        return false;
                     }
                     if matches!(
                         def.name.as_str(),
                         "swarm_manage" | "swarm_post" | "swarm_task"
-                    ) {
-                        return enable_swarm;
+                    ) && !enable_swarm
+                    {
+                        return false;
                     }
-                    true
+                    let is_sdk = self.inner.tools.is_sdk_tool(&def.name);
+                    let is_mcp = mcp_tool_names.contains(&def.name);
+                    let is_host = self.inner.tools.is_host_tool(&def.name);
+                    tool_policy.permits(&def.name, is_sdk, is_mcp, is_host)
                 })
                 .collect()
         };
 
-        let native_session_id = resolve_native_session_id(session);
+        let native_source = ExternalSourceApp::from_model_ref(&model.provider_id, &model.id);
+        let native_session_id = if let Some(target_engine) = native_source {
+            let resolved = resolve_native_session_id(session, target_engine);
+            // If this session previously had an upstream CLI thread for a different engine,
+            // detach it (preserving ownership in `ownedNativeSessions`) so the new CLI starts a
+            // clean thread initialized from Pigu's JSONL context handoff.
+            if resolved.is_none() && has_attached_native_session(session) {
+                self.detach_native_session_id(&session.id).await;
+            }
+            resolved
+        } else {
+            // Switching to a Cloud API turn introduces turns that any prior upstream CLI thread
+            // has never seen; detach the old CLI thread so switching back later uses the JSONL
+            // handoff containing these Cloud turns.
+            if has_attached_native_session(session) {
+                self.detach_native_session_id(&session.id).await;
+            }
+            None
+        };
 
         // When executing through a local native CLI engine (Codex, Claude, Antigravity, OpenCode,
         // DSH, etc.), acquire an ephemeral loopback Streamable-HTTP MCP Bridge lease so the CLI
@@ -2023,7 +2852,7 @@ impl SessionEngine {
             let instructions =
                 build_collaboration_instructions(collab_mode, &session.location.directory);
             let bridge_instructions = if instructions.is_empty() {
-                "Pigu Workbench Built-in MCP: use memory_save / memory_list / memory_delete for cross-session memory, sandbox_preview for live HTML/React/SVG UI preview, and vscode_* / browser_* tools when available.".to_owned()
+                "Pigu Workbench Built-in MCP: use memory_save / memory_list / memory_delete for cross-session memory, render_html for inline interactive HTML/SVG charts & visual widgets, sandbox_preview for live HTML/React/SVG UI preview, and browser_* tools when available. Embed local or generated images inline in Markdown with `![caption](path)`.".to_owned()
             } else {
                 instructions.clone()
             };
@@ -2060,7 +2889,7 @@ impl SessionEngine {
         let step_started = now_millis();
         let dir = Some(session.location.directory.as_str());
 
-        let step_start_snapshot = {
+        let step_start_snapshot = if self.inner.config.enable_shadow_git_snapshots {
             let snapshots = self.inner.snapshots.clone();
             let project_id = session.project_id.clone();
             let cwd = PathBuf::from(&session.location.directory);
@@ -2074,6 +2903,8 @@ impl SessionEngine {
             .await
             .ok()
             .flatten()
+        } else {
+            None
         };
 
         let mut assistant_msg = SessionMessage::Assistant {
@@ -2104,7 +2935,11 @@ impl SessionEngine {
                 completed: None,
             },
         };
-        self.inner.db.append_message(&session.id, &assistant_msg)?;
+        self.inner
+            .store
+            .append_message(&session.id, &assistant_msg)
+            .await
+            .map_err(map_db_err)?;
 
         self.inner.bus.publish(
             event_types::SESSION_STEP_STARTED,
@@ -2114,6 +2949,7 @@ impl SessionEngine {
                 "assistantMessageID": assistant_msg_id,
                 "agent": agent.id,
                 "model": model,
+                "snapshot": step_start_snapshot,
                 "started": step_started,
             }),
         );
@@ -2131,6 +2967,7 @@ impl SessionEngine {
             tools: tool_defs,
             max_tokens: resolved_max_tokens,
             temperature: agent.temperature,
+            response_format,
             cwd: PathBuf::from(&session.location.directory),
             session_id: session.id.clone(),
             native_session_id,
@@ -2152,7 +2989,7 @@ impl SessionEngine {
         let mut pending_tools: Vec<(String, String, Value)> = Vec::new();
         let mut usage = TokenUsage::default();
         let mut finish_reason = "stop".to_owned();
-        let mut discovered_native_sid: Option<String> = None;
+        let mut persisted_native_sid: Option<String> = None;
 
         let mut attempt: u32 = 0;
         let mut timeout_attempts: u32 = 0;
@@ -2180,17 +3017,53 @@ impl SessionEngine {
             let cancel_stream = cancel.clone();
             let req_attempt = chat_req.clone();
             let prov_attempt = Arc::clone(&provider);
-            let stream_task = tokio::spawn(async move {
-                prov_attempt
-                    .stream(req_attempt, chunk_tx, cancel_stream)
-                    .await
-            });
+            let stream_span = info_span!(
+                "pigu.provider.stream",
+                session_id = %session.id,
+                model = %format!("{}/{}", model.provider_id, model.id),
+                attempt
+            );
+            let stream_task = tokio::spawn(
+                async move {
+                    prov_attempt
+                        .stream(req_attempt, chunk_tx, cancel_stream)
+                        .await
+                }
+                .instrument(stream_span),
+            );
 
             let mut step_err: Option<pigu_providers::ProviderError> = None;
 
             while let Some(item) = chunk_rx.recv().await {
                 match item {
                     Ok(StreamChunk::TextDelta(delta)) => {
+                        if reasoning_started {
+                            let ended_at = now_millis();
+                            self.inner.bus.publish(
+                                event_types::SESSION_REASONING_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": reasoning_ordinal,
+                                    "text": reasoning_acc,
+                                }),
+                            );
+                            if !reasoning_acc.is_empty() || reasoning_native.is_some() {
+                                streamed_blocks.push(AssistantContent::Reasoning {
+                                    text: std::mem::take(&mut reasoning_acc),
+                                    native: reasoning_native.take(),
+                                    time: Some(ReasoningTime {
+                                        created: reasoning_started_at,
+                                        completed: Some(ended_at),
+                                    }),
+                                    created: Some(reasoning_started_at),
+                                    completed: Some(ended_at),
+                                });
+                            }
+                            reasoning_started = false;
+                            reasoning_ordinal += 1;
+                        }
                         if !text_started {
                             text_started = true;
                             text_started_at = now_millis();
@@ -2217,6 +3090,29 @@ impl SessionEngine {
                         );
                     }
                     Ok(StreamChunk::ReasoningDelta(delta)) => {
+                        if text_started {
+                            let ended_at = now_millis();
+                            self.inner.bus.publish(
+                                event_types::SESSION_TEXT_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": text_ordinal,
+                                    "text": text_acc,
+                                }),
+                            );
+                            if !text_acc.is_empty() {
+                                streamed_blocks.push(AssistantContent::Text {
+                                    text: std::mem::take(&mut text_acc),
+                                    native: None,
+                                    created: Some(text_started_at),
+                                    completed: Some(ended_at),
+                                });
+                            }
+                            text_started = false;
+                            text_ordinal += 1;
+                        }
                         if !reasoning_started {
                             reasoning_started = true;
                             reasoning_started_at = now_millis();
@@ -2250,6 +3146,55 @@ impl SessionEngine {
                         name,
                         arguments,
                     }) => {
+                        let now = now_millis();
+                        if reasoning_started {
+                            self.inner.bus.publish(
+                                event_types::SESSION_REASONING_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": reasoning_ordinal,
+                                    "text": reasoning_acc,
+                                }),
+                            );
+                            if !reasoning_acc.is_empty() || reasoning_native.is_some() {
+                                streamed_blocks.push(AssistantContent::Reasoning {
+                                    text: std::mem::take(&mut reasoning_acc),
+                                    native: reasoning_native.take(),
+                                    time: Some(ReasoningTime {
+                                        created: reasoning_started_at,
+                                        completed: Some(now),
+                                    }),
+                                    created: Some(reasoning_started_at),
+                                    completed: Some(now),
+                                });
+                            }
+                            reasoning_started = false;
+                            reasoning_ordinal += 1;
+                        }
+                        if text_started {
+                            self.inner.bus.publish(
+                                event_types::SESSION_TEXT_ENDED,
+                                dir,
+                                json!({
+                                    "sessionID": session.id,
+                                    "assistantMessageID": assistant_msg_id,
+                                    "ordinal": text_ordinal,
+                                    "text": text_acc,
+                                }),
+                            );
+                            if !text_acc.is_empty() {
+                                streamed_blocks.push(AssistantContent::Text {
+                                    text: std::mem::take(&mut text_acc),
+                                    native: None,
+                                    created: Some(text_started_at),
+                                    completed: Some(now),
+                                });
+                            }
+                            text_started = false;
+                            text_ordinal += 1;
+                        }
                         self.inner.bus.publish(
                             event_types::SESSION_TOOL_INPUT_STARTED,
                             dir,
@@ -2514,11 +3459,8 @@ impl SessionEngine {
                             new_idx
                         };
 
-                        let content_parts = if output.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![ToolOutputContent::Text { text: output }]
-                        };
+                        let has_output = !output.is_empty();
+                        let content_parts = vec![ToolOutputContent::Text { text: output }];
                         let meta_obj = if metadata.is_object() {
                             metadata
                         } else {
@@ -2533,19 +3475,25 @@ impl SessionEngine {
                                 response: None,
                                 retry_after_ms: None,
                             };
+                            let mut fail_payload = json!({
+                                "sessionID": session.id,
+                                "assistantMessageID": assistant_msg_id,
+                                "id": id,
+                                "error": structured,
+                                "metadata": meta_obj,
+                                "executed": true,
+                                "native": native_meta,
+                            });
+                            if has_output && let Some(obj) = fail_payload.as_object_mut() {
+                                obj.insert(
+                                    "content".to_owned(),
+                                    serde_json::to_value(&content_parts).unwrap_or(Value::Null),
+                                );
+                            }
                             self.inner.bus.publish(
                                 event_types::SESSION_TOOL_FAILED,
                                 dir,
-                                json!({
-                                    "sessionID": session.id,
-                                    "assistantMessageID": assistant_msg_id,
-                                    "id": id,
-                                    "error": structured,
-                                    "metadata": meta_obj,
-                                    "content": content_parts,
-                                    "executed": true,
-                                    "native": native_meta,
-                                }),
+                                fail_payload,
                             );
                             if let Some(AssistantContent::Tool {
                                 name: stored_name,
@@ -2559,7 +3507,7 @@ impl SessionEngine {
                                 *state = ToolCallState::Error {
                                     input,
                                     error: structured,
-                                    content: (!content_parts.is_empty()).then_some(content_parts),
+                                    content: has_output.then_some(content_parts),
                                     metadata: Some(meta_obj),
                                     started,
                                     completed: Some(now),
@@ -2608,7 +3556,12 @@ impl SessionEngine {
                         usage = u;
                     }
                     Ok(StreamChunk::NativeSessionId(nsid)) => {
-                        discovered_native_sid = Some(nsid);
+                        let trimmed = nsid.trim();
+                        if !trimmed.is_empty() && persisted_native_sid.as_deref() != Some(trimmed) {
+                            self.persist_native_session_id(&session.id, native_source, trimmed)
+                                .await;
+                            persisted_native_sid = Some(trimmed.to_owned());
+                        }
                     }
                     Ok(StreamChunk::Finish { reason }) => {
                         finish_reason = reason;
@@ -2655,20 +3608,19 @@ impl SessionEngine {
                     .run_compaction(session, None, "auto", cancel.clone())
                     .await
                     .is_ok()
-                    && let Ok(reloaded_ctx) = self.inner.db.load_session_context(&session.id)
+                    && let Ok(reloaded_ctx) =
+                        self.inner.store.load_session_context(&session.id).await
                 {
                     let ws_reload = PathBuf::from(&session.location.directory);
-                    let skill_reload = self.inner.skill_config.clone();
-                    let db_reload = self.inner.db.clone();
-                    if let Ok(reloaded_msgs) = tokio::task::spawn_blocking(move || {
-                        build_chat_history(&reloaded_ctx, &ws_reload, &skill_reload, &db_reload)
-                    })
-                    .await
-                    {
-                        chat_req.messages = reloaded_msgs;
-                        attempt = 0;
-                        continue;
-                    }
+                    chat_req.messages = self
+                        .build_chat_history_for_session(&reloaded_ctx, &ws_reload)
+                        .await;
+                    attempt = 0;
+                    continue;
+                } else if cancel.is_cancelled() {
+                    return Err(CoreError::Provider(
+                        pigu_providers::ProviderError::Cancelled,
+                    ));
                 }
             }
             if err.is_transient() && no_output_emitted && !cancel.is_cancelled() {
@@ -2710,7 +3662,11 @@ impl SessionEngine {
                             let cancelled_err = pigu_providers::ProviderError::Cancelled;
                             let structured = cancelled_err.to_session_error();
                             finalize_failed_assistant_message(&mut assistant_msg, structured.clone());
-                            let _ = self.inner.db.update_message(&session.id, &assistant_msg);
+                            let _ = self
+                                .inner
+                                .store
+                                .update_message(&session.id, &assistant_msg)
+                                .await;
                             self.inner.bus.publish(
                                 event_types::SESSION_STEP_FAILED,
                                 dir,
@@ -2763,6 +3719,15 @@ impl SessionEngine {
                     );
                 }
                 let mut partial_blocks = streamed_blocks;
+                let mid_err = err.to_session_error();
+                self.settle_running_native_tools(
+                    &session.id,
+                    dir,
+                    &assistant_msg_id,
+                    &mut partial_blocks,
+                    &mid_err,
+                    interrupted_at,
+                );
                 if !reasoning_acc.is_empty() || reasoning_native.is_some() {
                     partial_blocks.push(AssistantContent::Reasoning {
                         text: reasoning_acc,
@@ -2797,7 +3762,11 @@ impl SessionEngine {
                     time.completed = Some(interrupted_at);
                     *tokens = usage;
                 }
-                self.inner.db.update_message(&session.id, &assistant_msg)?;
+                self.inner
+                    .store
+                    .update_message(&session.id, &assistant_msg)
+                    .await
+                    .map_err(map_db_err)?;
                 self.inner.bus.publish(
                     event_types::SESSION_STEP_STREAMED,
                     dir,
@@ -2807,8 +3776,11 @@ impl SessionEngine {
                     }),
                 );
                 if usage.total() > 0
-                    && let Ok((total_cost, total_tokens)) =
-                        self.inner.db.record_session_usage(&session.id, 0.0, usage)
+                    && let Ok((total_cost, total_tokens)) = self
+                        .inner
+                        .store
+                        .record_session_usage(&session.id, 0.0, usage)
+                        .await
                 {
                     self.inner.bus.publish(
                         event_types::SESSION_USAGE_UPDATED,
@@ -2820,18 +3792,10 @@ impl SessionEngine {
                         }),
                     );
                 }
-                self.inner.bus.publish(
-                    event_types::SESSION_STEP_ENDED,
-                    dir,
-                    json!({
-                        "sessionID": session.id,
-                        "assistantMessageID": assistant_msg_id,
-                        "finish": "interrupted",
-                        "cost": 0.0,
-                        "tokens": usage,
-                    }),
-                );
 
+                // Publish retry countdown BEFORE `session.step.ended` while `assistant_msg_id` is
+                // still active so the UI displays the banner during the sleep and clears it cleanly
+                // once the step closes (or is cancelled).
                 let delay = err.retry_delay(0);
                 let delay_ms = delay.as_millis();
                 if delay_ms > u128::from(SILENT_RETRY_MAX_DELAY_MS) {
@@ -2855,15 +3819,30 @@ impl SessionEngine {
                     error = %err,
                     "mid-stream interruption detected; continuing in next step"
                 );
-                tokio::select! {
-                    () = cancel.cancelled() => {
-                        return Err(CoreError::Provider(pigu_providers::ProviderError::Cancelled));
-                    }
-                    () = tokio::time::sleep(delay) => {}
+                let wait_cancelled = tokio::select! {
+                    () = cancel.cancelled() => true,
+                    () = tokio::time::sleep(delay) => false,
+                };
+                self.inner.bus.publish(
+                    event_types::SESSION_STEP_ENDED,
+                    dir,
+                    json!({
+                        "sessionID": session.id,
+                        "assistantMessageID": assistant_msg_id,
+                        "finish": "interrupted",
+                        "cost": 0.0,
+                        "tokens": usage,
+                    }),
+                );
+                if wait_cancelled {
+                    return Err(CoreError::Provider(
+                        pigu_providers::ProviderError::Cancelled,
+                    ));
                 }
 
+                let synthetic_id = generate_ascending_message_id();
                 let synthetic_msg = SessionMessage::Synthetic {
-                    id: generate_ascending_message_id(),
+                    id: synthetic_id.clone(),
                     session_id: session.id.clone(),
                     text: CONTINUE_AFTER_INCOMPLETE_STREAM.to_owned(),
                     description: Some("Continue after interrupted stream".to_owned()),
@@ -2872,8 +3851,13 @@ impl SessionEngine {
                         created: now_millis(),
                     },
                 };
-                self.inner.db.append_message(&session.id, &synthetic_msg)?;
-                self.inner.bus.publish(
+                self.inner
+                    .store
+                    .append_message(&session.id, &synthetic_msg)
+                    .await
+                    .map_err(map_db_err)?;
+                self.inner.bus.publish_with_id(
+                    synthetic_id.replacen("msg_", "evt_", 1),
                     event_types::SESSION_SYNTHETIC,
                     dir,
                     json!({
@@ -2882,8 +3866,10 @@ impl SessionEngine {
                         "description": "Continue after interrupted stream",
                     }),
                 );
-                return Ok(StepOutcome::ContinueAfterIncompleteStream);
+                return Ok((StepOutcome::ContinueAfterIncompleteStream, usage, 0.0));
             }
+
+            let structured = err.to_session_error();
 
             // Preserve any partial text/reasoning/tool cards already streamed before surfacing terminal failure.
             if reasoning_started || text_started || !streamed_blocks.is_empty() {
@@ -2913,6 +3899,14 @@ impl SessionEngine {
                     );
                 }
                 let mut partial_blocks = streamed_blocks;
+                self.settle_running_native_tools(
+                    &session.id,
+                    dir,
+                    &assistant_msg_id,
+                    &mut partial_blocks,
+                    &structured,
+                    failed_at,
+                );
                 if !reasoning_acc.is_empty() || reasoning_native.is_some() {
                     partial_blocks.push(AssistantContent::Reasoning {
                         text: reasoning_acc,
@@ -2938,7 +3932,6 @@ impl SessionEngine {
                 }
             }
 
-            let structured = err.to_session_error();
             finalize_failed_assistant_message(&mut assistant_msg, structured.clone());
             self.finalize_step_snapshot(
                 session,
@@ -2946,7 +3939,11 @@ impl SessionEngine {
                 &mut assistant_msg,
             )
             .await;
-            let _ = self.inner.db.update_message(&session.id, &assistant_msg);
+            let _ = self
+                .inner
+                .store
+                .update_message(&session.id, &assistant_msg)
+                .await;
             self.inner.bus.publish(
                 event_types::SESSION_STEP_FAILED,
                 dir,
@@ -2983,20 +3980,6 @@ impl SessionEngine {
                     "text": text_acc,
                 }),
             );
-        }
-
-        if let Some(nsid) = discovered_native_sid {
-            let mut meta = session.metadata.clone().unwrap_or_else(|| json!({}));
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("nativeSessionID".to_owned(), Value::String(nsid));
-                let _ = self.inner.db.update_session(
-                    &session.id,
-                    &SessionUpdateInput {
-                        metadata: Some(meta),
-                        ..SessionUpdateInput::default()
-                    },
-                );
-            }
         }
 
         // Auto-settle any native CLI tool card that never received an explicit finish event before EOF
@@ -3100,7 +4083,11 @@ impl SessionEngine {
             time.streamed = Some(streamed_at);
             *tokens = usage;
         }
-        self.inner.db.update_message(&session.id, &assistant_msg)?;
+        self.inner
+            .store
+            .update_message(&session.id, &assistant_msg)
+            .await
+            .map_err(map_db_err)?;
         self.inner.bus.publish(
             event_types::SESSION_STEP_STREAMED,
             dir,
@@ -3110,10 +4097,59 @@ impl SessionEngine {
             }),
         );
 
-        // Execute each requested tool and settle its state durably.
+        // Execute each requested tool and settle its state durably, honoring cancellation and
+        // stateless turn suspension (`ToolOutput.suspend_turn`) immediately.
         let had_tools = !pending_tools.is_empty();
+        let mut suspended_by_tool = false;
         for (offset, (cid, cname, cargs)) in pending_tools.into_iter().enumerate() {
             let tool_started = now_millis();
+            if suspended_by_tool {
+                let skipped_err = SessionError {
+                    error_type: "suspended".to_owned(),
+                    message: "Skipped because an earlier tool suspended the turn for confirmation"
+                        .to_owned(),
+                    status: None,
+                    response: None,
+                    retry_after_ms: None,
+                };
+                self.inner.bus.publish(
+                    event_types::SESSION_TOOL_FAILED,
+                    dir,
+                    json!({
+                        "sessionID": session.id,
+                        "assistantMessageID": assistant_msg_id,
+                        "id": cid,
+                        "error": skipped_err,
+                        "metadata": {},
+                        "executed": false,
+                    }),
+                );
+                if let SessionMessage::Assistant { content, .. } = &mut assistant_msg
+                    && let Some(AssistantContent::Tool { state, time, .. }) =
+                        content.get_mut(tool_start_idx + offset)
+                {
+                    *state = ToolCallState::Error {
+                        input: cargs,
+                        error: skipped_err,
+                        content: None,
+                        metadata: None,
+                        started: None,
+                        completed: None,
+                    };
+                    *time = Some(ToolTime {
+                        created: tool_started,
+                        ran: None,
+                        completed: Some(tool_started),
+                    });
+                }
+                self.inner
+                    .store
+                    .update_message(&session.id, &assistant_msg)
+                    .await
+                    .map_err(map_db_err)?;
+                continue;
+            }
+
             self.inner.bus.publish(
                 event_types::SESSION_TOOL_CALLED,
                 dir,
@@ -3127,15 +4163,39 @@ impl SessionEngine {
                 }),
             );
 
-            let exec_res = self
-                .inner
-                .tools
-                .execute(&cname, cargs.clone(), &tool_ctx)
-                .await;
+            let is_sdk = self.inner.tools.is_sdk_tool(&cname);
+            let is_mcp = mcp_tool_names.contains(&cname);
+            let is_host = self.inner.tools.is_host_tool(&cname);
+            let tool_span = info_span!(
+                "pigu.tool.execute",
+                session_id = %session.id,
+                tool_name = %cname,
+                tool_call_id = %cid
+            );
+            let exec_res = if cancel.is_cancelled() {
+                Err(pigu_tools::ToolError::Cancelled)
+            } else if tool_policy.permits(&cname, is_sdk, is_mcp, is_host) {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(pigu_tools::ToolError::Cancelled),
+                    res = self
+                        .inner
+                        .tools
+                        .execute(&cname, cargs.clone(), &tool_ctx)
+                        .instrument(tool_span) => res,
+                }
+            } else {
+                Err(pigu_tools::ToolError::PermissionDenied(format!(
+                    "tool `{cname}` is disabled by session security policy (toolProfile=`{}`)",
+                    tool_policy.profile.as_str()
+                )))
+            };
             let tool_done = now_millis();
 
             let settled_state = match exec_res {
                 Ok(out) => {
+                    if out.suspend_turn {
+                        suspended_by_tool = true;
+                    }
                     self.inner.bus.publish(
                         event_types::SESSION_TOOL_SUCCESS,
                         dir,
@@ -3145,6 +4205,7 @@ impl SessionEngine {
                             "id": cid,
                             "content": out.content,
                             "metadata": out.metadata,
+                            "suspendTurn": out.suspend_turn,
                             "executed": true,
                         }),
                     );
@@ -3192,33 +4253,60 @@ impl SessionEngine {
                     completed: Some(tool_done),
                 });
             }
-            self.inner.db.update_message(&session.id, &assistant_msg)?;
+            self.inner
+                .store
+                .update_message(&session.id, &assistant_msg)
+                .await
+                .map_err(map_db_err)?;
         }
 
+        let cancelled_during_tools = cancel.is_cancelled();
         let completed_at = now_millis();
         self.finalize_step_snapshot(session, step_start_snapshot.as_deref(), &mut assistant_msg)
             .await;
+        let (step_end_snapshot, step_end_files) = match &assistant_msg {
+            SessionMessage::Assistant {
+                snapshot: Some(val),
+                ..
+            } => (
+                val.get("end")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                val.get("files").cloned(),
+            ),
+            _ => (None, None),
+        };
         let step_cost = resolved_model_info
             .as_ref()
             .map_or(0.0, |m| compute_usage_cost(&m.cost, &usage));
+        let final_finish = if cancelled_during_tools {
+            "interrupted".to_owned()
+        } else if suspended_by_tool {
+            "suspended".to_owned()
+        } else if had_tools {
+            "tool-calls".to_owned()
+        } else {
+            finish_reason.clone()
+        };
         if let SessionMessage::Assistant {
             finish, time, cost, ..
         } = &mut assistant_msg
         {
-            *finish = Some(if had_tools {
-                "tool-calls".to_owned()
-            } else {
-                finish_reason.clone()
-            });
+            *finish = Some(final_finish.clone());
             *cost = step_cost;
             time.completed = Some(completed_at);
         }
-        self.inner.db.update_message(&session.id, &assistant_msg)?;
+        self.inner
+            .store
+            .update_message(&session.id, &assistant_msg)
+            .await
+            .map_err(map_db_err)?;
 
-        if let Ok((total_cost, total_tokens)) =
-            self.inner
-                .db
-                .record_session_usage(&session.id, step_cost, usage)
+        if let Ok((total_cost, total_tokens)) = self
+            .inner
+            .store
+            .record_session_usage(&session.id, step_cost, usage)
+            .await
         {
             self.inner.bus.publish(
                 event_types::SESSION_USAGE_UPDATED,
@@ -3231,23 +4319,42 @@ impl SessionEngine {
             );
         }
 
-        self.inner.bus.publish(
-            event_types::SESSION_STEP_ENDED,
-            dir,
-            json!({
-                "sessionID": session.id,
-                "assistantMessageID": assistant_msg_id,
-                "finish": if had_tools { "tool-calls" } else { finish_reason.as_str() },
-                "cost": step_cost,
-                "tokens": usage,
-            }),
-        );
+        let mut step_ended_payload = json!({
+            "sessionID": session.id,
+            "assistantMessageID": assistant_msg_id,
+            "finish": final_finish,
+            "suspended": suspended_by_tool,
+            "cost": step_cost,
+            "tokens": usage,
+        });
+        if let Some(obj) = step_ended_payload.as_object_mut() {
+            if let Some(end_snap) = step_end_snapshot {
+                obj.insert("snapshot".to_owned(), Value::String(end_snap));
+            }
+            if let Some(files) = step_end_files
+                && !files.is_null()
+            {
+                obj.insert("files".to_owned(), files);
+            }
+        }
+        self.inner
+            .bus
+            .publish(event_types::SESSION_STEP_ENDED, dir, step_ended_payload);
 
-        if had_tools {
-            Ok(StepOutcome::ContinueWithToolResults)
+        if cancelled_during_tools {
+            return Err(CoreError::Provider(
+                pigu_providers::ProviderError::Cancelled,
+            ));
+        }
+
+        if suspended_by_tool {
+            Ok((StepOutcome::Suspended, usage, step_cost))
+        } else if had_tools {
+            Ok((StepOutcome::ContinueWithToolResults, usage, step_cost))
         } else if finish_reason == "length" && allow_mid_stream_continue {
+            let synthetic_id = generate_ascending_message_id();
             let synthetic_msg = SessionMessage::Synthetic {
-                id: generate_ascending_message_id(),
+                id: synthetic_id.clone(),
                 session_id: session.id.clone(),
                 text: CONTINUE_AFTER_INCOMPLETE_STREAM.to_owned(),
                 description: Some("Continue after max output length".to_owned()),
@@ -3256,8 +4363,13 @@ impl SessionEngine {
                     created: now_millis(),
                 },
             };
-            self.inner.db.append_message(&session.id, &synthetic_msg)?;
-            self.inner.bus.publish(
+            self.inner
+                .store
+                .append_message(&session.id, &synthetic_msg)
+                .await
+                .map_err(map_db_err)?;
+            self.inner.bus.publish_with_id(
+                synthetic_id.replacen("msg_", "evt_", 1),
                 event_types::SESSION_SYNTHETIC,
                 dir,
                 json!({
@@ -3266,9 +4378,255 @@ impl SessionEngine {
                     "description": "Continue after max output length",
                 }),
             );
-            Ok(StepOutcome::ContinueAfterIncompleteStream)
+            Ok((StepOutcome::ContinueAfterIncompleteStream, usage, step_cost))
         } else {
-            Ok(StepOutcome::Done)
+            Ok((StepOutcome::Done, usage, step_cost))
+        }
+        }
+        .instrument(step_span)
+        .await
+    }
+
+    fn settle_running_native_tools(
+        &self,
+        session_id: &str,
+        dir: Option<&str>,
+        assistant_msg_id: &str,
+        blocks: &mut [AssistantContent],
+        error: &SessionError,
+        now: i64,
+    ) {
+        for block in blocks {
+            if let AssistantContent::Tool {
+                id,
+                state,
+                time,
+                native,
+                ..
+            } = block
+                && let ToolCallState::Running {
+                    input,
+                    metadata,
+                    started,
+                } = state
+            {
+                let settled_input = std::mem::take(input);
+                let settled_meta = std::mem::take(metadata);
+                let started_ts = *started;
+                self.inner.bus.publish(
+                    event_types::SESSION_TOOL_FAILED,
+                    dir,
+                    json!({
+                        "sessionID": session_id,
+                        "assistantMessageID": assistant_msg_id,
+                        "id": id,
+                        "error": error,
+                        "metadata": settled_meta,
+                        "executed": true,
+                        "native": native,
+                    }),
+                );
+                *state = ToolCallState::Error {
+                    input: settled_input,
+                    error: error.clone(),
+                    content: None,
+                    metadata: Some(settled_meta),
+                    started: started_ts,
+                    completed: Some(now),
+                };
+                if let Some(t) = time.as_mut() {
+                    t.completed = Some(now);
+                }
+            }
+        }
+    }
+
+    async fn detach_native_session_id(&self, session_id: &str) {
+        let Ok(Some(current)) = self.inner.store.get_session(session_id).await else {
+            return;
+        };
+        let mut meta = current.metadata.unwrap_or_else(|| json!({}));
+        let Some(obj) = meta.as_object_mut() else {
+            return;
+        };
+        let prev_source = obj
+            .remove("nativeSessionSource")
+            .and_then(|v| v.as_str().and_then(ExternalSourceApp::from_slug));
+        if let Some(prev_nsid) = obj
+            .remove("nativeSessionID")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            record_owned_native_session(obj, prev_source, &prev_nsid);
+        }
+        obj.insert("nativeSessionDetached".to_owned(), Value::Bool(true));
+        let _ = self
+            .inner
+            .store
+            .update_session(
+                session_id,
+                &SessionUpdateInput {
+                    metadata: Some(meta),
+                    ..SessionUpdateInput::default()
+                },
+            )
+            .await;
+    }
+
+    async fn record_ephemeral_native_session_ownership(
+        &self,
+        session_id: &str,
+        source: Option<ExternalSourceApp>,
+        nsid: &str,
+    ) {
+        let trimmed = nsid.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(Some(current)) = self.inner.store.get_session(session_id).await else {
+            return;
+        };
+        let mut meta = current.metadata.unwrap_or_else(|| json!({}));
+        let Some(obj) = meta.as_object_mut() else {
+            return;
+        };
+        record_owned_native_session(obj, source, trimmed);
+        let _ = self
+            .inner
+            .store
+            .update_session(
+                session_id,
+                &SessionUpdateInput {
+                    metadata: Some(meta),
+                    ..SessionUpdateInput::default()
+                },
+            )
+            .await;
+        let owned_ids = owned_external_ids_for_native_session(session_id, None, source, trimmed);
+        if let Ok(pruned) = self
+            .inner
+            .store
+            .prune_owned_external_duplicate_sessions(&owned_ids, &HashSet::new())
+            .await
+        {
+            for (dup_id, dup_dir) in pruned {
+                self.inner.bus.publish(
+                    event_types::SESSION_DELETED,
+                    Some(&dup_dir),
+                    json!({ "sessionID": dup_id }),
+                );
+            }
+        }
+    }
+
+    async fn persist_native_session_id(
+        &self,
+        session_id: &str,
+        source: Option<ExternalSourceApp>,
+        nsid: &str,
+    ) {
+        let trimmed = nsid.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(Some(current)) = self.inner.store.get_session(session_id).await else {
+            return;
+        };
+        let mut meta = current.metadata.unwrap_or_else(|| json!({}));
+        let Some(obj) = meta.as_object_mut() else {
+            return;
+        };
+        let own_external_id = session_id
+            .starts_with("ses_ext_")
+            .then(|| {
+                obj.get("externalID")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+
+        // Preserve any previous nativeSessionID (e.g. from v1.2.x before `ownedNativeSessions`
+        // existed, or before switching engines) so older child CLI rollouts remain owned.
+        if let Some(prev_nsid) = obj
+            .get("nativeSessionID")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != trimmed)
+            .map(ToOwned::to_owned)
+        {
+            let prev_source = obj
+                .get("nativeSessionSource")
+                .and_then(Value::as_str)
+                .and_then(ExternalSourceApp::from_slug);
+            record_owned_native_session(obj, prev_source, &prev_nsid);
+        }
+
+        obj.insert(
+            "nativeSessionID".to_owned(),
+            Value::String(trimmed.to_owned()),
+        );
+        if let Some(src) = source {
+            obj.insert(
+                "nativeSessionSource".to_owned(),
+                Value::String(src.as_str().to_owned()),
+            );
+        } else {
+            obj.remove("nativeSessionSource");
+        }
+        record_owned_native_session(obj, source, trimmed);
+
+        if let Err(err) = self
+            .inner
+            .store
+            .update_session(
+                session_id,
+                &SessionUpdateInput {
+                    metadata: Some(meta),
+                    ..SessionUpdateInput::default()
+                },
+            )
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %err,
+                "failed to persist nativeSessionID"
+            );
+            return;
+        }
+
+        let owned_ids = owned_external_ids_for_native_session(
+            session_id,
+            own_external_id.as_deref(),
+            source,
+            trimmed,
+        );
+        if owned_ids.is_empty() {
+            return;
+        }
+        match self
+            .inner
+            .store
+            .prune_owned_external_duplicate_sessions(&owned_ids, &HashSet::new())
+            .await
+        {
+            Ok(pruned) => {
+                for (dup_id, dup_dir) in pruned {
+                    self.inner.bus.publish(
+                        event_types::SESSION_DELETED,
+                        Some(&dup_dir),
+                        json!({ "sessionID": dup_id }),
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed to prune duplicate external session"
+                );
+            }
         }
     }
 
@@ -3293,18 +4651,21 @@ impl SessionEngine {
             }),
         );
 
-        let context = self.inner.db.load_session_context(&session.id)?;
+        let context = self
+            .inner
+            .store
+            .load_session_context(&session.id)
+            .await
+            .map_err(map_db_err)?;
         let model = self.resolve_effective_model(session).ok_or_else(|| {
             CoreError::NoModelConfigured("no model available for context compaction".to_owned())
         })?;
 
         // Delegate to vendor-native compaction first for supported native CLI engines
         // (Antigravity `/compact`, Claude Code `/compact`, Codex `thread/compact/start`).
-        let native_session_id = resolve_native_session_id(session);
-
-        if let Some(ref native_sid) = native_session_id
-            && let Some((native_engine, binary_path)) =
-                self.inner.providers.resolve_native_engine(&model)
+        if let Some((native_engine, binary_path)) =
+            self.inner.providers.resolve_native_engine(&model)
+            && let Some(native_sid) = resolve_native_session_id(session, native_engine)
             && supports_native_slash_command(
                 native_engine,
                 "compact",
@@ -3317,7 +4678,7 @@ impl SessionEngine {
                 &binary_path,
                 std::path::Path::new(&session.location.directory),
                 &self.inner.config.home_dir,
-                native_sid,
+                &native_sid,
                 &model.id,
                 cancel.clone(),
             )
@@ -3345,9 +4706,17 @@ impl SessionEngine {
                             created: now_millis(),
                         },
                     };
-                    self.inner.db.append_message(&session.id, &compaction_msg)?;
+                    self.inner
+                        .store
+                        .append_message(&session.id, &compaction_msg)
+                        .await
+                        .map_err(map_db_err)?;
                     if usage.total() > 0 {
-                        let _ = self.inner.db.record_session_usage(&session.id, 0.0, usage);
+                        let _ = self
+                            .inner
+                            .store
+                            .record_session_usage(&session.id, 0.0, usage)
+                            .await;
                     }
                     self.inner.bus.publish(
                         event_types::SESSION_COMPACTION_ENDED,
@@ -3372,7 +4741,7 @@ impl SessionEngine {
                     );
                 }
                 Err(err) => {
-                    let structured = err.to_session_error();
+                    let structured = compaction_error_to_session_error(&err);
                     self.inner.bus.publish(
                         event_types::SESSION_COMPACTION_FAILED,
                         dir,
@@ -3389,15 +4758,13 @@ impl SessionEngine {
         }
 
         let provider = self.inner.providers.resolve_provider(&model)?;
+        let compact_native_source =
+            ExternalSourceApp::from_model_ref(&model.provider_id, &model.id);
 
         let workspace_dir = PathBuf::from(&session.location.directory);
-        let skill_cfg = self.inner.skill_config.clone();
-        let db_for_compact = self.inner.db.clone();
-        let mut messages = tokio::task::spawn_blocking(move || {
-            build_chat_history(&context, &workspace_dir, &skill_cfg, &db_for_compact)
-        })
-        .await
-        .unwrap_or_default();
+        let mut messages = self
+            .build_chat_history_for_session(&context, &workspace_dir)
+            .await;
         messages.push(ChatMessage::User(vec![UserContentPart::Text(
             concat!(
                 "Produce a concise, high-signal technical handoff summary of our conversation so far using this exact structure so future steps can continue seamlessly:\n\n",
@@ -3420,11 +4787,15 @@ impl SessionEngine {
             tools: Vec::new(),
             max_tokens: Some(2_048),
             temperature: Some(0.2),
+            response_format: None,
             cwd: PathBuf::from(&session.location.directory),
             session_id: session.id.clone(),
             native_session_id: None,
             mcp_bridge: None,
-            native_context: None,
+            native_context: is_native_cli_model(&model).then(|| NativeCliContext {
+                plan_mode: true,
+                ..NativeCliContext::default()
+            }),
         };
 
         let (tx, mut rx) = mpsc::channel(64);
@@ -3442,10 +4813,18 @@ impl SessionEngine {
                         json!({ "sessionID": session.id, "text": delta }),
                     );
                 }
+                Ok(StreamChunk::NativeSessionId(nsid)) => {
+                    self.record_ephemeral_native_session_ownership(
+                        &session.id,
+                        compact_native_source,
+                        &nsid,
+                    )
+                    .await;
+                }
                 Ok(StreamChunk::Usage(u)) => usage = u,
                 Ok(_) => {}
                 Err(err) => {
-                    let structured = err.to_session_error();
+                    let structured = compaction_error_to_session_error(&err);
                     self.inner.bus.publish(
                         event_types::SESSION_COMPACTION_FAILED,
                         dir,
@@ -3464,7 +4843,7 @@ impl SessionEngine {
             .await
             .map_err(|e| CoreError::InvalidRequest(format!("compaction task failed: {e}")))?;
         if let Err(err) = stream_res {
-            let structured = err.to_session_error();
+            let structured = compaction_error_to_session_error(&err);
             self.inner.bus.publish(
                 event_types::SESSION_COMPACTION_FAILED,
                 dir,
@@ -3494,8 +4873,21 @@ impl SessionEngine {
                 created: now_millis(),
             },
         };
-        self.inner.db.append_message(&session.id, &compaction_msg)?;
-        let _ = self.inner.db.record_session_usage(&session.id, 0.0, usage);
+        self.inner
+            .store
+            .append_message(&session.id, &compaction_msg)
+            .await
+            .map_err(map_db_err)?;
+        // Detach any old uncompacted upstream native CLI thread so subsequent native CLI turns
+        // launch fresh with the compacted handoff summary instead of resuming stale pre-compaction state.
+        if has_attached_native_session(session) {
+            self.detach_native_session_id(&session.id).await;
+        }
+        let _ = self
+            .inner
+            .store
+            .record_session_usage(&session.id, 0.0, usage)
+            .await;
 
         self.inner.bus.publish(
             event_types::SESSION_COMPACTION_ENDED,
@@ -3516,7 +4908,10 @@ impl SessionEngine {
         &self,
         session: &SessionInfo,
         agent: &pigu_schema::provider::AgentInfo,
-    ) -> (Vec<String>, NativeCliContext) {
+        tool_policy: &EffectiveToolPolicy,
+        turn_metadata: Option<&Value>,
+        extensions: &ToolExtensions,
+    ) -> CoreResult<(Vec<String>, NativeCliContext)> {
         let mut blocks = Vec::new();
         let mut native_custom_sections = Vec::new();
         if let Some(prompt) = &agent.prompt
@@ -3538,91 +4933,103 @@ impl SessionEngine {
             blocks.push(custom_system.to_owned());
             native_custom_sections.push(custom_system.to_owned());
         }
-        blocks.push(format!(
-            "Workspace directory: {}",
-            session.location.directory
-        ));
 
-        let collab_instructions = build_collaboration_instructions(
-            resolve_collaboration_mode(session),
-            &session.location.directory,
-        );
-        if !collab_instructions.is_empty() {
-            blocks.push(collab_instructions);
-        }
-
-        // Inject live Swarm roster, worktrees, tasks, and recent board messages when inside a Swarm.
-        if let Some(swarm_block) =
-            load_dynamic_swarm_prompt_block(&self.inner.config.memory_data_dir, session)
-        {
-            blocks.push(swarm_block);
-        }
-
-        // Inject available skills catalog so cloud models know installed workspace/global/P3 skills.
-        let ws_for_skills = PathBuf::from(&session.location.directory);
-        let skill_cfg = self.inner.skill_config.clone();
-        if let Ok(Ok(skills)) =
-            tokio::task::spawn_blocking(move || discover_skills(&ws_for_skills, &skill_cfg)).await
-            && !skills.is_empty()
-        {
-            let lines: Vec<String> = skills
-                .iter()
-                .take(40)
-                .map(|s| {
-                    let desc = s.description.as_deref().map_or("", str::trim);
-                    if desc.is_empty() {
-                        format!("- `{}` ({})", s.id, s.name)
-                    } else {
-                        format!("- `{}`: {desc}", s.id)
-                    }
+        if let Some(injector) = &self.inner.context_injector {
+            let injected = injector
+                .inject(&ContextInjectRequest {
+                    session,
+                    agent_id: &agent.id,
+                    turn_metadata,
+                    extensions,
                 })
-                .collect();
-            blocks.push(format!(
-                "<available_skills>\nUse the `skill` tool to load full instructions whenever a task matches one of these installed skills:\n{}\n</available_skills>",
-                lines.join("\n")
-            ));
-        }
-
-        // Inject enabled long-term Visual Memories (shared with both cloud models and native CLIs).
-        let mut memories_block = None;
-        let store = self.inner.memory.clone();
-        let dir_for_mem = session.location.directory.clone();
-        if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
-            store.snapshot(&dir_for_mem, &MemorySnapshotInput::default())
-        })
-        .await
-        {
-            let active_memories: Vec<String> = snap
-                .items
-                .iter()
-                .filter(|item| item.enabled)
-                .take(20)
-                .map(|item| format!("- **{}**: {}", item.title, item.content.trim()))
-                .collect();
-            if !active_memories.is_empty() {
-                let formatted =
-                    format!("# Pigu Persistent Memories\n{}", active_memories.join("\n"));
-                blocks.push(formatted.clone());
-                memories_block = Some(formatted);
+                .await?;
+            for block in injected {
+                let trimmed = block.trim();
+                if !trimmed.is_empty() {
+                    blocks.push(block.clone());
+                    native_custom_sections.push(trimmed.to_owned());
+                }
             }
         }
 
-        // Layer 1 VS Code IDE context injection (ONLY for top-level user-facing sessions).
-        let mut ide_context_block = None;
-        if is_top_level_session(session) {
-            let bridge_cfg = default_bridge_config_path(&self.inner.config.home_dir);
-            if let Some(state_resp) = fetch_vscode_state(
-                self.inner.providers.http_client(),
-                &bridge_cfg,
+        if tool_policy.profile != ToolProfile::None && self.inner.tools.has_builtin("render_html") {
+            blocks.push(
+                "<inline_visuals>\n- To present interactive visual explanations, charts, diagrams, calculators, dashboards, or UI prototypes directly in the conversation, call `render_html` (preferred: keeps raw HTML out of future context) or emit a fenced ```pigu-widget / ```svg / ```html block.\n- To display local or generated images inline in your reply, reference them with standard Markdown `![caption](path)` (workspace-relative or absolute path).\n</inline_visuals>".to_owned(),
+            );
+        }
+
+        if tool_policy.profile == ToolProfile::Full && self.inner.config.enable_local_fs_discovery {
+            blocks.push(format!(
+                "Workspace directory: {}",
+                session.location.directory
+            ));
+
+            let collab_instructions = build_collaboration_instructions(
+                resolve_collaboration_mode(session),
                 &session.location.directory,
-            )
-            .await
-                && state_resp.active
-                && let Some(state) = state_resp.state
+            );
+            if !collab_instructions.is_empty() {
+                blocks.push(collab_instructions);
+            }
+
+            // Inject live Swarm roster, worktrees, tasks, and recent board messages when inside a Swarm.
+            if let Some(swarm_block) =
+                load_dynamic_swarm_prompt_block(&self.inner.config.memory_data_dir, session)
             {
-                let formatted = format_vscode_context(&state, &session.location.directory);
-                blocks.push(formatted.clone());
-                ide_context_block = Some(formatted);
+                blocks.push(swarm_block);
+            }
+
+            // Inject available skills catalog so cloud models know installed workspace/global/P3 skills.
+            let ws_for_skills = PathBuf::from(&session.location.directory);
+            let skill_cfg = self.inner.skill_config.clone();
+            if let Ok(Ok(skills)) =
+                tokio::task::spawn_blocking(move || discover_skills(&ws_for_skills, &skill_cfg))
+                    .await
+                && !skills.is_empty()
+            {
+                let lines: Vec<String> = skills
+                    .iter()
+                    .take(40)
+                    .map(|s| {
+                        let desc = s.description.as_deref().map_or("", str::trim);
+                        if desc.is_empty() {
+                            format!("- `{}` ({})", s.id, s.name)
+                        } else {
+                            format!("- `{}`: {desc}", s.id)
+                        }
+                    })
+                    .collect();
+                blocks.push(format!(
+                    "<available_skills>\nUse the `skill` tool to load full instructions whenever a task matches one of these installed skills:\n{}\n</available_skills>",
+                    lines.join("\n")
+                ));
+            }
+        }
+
+        // Inject enabled long-term Visual Memories (strictly scoped to session namespace when present).
+        let mut memories_block = None;
+        if self.inner.config.enable_local_memory_store {
+            let effective_ns = self.effective_namespace_for(session);
+            let store = self.inner.memory.resolve_store(effective_ns.as_deref());
+            let dir_for_mem = session.location.directory.clone();
+            if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
+                store.snapshot(&dir_for_mem, &MemorySnapshotInput::default())
+            })
+            .await
+            {
+                let active_memories: Vec<String> = snap
+                    .items
+                    .iter()
+                    .filter(|item| item.enabled)
+                    .take(20)
+                    .map(|item| format!("- **{}**: {}", item.title, item.content.trim()))
+                    .collect();
+                if !active_memories.is_empty() {
+                    let formatted =
+                        format!("# Pigu Persistent Memories\n{}", active_memories.join("\n"));
+                    blocks.push(formatted.clone());
+                    memories_block = Some(formatted);
+                }
             }
         }
 
@@ -3641,10 +5048,10 @@ impl SessionEngine {
         let native_context = NativeCliContext {
             plan_mode: agent.id.eq_ignore_ascii_case("plan"),
             memories: combined_native_memories,
-            ide_context: ide_context_block,
+            ide_context: None,
         };
 
-        (blocks, native_context)
+        Ok((blocks, native_context))
     }
 
     async fn finalize_step_snapshot(
@@ -3653,6 +5060,9 @@ impl SessionEngine {
         start_tree: Option<&str>,
         assistant_msg: &mut SessionMessage,
     ) {
+        if !self.inner.config.enable_shadow_git_snapshots {
+            return;
+        }
         let Some(start) = start_tree.map(ToOwned::to_owned) else {
             return;
         };
@@ -3689,25 +5099,320 @@ impl SessionEngine {
         }
     }
 
-    fn build_tool_context(&self, session: &SessionInfo, cancel: CancellationToken) -> ToolContext {
+    fn effective_namespace_for(&self, session: &SessionInfo) -> Option<String> {
+        session
+            .namespace
+            .as_deref()
+            .and_then(MemoryStore::sanitize_namespace)
+            .or_else(|| {
+                session
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("namespace"))
+                    .and_then(Value::as_str)
+                    .and_then(MemoryStore::sanitize_namespace)
+            })
+            .or_else(|| self.default_namespace())
+    }
+
+    fn build_tool_context(
+        &self,
+        session: &SessionInfo,
+        turn_metadata: Option<Value>,
+        extensions: Arc<ToolExtensions>,
+        cancel: CancellationToken,
+    ) -> ToolContext {
+        let effective_ns = self.effective_namespace_for(session);
         ToolContext {
             session_id: session.id.clone(),
             project_id: session.project_id.clone(),
             cwd: PathBuf::from(&session.location.directory),
             is_top_level_session: is_top_level_session(session),
             home_dir: self.inner.config.home_dir.clone(),
-            memory: self.inner.memory.clone(),
+            memory: self.inner.memory.resolve_store(effective_ns.as_deref()),
             skill_config: self.inner.skill_config.clone(),
             todos: self.inner.todos.clone(),
             http_client: self.inner.providers.http_client().clone(),
             permission_checker: Some(Arc::new(self.inner.permissions.clone())),
             form_prompter: Some(Arc::new(self.inner.forms.clone())),
+            session_metadata: session.metadata.clone(),
+            turn_metadata,
+            extensions,
             cancel,
+        }
+    }
+
+    async fn build_chat_history_for_session(
+        &self,
+        messages: &[SessionMessage],
+        workspace_dir: &Path,
+    ) -> Vec<ChatMessage> {
+        let blobs = prefetch_media_blobs(self.inner.store.as_ref(), messages).await;
+        let enable_local_fs = self.inner.config.enable_local_fs_discovery;
+        let max_tool_chars = self.inner.config.max_tool_result_chars;
+        if !enable_local_fs {
+            return build_chat_history(
+                messages,
+                workspace_dir,
+                &self.inner.skill_config,
+                &blobs,
+                false,
+                max_tool_chars,
+            );
+        }
+        let owned_msgs = messages.to_vec();
+        let ws = workspace_dir.to_path_buf();
+        let skill_cfg = self.inner.skill_config.clone();
+        tokio::task::spawn_blocking(move || {
+            build_chat_history(&owned_msgs, &ws, &skill_cfg, &blobs, true, max_tool_chars)
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// Resolved per-session tool exposure and execution security policy.
+struct EffectiveToolPolicy {
+    server_ceiling: ToolProfile,
+    profile: ToolProfile,
+    allowed_tools: Option<HashSet<String>>,
+    disabled_tools: HashSet<String>,
+}
+
+impl EffectiveToolPolicy {
+    fn is_host_privileged_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "bash"
+                | "read"
+                | "write"
+                | "edit"
+                | "glob"
+                | "grep"
+                | "list"
+                | "skill"
+                | "sandbox_preview"
+                | "subagent"
+                | "subagent_create"
+                | "subagent_list"
+                | "swarm_manage"
+                | "swarm_post"
+                | "swarm_task"
+        )
+    }
+
+    fn is_chat_safe_builtin(name: &str) -> bool {
+        matches!(
+            name,
+            "memory_list"
+                | "memory_save"
+                | "memory_delete"
+                | "websearch"
+                | "webfetch"
+                | "todowrite"
+                | "todo"
+                | "question"
+                | "render_html"
+        )
+    }
+
+    fn permits(
+        &self,
+        name: &str,
+        is_sdk_tool: bool,
+        is_mcp_tool: bool,
+        is_host_tool: bool,
+    ) -> bool {
+        if self.disabled_tools.contains(name) {
+            return false;
+        }
+        // Server ceiling is immutable: when server runs in `chat` or `none`, host-privileged tools
+        // can never be re-enabled by per-session `allowedTools` or per-turn overrides.
+        if self.server_ceiling != ToolProfile::Full && Self::is_host_privileged_tool(name) {
+            return false;
+        }
+        if let Some(ref allow) = self.allowed_tools {
+            return allow.contains(name);
+        }
+        match self.profile {
+            ToolProfile::Full => true,
+            ToolProfile::Chat => {
+                is_sdk_tool || is_mcp_tool || is_host_tool || Self::is_chat_safe_builtin(name)
+            }
+            ToolProfile::None => false,
         }
     }
 }
 
-fn resolve_native_session_id(session: &SessionInfo) -> Option<String> {
+fn resolve_effective_tool_policy(
+    session: &SessionInfo,
+    server_ceiling: ToolProfile,
+    allowed_tools_override: Option<&[String]>,
+) -> EffectiveToolPolicy {
+    let requested = session
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("piguToolProfile").or_else(|| m.get("toolProfile")))
+        .and_then(Value::as_str)
+        .and_then(ToolProfile::parse_str)
+        .unwrap_or(ToolProfile::Full);
+    let profile = server_ceiling.restrict_with(requested);
+    let allowed_tools = if let Some(override_list) = allowed_tools_override {
+        Some(
+            override_list
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<String>>(),
+        )
+    } else {
+        session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("piguAllowedTools").or_else(|| m.get("allowedTools")))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<HashSet<String>>()
+            })
+    };
+    let disabled_tools = session
+        .metadata
+        .as_ref()
+        .and_then(|m| {
+            m.get("piguDisabledTools")
+                .or_else(|| m.get("disabledTools"))
+        })
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<String>>()
+        })
+        .unwrap_or_default();
+
+    EffectiveToolPolicy {
+        server_ceiling,
+        profile,
+        allowed_tools,
+        disabled_tools,
+    }
+}
+
+fn extract_latest_user_metadata(messages: &[SessionMessage]) -> Option<Value> {
+    messages.iter().rev().find_map(|m| match m {
+        SessionMessage::User { metadata, .. } => metadata.clone(),
+        _ => None,
+    })
+}
+
+fn merge_prompt_metadata(
+    existing: Option<Value>,
+    reasoning_effort: Option<&str>,
+    response_format: Option<&ResponseFormat>,
+) -> Option<Value> {
+    let clean_effort = reasoning_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if clean_effort.is_none() && response_format.is_none() {
+        return existing;
+    }
+    let mut map = match existing {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(effort) = clean_effort {
+        map.insert("reasoningEffort".to_owned(), Value::String(effort));
+    }
+    if let Some(fmt) = response_format
+        && let Ok(val) = serde_json::to_value(fmt)
+    {
+        map.insert("responseFormat".to_owned(), val);
+    }
+    Some(Value::Object(map))
+}
+
+fn compaction_error_to_session_error(err: &pigu_providers::ProviderError) -> SessionError {
+    let mut structured = err.to_session_error();
+    if matches!(err, pigu_providers::ProviderError::Cancelled) {
+        "aborted".clone_into(&mut structured.error_type);
+    }
+    structured
+}
+
+fn extract_latest_user_reasoning_effort(messages: &[SessionMessage]) -> Option<String> {
+    let latest_user = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m, SessionMessage::User { .. }))?;
+    match latest_user {
+        SessionMessage::User { metadata, .. } => metadata
+            .as_ref()
+            .and_then(|meta| {
+                meta.get("reasoningEffort")
+                    .or_else(|| meta.get("variant"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
+}
+
+fn extract_latest_user_response_format(messages: &[SessionMessage]) -> Option<ResponseFormat> {
+    let latest_user = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m, SessionMessage::User { .. }))?;
+    match latest_user {
+        SessionMessage::User { metadata, .. } => metadata
+            .as_ref()
+            .and_then(|meta| meta.get("responseFormat"))
+            .and_then(|val| serde_json::from_value::<ResponseFormat>(val.clone()).ok()),
+        _ => None,
+    }
+}
+
+fn resolve_session_response_format(session: &SessionInfo) -> Option<ResponseFormat> {
+    session
+        .metadata
+        .as_ref()
+        .and_then(|m| {
+            m.get("piguResponseFormat")
+                .or_else(|| m.get("responseFormat"))
+        })
+        .and_then(|val| serde_json::from_value::<ResponseFormat>(val.clone()).ok())
+}
+
+fn has_attached_native_session(session: &SessionInfo) -> bool {
+    let Some(meta) = session.metadata.as_ref() else {
+        return false;
+    };
+    if meta
+        .get("nativeSessionID")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    meta.get("nativeSessionDetached").and_then(Value::as_bool) != Some(true)
+        && meta
+            .get("externalID")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_native_session_id(
+    session: &SessionInfo,
+    target_engine: ExternalSourceApp,
+) -> Option<String> {
     let meta = session.metadata.as_ref()?;
     if let Some(nsid) = meta
         .get("nativeSessionID")
@@ -3715,9 +5420,36 @@ fn resolve_native_session_id(session: &SessionInfo) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let recorded_source = meta
+            .get("nativeSessionSource")
+            .and_then(Value::as_str)
+            .and_then(ExternalSourceApp::from_slug);
+        if let Some(src) = recorded_source {
+            return (src == target_engine).then(|| nsid.to_owned());
+        }
+        // Legacy v1.2.x row without `nativeSessionSource`: reject obvious cross-engine conflicts
+        // against imported external session source.
+        let external_source = meta
+            .get("source")
+            .or_else(|| meta.get("externalSource"))
+            .and_then(Value::as_str)
+            .and_then(ExternalSourceApp::from_slug)
+            .or_else(|| ExternalSourceApp::from_session_id(&session.id));
+        if external_source.is_some_and(|src| src != target_engine) {
+            return None;
+        }
         return Some(nsid.to_owned());
     }
     if meta.get("nativeSessionDetached").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let ext_source = meta
+        .get("source")
+        .or_else(|| meta.get("externalSource"))
+        .and_then(Value::as_str)
+        .and_then(ExternalSourceApp::from_slug)
+        .or_else(|| ExternalSourceApp::from_session_id(&session.id));
+    if ext_source != Some(target_engine) {
         return None;
     }
     meta.get("externalID")
@@ -3730,6 +5462,7 @@ fn resolve_native_session_id(session: &SessionInfo) -> Option<String> {
 enum StepOutcome {
     ContinueWithToolResults,
     ContinueAfterIncompleteStream,
+    Suspended,
     Done,
 }
 
@@ -4001,43 +5734,70 @@ fn parse_generic_data_uri(raw: &str) -> Option<(String, String)> {
     None
 }
 
-fn materialize_prompt_attachments(
-    db: &PiguDb,
+async fn materialize_prompt_attachments(
+    store: &dyn SessionStore,
     files: Vec<PromptFileAttachment>,
 ) -> Vec<PromptFileAttachment> {
-    files
-        .into_iter()
-        .map(|mut file| {
-            let candidate = if let (Some(mime), Some(data)) =
-                (file.mime.as_deref(), file.data.as_deref())
-                && !data.trim().is_empty()
-            {
-                Some((mime.to_owned(), data.trim().to_owned()))
-            } else {
-                parse_generic_data_uri(&file.uri)
-            };
-            if let Some((mime, b64)) = candidate
-                && let Ok(bytes) = BASE64.decode(b64.as_bytes())
-                && !bytes.is_empty()
-            {
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                let hash = hex::encode(hasher.finalize());
-                let _ = db.put_blob(&hash, &mime, &bytes, file.width, file.height);
-                if file.bytes.is_none() {
-                    file.bytes = u64::try_from(bytes.len()).ok();
-                }
-                if file.uri.trim().is_empty() || file.uri.trim().starts_with("data:") {
-                    file.uri = format!("media:{hash}");
-                    file.data = None;
-                }
-                if file.mime.is_none() {
-                    file.mime = Some(mime);
+    if !store.supports_blobs() {
+        return files;
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for mut file in files {
+        let candidate = if let (Some(mime), Some(data)) =
+            (file.mime.as_deref(), file.data.as_deref())
+            && !data.trim().is_empty()
+        {
+            Some((mime.to_owned(), data.trim().to_owned()))
+        } else {
+            parse_generic_data_uri(&file.uri)
+        };
+        if let Some((mime, b64)) = candidate
+            && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            && !bytes.is_empty()
+        {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let hash = hex::encode(hasher.finalize());
+            let _ = store
+                .put_blob(&hash, &mime, &bytes, file.width, file.height)
+                .await;
+            if file.bytes.is_none() {
+                file.bytes = u64::try_from(bytes.len()).ok();
+            }
+            if file.uri.trim().is_empty() || file.uri.trim().starts_with("data:") {
+                file.uri = format!("media:{hash}");
+                file.data = None;
+            }
+            if file.mime.is_none() {
+                file.mime = Some(mime);
+            }
+        }
+        out.push(file);
+    }
+    out
+}
+
+async fn prefetch_media_blobs(
+    store: &dyn SessionStore,
+    messages: &[SessionMessage],
+) -> HashMap<String, (String, Vec<u8>)> {
+    let mut blobs = HashMap::new();
+    for msg in messages {
+        if let SessionMessage::User { files, .. } = msg {
+            for file in files {
+                if let Some(hash) = file.uri.trim().strip_prefix("media:") {
+                    let clean = hash.trim();
+                    if !clean.is_empty()
+                        && !blobs.contains_key(clean)
+                        && let Ok(Some(pair)) = store.get_blob(clean).await
+                    {
+                        blobs.insert(clean.to_owned(), pair);
+                    }
                 }
             }
-            file
-        })
-        .collect()
+        }
+    }
+    blobs
 }
 
 fn infer_file_media_mime(path: &Path) -> Option<(&'static str, bool)> {
@@ -4064,7 +5824,8 @@ fn infer_file_media_mime(path: &Path) -> Option<(&'static str, bool)> {
 fn resolve_attached_file_part(
     file: &PromptFileAttachment,
     workspace_dir: &Path,
-    db: &PiguDb,
+    blobs: &HashMap<String, (String, Vec<u8>)>,
+    allow_local_fs: bool,
 ) -> UserContentPart {
     const MAX_INLINE_LINES: usize = 400;
     const MAX_INLINE_BYTES: usize = 32_768;
@@ -4121,25 +5882,25 @@ fn resolve_attached_file_part(
         }
     }
 
-    // 3. Content-addressed `media:<sha256>` hydrated from SQLite `blob`.
+    // 3. Content-addressed `media:<sha256>` hydrated from prefetched store blobs.
     if let Some(hash) = file.uri.trim().strip_prefix("media:")
-        && let Ok(Some((mime, bytes))) = db.get_blob(hash.trim())
+        && let Some((mime, bytes)) = blobs.get(hash.trim())
     {
         if mime.starts_with("image/") {
             return UserContentPart::ImageBase64 {
-                mime,
-                data: BASE64.encode(&bytes),
+                mime: mime.clone(),
+                data: BASE64.encode(bytes),
             };
         }
         if mime == "application/pdf" || mime.starts_with("audio/") || mime.starts_with("video/") {
             return UserContentPart::FileBase64 {
-                mime,
-                data: BASE64.encode(&bytes),
+                mime: mime.clone(),
+                data: BASE64.encode(bytes),
                 name: file.name.clone(),
             };
         }
         if mime.starts_with("text/") {
-            let text = String::from_utf8_lossy(&bytes);
+            let text = String::from_utf8_lossy(bytes);
             let label = file.name.as_deref().unwrap_or(hash);
             return UserContentPart::Text(format!(
                 "<attached_file name=\"{label}\">\n{text}\n</attached_file>"
@@ -4158,7 +5919,9 @@ fn resolve_attached_file_part(
     };
 
     // 4. `file://` or workspace path (`@file`, `@folder`, or `file://` image/PDF/audio/video).
-    if let Some((path, lines)) = parse_file_uri_and_lines(candidate_uri) {
+    // Strictly disabled in multi-tenant embedded server mode (`!allow_local_fs`) to prevent
+    // arbitrary container filesystem disclosure via crafted attachment URIs.
+    if allow_local_fs && let Some((path, lines)) = parse_file_uri_and_lines(candidate_uri) {
         let display_path = path
             .strip_prefix(workspace_dir)
             .ok()
@@ -4293,7 +6056,9 @@ fn build_chat_history(
     messages: &[SessionMessage],
     workspace_dir: &Path,
     skill_config: &SkillDiscoveryConfig,
-    db: &PiguDb,
+    blobs: &HashMap<String, (String, Vec<u8>)>,
+    allow_local_fs: bool,
+    max_tool_result_chars: Option<usize>,
 ) -> Vec<ChatMessage> {
     let mut cached_skills = None;
     let mut out = Vec::new();
@@ -4349,18 +6114,24 @@ fn build_chat_history(
                             )));
                             continue;
                         }
-                        let catalog = cached_skills.get_or_insert_with(|| {
-                            discover_skills(workspace_dir, skill_config).unwrap_or_default()
-                        });
-                        if let Some(found) = catalog.iter().find(|s| {
-                            s.id.eq_ignore_ascii_case(id) || s.name.eq_ignore_ascii_case(name)
-                        }) {
-                            parts.push(UserContentPart::Text(format!(
-                                "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
-                                found.id,
-                                found.path,
-                                found.content.trim()
-                            )));
+                        if allow_local_fs {
+                            let catalog = cached_skills.get_or_insert_with(|| {
+                                discover_skills(workspace_dir, skill_config).unwrap_or_default()
+                            });
+                            if let Some(found) = catalog.iter().find(|s| {
+                                s.id.eq_ignore_ascii_case(id) || s.name.eq_ignore_ascii_case(name)
+                            }) {
+                                parts.push(UserContentPart::Text(format!(
+                                    "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
+                                    found.id,
+                                    found.path,
+                                    found.content.trim()
+                                )));
+                            } else {
+                                parts.push(UserContentPart::Text(format!(
+                                    "[Attached skill: {name}]"
+                                )));
+                            }
                         } else {
                             parts.push(UserContentPart::Text(format!("[Attached skill: {name}]")));
                         }
@@ -4370,7 +6141,12 @@ fn build_chat_history(
                     parts.push(UserContentPart::Text(text.clone()));
                 }
                 for file in files {
-                    parts.push(resolve_attached_file_part(file, workspace_dir, db));
+                    parts.push(resolve_attached_file_part(
+                        file,
+                        workspace_dir,
+                        blobs,
+                        allow_local_fs,
+                    ));
                 }
                 if !parts.is_empty() {
                     out.push(ChatMessage::User(parts));
@@ -4432,15 +6208,18 @@ fn build_chat_history(
                                     name: name.clone(),
                                     arguments: input.clone(),
                                 });
-                                let joined = content
-                                    .iter()
-                                    .filter_map(|c| match c {
-                                        ToolOutputContent::Text { text } => Some(text.as_str()),
-                                        ToolOutputContent::File { .. }
-                                        | ToolOutputContent::Image { .. } => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
+                                let joined = truncate_tool_text_for_llm(
+                                    content
+                                        .iter()
+                                        .filter_map(|c| match c {
+                                            ToolOutputContent::Text { text } => Some(text.as_str()),
+                                            ToolOutputContent::File { .. }
+                                            | ToolOutputContent::Image { .. } => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                    max_tool_result_chars,
+                                );
                                 tool_results.push(ChatMessage::ToolResult {
                                     tool_call_id: id.clone(),
                                     name: name.clone(),
@@ -4475,6 +6254,25 @@ fn build_chat_history(
         }
     }
     out
+}
+
+fn truncate_tool_text_for_llm(text: String, max_chars: Option<usize>) -> String {
+    let Some(limit) = max_chars.filter(|&n| n > 0) else {
+        return text;
+    };
+    let char_count = text.chars().count();
+    if char_count <= limit {
+        return text;
+    }
+    let cutoff = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(idx, _)| idx);
+    let omitted = char_count.saturating_sub(limit);
+    format!(
+        "{}\n\n[tool output truncated: omitted {omitted} chars to fit budget ({limit} chars)]",
+        &text[..cutoff]
+    )
 }
 
 fn merge_reasoning_metadata(target: &mut Option<Value>, incoming: &Value) {
@@ -4893,6 +6691,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: auto_approve,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -4908,6 +6707,7 @@ mod tests {
 
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
         engine
             .prompt(
@@ -4926,7 +6726,10 @@ mod tests {
         assert_eq!(written, "pure rust");
 
         // Verify persisted timeline: User -> Assistant(tool) -> Assistant(text) -> Idle
-        let (messages, _) = engine.list_messages(&session.id, 50, 0, false).unwrap();
+        let (messages, _) = engine
+            .list_messages(&session.id, 50, 0, false)
+            .await
+            .unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0].message_type(), "user");
         assert_eq!(messages[1].message_type(), "assistant");
@@ -4934,7 +6737,7 @@ mod tests {
         assert_eq!(messages[3].message_type(), "idle");
 
         // Verify cumulative tokens recorded on session
-        let refreshed = engine.get_session(&session.id).unwrap();
+        let refreshed = engine.get_session(&session.id).await.unwrap();
         assert_eq!(refreshed.tokens.input, 32);
         assert_eq!(refreshed.tokens.output, 18);
         assert_eq!(refreshed.outcome, Some(SessionOutcome::Succeeded));
@@ -4971,7 +6774,7 @@ mod tests {
             .await
             .unwrap();
         engine.wait(&session.id).await.unwrap();
-        let ctx = engine.load_context(&session.id).unwrap();
+        let ctx = engine.load_context(&session.id).await.unwrap();
         assert_eq!(ctx[0].message_type(), "compaction");
     }
 
@@ -4982,6 +6785,7 @@ mod tests {
         let mut sse_rx = engine.bus().subscribe();
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
 
         engine
@@ -5013,7 +6817,7 @@ mod tests {
             .unwrap();
 
         engine.wait(&session.id).await.unwrap();
-        let refreshed = engine.get_session(&session.id).unwrap();
+        let refreshed = engine.get_session(&session.id).await.unwrap();
         assert_eq!(refreshed.outcome, Some(SessionOutcome::Succeeded));
     }
 
@@ -5099,6 +6903,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5106,6 +6911,7 @@ mod tests {
         );
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
         engine
             .prompt(
@@ -5119,7 +6925,7 @@ mod tests {
             .unwrap();
         engine.wait(&session.id).await.unwrap();
         assert_eq!(flaky.attempts.load(Ordering::SeqCst), 3);
-        let refreshed = engine.get_session(&session.id).unwrap();
+        let refreshed = engine.get_session(&session.id).await.unwrap();
         assert_eq!(refreshed.outcome, Some(SessionOutcome::Succeeded));
     }
 
@@ -5205,6 +7011,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5213,6 +7020,7 @@ mod tests {
         let mut rx = engine.bus().subscribe();
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
         engine
             .prompt(
@@ -5247,7 +7055,7 @@ mod tests {
             step_started_count, 2,
             "re-emits session.step.started to clear retry banner once retry launches"
         );
-        let refreshed = engine.get_session(&session.id).unwrap();
+        let refreshed = engine.get_session(&session.id).await.unwrap();
         assert_eq!(refreshed.outcome, Some(SessionOutcome::Succeeded));
     }
 
@@ -5342,6 +7150,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5349,6 +7158,7 @@ mod tests {
         );
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
         engine
             .prompt(
@@ -5363,9 +7173,12 @@ mod tests {
         engine.wait(&session.id).await.unwrap();
 
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-        let refreshed = engine.get_session(&session.id).unwrap();
+        let refreshed = engine.get_session(&session.id).await.unwrap();
         assert_eq!(refreshed.outcome, Some(SessionOutcome::Succeeded));
-        let (msgs, _) = engine.list_messages(&session.id, 20, 0, false).unwrap();
+        let (msgs, _) = engine
+            .list_messages(&session.id, 20, 0, false)
+            .await
+            .unwrap();
         let assistant_texts: Vec<String> = msgs
             .iter()
             .filter_map(|m| match m {
@@ -5472,6 +7285,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5480,6 +7294,7 @@ mod tests {
         let mut sse = engine.bus().subscribe();
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
         engine
             .prompt(
@@ -5511,7 +7326,10 @@ mod tests {
                 .any(|t| t == event_types::SESSION_TOOL_SUCCESS)
         );
 
-        let (msgs, _) = engine.list_messages(&session.id, 10, 0, false).unwrap();
+        let (msgs, _) = engine
+            .list_messages(&session.id, 10, 0, false)
+            .await
+            .unwrap();
         let content = msgs
             .iter()
             .find_map(|m| match m {
@@ -5682,6 +7500,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: dir.path().join("data"),
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5689,6 +7508,7 @@ mod tests {
         );
         let session = engine
             .create_session(&SessionCreateInput::default())
+            .await
             .unwrap();
 
         // Turn 1
@@ -5794,7 +7614,7 @@ mod tests {
         assert_eq!(seen_counts, vec![1, 3, 3]);
 
         // After Turn 2 alt completes, session binds the new upstream thread ID!
-        let final_session = engine.get_session(&session.id).unwrap();
+        let final_session = engine.get_session(&session.id).await.unwrap();
         assert_eq!(
             final_session
                 .metadata
@@ -5877,6 +7697,7 @@ mod tests {
                     pinned: None,
                     source: None,
                     session_id: None,
+                    namespace: None,
                 },
             )
             .unwrap();
@@ -5925,6 +7746,7 @@ mod tests {
                 config_dir: dir.path().join("config"),
                 memory_data_dir: data_dir,
                 auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
             },
             db,
             providers,
@@ -5936,6 +7758,7 @@ mod tests {
                 agent: Some("plan".into()),
                 ..SessionCreateInput::default()
             })
+            .await
             .unwrap();
         let file_uri = format!(
             "file://{}?start=2&end=3",
@@ -6015,5 +7838,583 @@ mod tests {
             "attached @file must preserve relative path and line range: {joined}"
         );
         assert!(joined.contains("2: fn two() {}") && joined.contains("3: fn three() {}"));
+    }
+
+    #[tokio::test]
+    async fn native_session_id_persists_immediately_mid_stream_and_prunes_race_duplicate() {
+        struct GatedNativeCliProvider {
+            emitted_sid: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for GatedNativeCliProvider {
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                let _ = tx
+                    .send(Ok(StreamChunk::NativeSessionId(
+                        "codex-midstream-99".into(),
+                    )))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::ReasoningDelta("thinking...".into())))
+                    .await;
+                self.emitted_sid.notify_one();
+                self.allow_finish.notified().await;
+                let _ = tx.send(Ok(StreamChunk::TextDelta("done".into()))).await;
+                let _ = tx
+                    .send(Ok(StreamChunk::Finish {
+                        reason: "stop".into(),
+                    }))
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        // Simulate a race where the 8s external sync already inserted the duplicate ses_ext_* row
+        // right before NativeSessionId arrived on stdout.
+        let expected_dup_ids = owned_external_ids_for_native_session(
+            "ses_owner",
+            None,
+            Some(ExternalSourceApp::Codex),
+            "codex-midstream-99",
+        );
+        let dup_id = expected_dup_ids.iter().next().unwrap().clone();
+        db.upsert_external_session(&pigu_db::ExternalSessionUpsert {
+            id: dup_id.clone(),
+            source: "codex".into(),
+            source_label: "Codex".into(),
+            external_id: "codex-midstream-99".into(),
+            directory: workspace.display().to_string(),
+            title: "Duplicate rollout".into(),
+            model: Some("gpt-5.4".into()),
+            created_at: 1000,
+            updated_at: 1500,
+            synced_file_size: 64,
+            synced_mtime_ms: 1500,
+            file_path: "/tmp/codex-midstream-99.jsonl".into(),
+            entries: vec![pigu_schema::session::ExternalTranscriptEntry::User {
+                text: "hello".into(),
+                time: 1000,
+            }],
+        })
+        .unwrap();
+        assert!(db.get_session(&dup_id).unwrap().is_some());
+
+        let emitted_sid = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+        let providers = ProviderRegistry::empty();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "codex/gpt-5.4".into(),
+            ModelInfo {
+                id: "codex/gpt-5.4".into(),
+                provider_id: "local".into(),
+                name: "Codex".into(),
+                protocol: None,
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+                base_url: None,
+                modality: None,
+            },
+        );
+        providers.register_override(
+            ProviderInfo {
+                id: "local".into(),
+                name: "Local".into(),
+                source: "local".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models,
+            },
+            Arc::new(GatedNativeCliProvider {
+                emitted_sid: Arc::clone(&emitted_sid),
+                allow_finish: Arc::clone(&allow_finish),
+            }),
+        );
+
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: workspace.clone(),
+                home_dir: dir.path().join("home"),
+                config_dir: dir.path().join("config"),
+                memory_data_dir: dir.path().join("data"),
+                auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
+            },
+            db.clone(),
+            providers,
+            McpManager::new(),
+        );
+        let mut sub = engine.bus().subscribe();
+
+        let session = engine
+            .create_session(&SessionCreateInput {
+                model: Some(ModelRef {
+                    provider_id: "local".into(),
+                    id: "codex/gpt-5.4".into(),
+                    variant: None,
+                }),
+                ..SessionCreateInput::default()
+            })
+            .await
+            .unwrap();
+
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "hello".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        emitted_sid.notified().await;
+
+        // Wait briefly for the engine loop to process the NativeSessionId chunk while still mid-stream.
+        let mut persisted_mid_stream = false;
+        for _ in 0..40 {
+            if let Ok(Some(live)) = db.get_session(&session.id)
+                && live
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("nativeSessionID"))
+                    .and_then(Value::as_str)
+                    == Some("codex-midstream-99")
+            {
+                persisted_mid_stream = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            persisted_mid_stream,
+            "nativeSessionID must be persisted immediately mid-stream before step completion"
+        );
+
+        let live_meta = db
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(live_meta["nativeSessionSource"], json!("codex"));
+        let (owned_ids, _) = db.list_owned_external_child_refs().unwrap();
+        assert!(
+            owned_ids.contains(&dup_id),
+            "mid-stream external sync must already see the native CLI session as owned"
+        );
+        assert!(
+            db.get_session(&dup_id).unwrap().is_none(),
+            "race-created duplicate ses_ext_* row must be pruned immediately"
+        );
+
+        allow_finish.notify_one();
+        engine.wait(&session.id).await.unwrap();
+
+        let mut saw_deleted_event = false;
+        while let Ok(ev) = sub.try_recv() {
+            if ev.event_type == event_types::SESSION_DELETED
+                && ev.data.get("sessionID").and_then(Value::as_str) == Some(dup_id.as_str())
+            {
+                saw_deleted_event = true;
+            }
+        }
+        assert!(
+            saw_deleted_event,
+            "pruning a race duplicate must emit session.deleted on the event bus"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_engine_model_switch_detaches_old_native_id_and_reasoning_closes_before_text() {
+        struct SequenceProvider {
+            seen_native_ids: std::sync::Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for SequenceProvider {
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                tx: mpsc::Sender<ProviderResult<StreamChunk>>,
+                _cancel: CancellationToken,
+            ) -> ProviderResult<()> {
+                self.seen_native_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.native_session_id.clone());
+                if request.model.id.starts_with("claude/") {
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeSessionId("claude-sid-1".into())))
+                        .await;
+                } else if request.model.id.starts_with("codex/") {
+                    let _ = tx
+                        .send(Ok(StreamChunk::NativeSessionId("codex-sid-2".into())))
+                        .await;
+                }
+                let _ = tx
+                    .send(Ok(StreamChunk::ReasoningDelta("step thinking".into())))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::TextDelta("step answer".into())))
+                    .await;
+                let _ = tx
+                    .send(Ok(StreamChunk::Finish {
+                        reason: "stop".into(),
+                    }))
+                    .await;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db = PiguDb::open(&OpenOptions::fresh(dir.path().join("pigu.db"))).unwrap();
+
+        let providers = ProviderRegistry::empty();
+        let seq_provider = Arc::new(SequenceProvider {
+            seen_native_ids: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut local_models = BTreeMap::new();
+        for mid in ["claude/sonnet", "codex/gpt-5.4"] {
+            local_models.insert(
+                mid.into(),
+                ModelInfo {
+                    id: mid.into(),
+                    provider_id: "local".into(),
+                    name: mid.into(),
+                    protocol: None,
+                    model_type: "chat".into(),
+                    limit: ModelLimit::default(),
+                    cost: ModelCost::default(),
+                    capabilities: ModelCapabilities::default(),
+                    variants: Vec::new(),
+                    status: "active".into(),
+                    base_url: None,
+                    modality: None,
+                },
+            );
+        }
+        providers.register_override(
+            ProviderInfo {
+                id: "local".into(),
+                name: "Local".into(),
+                source: "local".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models: local_models,
+            },
+            seq_provider.clone(),
+        );
+        let mut cloud_models = BTreeMap::new();
+        cloud_models.insert(
+            "gpt-5".into(),
+            ModelInfo {
+                id: "gpt-5".into(),
+                provider_id: "openai".into(),
+                name: "GPT-5".into(),
+                protocol: None,
+                model_type: "chat".into(),
+                limit: ModelLimit::default(),
+                cost: ModelCost::default(),
+                capabilities: ModelCapabilities::default(),
+                variants: Vec::new(),
+                status: "active".into(),
+                base_url: None,
+                modality: None,
+            },
+        );
+        providers.register_override(
+            ProviderInfo {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                source: "api".into(),
+                env: Vec::new(),
+                base_url: None,
+                available: true,
+                binary_path: None,
+                models: cloud_models,
+            },
+            seq_provider.clone(),
+        );
+
+        let engine = SessionEngine::new(
+            SessionEngineConfig {
+                default_directory: workspace.clone(),
+                home_dir: dir.path().join("home"),
+                config_dir: dir.path().join("config"),
+                memory_data_dir: dir.path().join("data"),
+                auto_approve_permissions: true,
+                ..SessionEngineConfig::default()
+            },
+            db.clone(),
+            providers,
+            McpManager::new(),
+        );
+        let mut sub = engine.bus().subscribe();
+
+        let session = engine
+            .create_session(&SessionCreateInput {
+                model: Some(ModelRef {
+                    provider_id: "local".into(),
+                    id: "claude/sonnet".into(),
+                    variant: None,
+                }),
+                ..SessionCreateInput::default()
+            })
+            .await
+            .unwrap();
+
+        // Turn 1: Claude creates `claude-sid-1`.
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "turn 1".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        // Verify reasoning closed BEFORE text started on SSE bus.
+        let mut order = Vec::new();
+        while let Ok(ev) = sub.try_recv() {
+            if matches!(
+                ev.event_type.as_str(),
+                event_types::SESSION_REASONING_STARTED
+                    | event_types::SESSION_REASONING_ENDED
+                    | event_types::SESSION_TEXT_STARTED
+                    | event_types::SESSION_TEXT_ENDED
+            ) {
+                order.push(ev.event_type);
+            }
+        }
+        assert_eq!(
+            order,
+            vec![
+                event_types::SESSION_REASONING_STARTED,
+                event_types::SESSION_REASONING_ENDED,
+                event_types::SESSION_TEXT_STARTED,
+                event_types::SESSION_TEXT_ENDED,
+            ]
+        );
+
+        // Turn 2: Switch to Codex -> must NOT receive Claude's `claude-sid-1`!
+        engine
+            .switch_model(
+                &session.id,
+                &ModelRef {
+                    provider_id: "local".into(),
+                    id: "codex/gpt-5.4".into(),
+                    variant: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "turn 2".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        // Turn 3: Switch to Cloud -> must detach `codex-sid-2`.
+        engine
+            .switch_model(
+                &session.id,
+                &ModelRef {
+                    provider_id: "openai".into(),
+                    id: "gpt-5".into(),
+                    variant: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "turn 3".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        // Turn 4: Switch back to Codex -> must receive None (not stale pre-cloud `codex-sid-2`)!
+        engine
+            .switch_model(
+                &session.id,
+                &ModelRef {
+                    provider_id: "local".into(),
+                    id: "codex/gpt-5.4".into(),
+                    variant: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .prompt(
+                &session.id,
+                SessionPromptInput {
+                    text: "turn 4".into(),
+                    ..SessionPromptInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.wait(&session.id).await.unwrap();
+
+        let seen = seq_provider.seen_native_ids.lock().unwrap().clone();
+        assert_eq!(seen, vec![None, None, None, None]);
+
+        // Both retired Claude and Codex upstream threads must remain owned by the session!
+        let (owned_ids, _) = db.list_owned_external_child_refs().unwrap();
+        for (src, sid) in [
+            (ExternalSourceApp::Claude, "claude-sid-1"),
+            (ExternalSourceApp::Codex, "codex-sid-2"),
+        ] {
+            let expected = owned_external_ids_for_native_session(&session.id, None, Some(src), sid);
+            assert!(expected.iter().all(|id| owned_ids.contains(id)));
+        }
+
+        // Verify fork emits `session.forked` (NOT `session.created`) and archived filter isolates archived rows.
+        while sub.try_recv().is_ok() {}
+        let forked = engine.fork_session(&session.id, None).await.unwrap();
+        let mut saw_forked = false;
+        let mut saw_created = false;
+        while let Ok(ev) = sub.try_recv() {
+            if ev.event_type == event_types::SESSION_FORKED
+                && ev.data["sessionID"] == json!(forked.id)
+            {
+                saw_forked = true;
+            }
+            if ev.event_type == event_types::SESSION_CREATED
+                && ev.data["sessionID"] == json!(forked.id)
+            {
+                saw_created = true;
+            }
+        }
+        assert!(saw_forked && !saw_created);
+
+        engine
+            .update_session(
+                &forked.id,
+                &SessionUpdateInput {
+                    archived: Some(true),
+                    ..SessionUpdateInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (archived_only, _) = engine
+            .list_sessions(&SessionListFilter {
+                archived: Some(true),
+                limit: 50,
+                ..SessionListFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(archived_only.len(), 1);
+        assert_eq!(archived_only[0].id, forked.id);
+
+        // Verify latest-user reasoningEffort does not bleed from Turn 1 into Turn 2.
+        let msgs = vec![
+            SessionMessage::User {
+                id: "m1".into(),
+                session_id: session.id.clone(),
+                text: "first".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: Some(json!({ "reasoningEffort": "high" })),
+                time: CreatedTime { created: 1 },
+            },
+            SessionMessage::User {
+                id: "m2".into(),
+                session_id: session.id.clone(),
+                text: "second".into(),
+                files: Vec::new(),
+                agents: None,
+                skills: None,
+                metadata: None,
+                time: CreatedTime { created: 2 },
+            },
+        ];
+        assert_eq!(extract_latest_user_reasoning_effort(&msgs), None);
+    }
+
+    #[tokio::test]
+    async fn direct_shell_executes_without_permission_hang_when_auto_approve_disabled() {
+        let dir = TempDir::new().unwrap();
+        let engine = make_engine(&dir, "simple", false);
+        let session = engine
+            .create_session(&SessionCreateInput::default())
+            .await
+            .unwrap();
+
+        let ok_msg = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            engine.run_direct_shell(&session.id, None, "echo DIRECT_OK".into()),
+        )
+        .await
+        .expect("direct !shell must not hang waiting for tool permission approval")
+        .unwrap();
+        let fail_msg = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            engine.run_direct_shell(&session.id, None, "echo DIRECT_FAIL && exit 2".into()),
+        )
+        .await
+        .expect("failing direct !shell must not hang waiting for tool permission approval")
+        .unwrap();
+
+        let ok_json = serde_json::to_value(&ok_msg).unwrap();
+        assert_eq!(ok_json["type"], "shell");
+        assert_eq!(ok_json["status"], "exited");
+        assert_eq!(ok_json["exit"], 0);
+        assert!(
+            ok_json["output"]["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("DIRECT_OK"))
+        );
+
+        let fail_json = serde_json::to_value(&fail_msg).unwrap();
+        assert_eq!(fail_json["type"], "shell");
+        assert_eq!(fail_json["status"], "exited");
+        assert_eq!(fail_json["exit"], 2);
+        assert!(
+            fail_json["output"]["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("DIRECT_FAIL"))
+        );
     }
 }

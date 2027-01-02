@@ -2,7 +2,7 @@
 //! `Internet Settings`, and standard proxy environment variables) for pure-Rust LLM clients
 //! and native CLI subprocesses launched from desktop GUI environments.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -14,10 +14,50 @@ struct CachedProxy {
 }
 
 static OS_PROXY_CACHE: OnceLock<Mutex<Option<CachedProxy>>> = OnceLock::new();
+static APP_HTTP_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 
-/// Returns `true` when any standard HTTP/HTTPS/ALL proxy environment variable is explicitly set.
+/// Clears the cached OS system proxy lookup so subsequent requests re-query immediately.
+pub fn invalidate_os_proxy_cache() {
+    if let Some(cell) = OS_PROXY_CACHE.get()
+        && let Ok(mut guard) = cell.lock()
+    {
+        *guard = None;
+    }
+}
+
+/// Sets or clears an in-process application-level HTTP proxy override (e.g. configured by a
+/// desktop proxy plugin). Takes effect immediately on subsequent LLM requests without restarting.
+pub fn set_app_http_proxy(proxy_url: Option<String>) {
+    let normalized = proxy_url.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    });
+    let lock = APP_HTTP_PROXY.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = normalized;
+    }
+    invalidate_os_proxy_cache();
+}
+
+/// Returns the currently configured in-process application HTTP proxy override, if any.
+#[must_use]
+pub fn app_http_proxy() -> Option<String> {
+    APP_HTTP_PROXY
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|guard| guard.clone())
+}
+
+/// Returns `true` when any standard HTTP/HTTPS/ALL proxy environment variable or app proxy is set.
 #[must_use]
 pub fn has_explicit_proxy_env() -> bool {
+    if app_http_proxy().is_some() {
+        return true;
+    }
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -41,6 +81,9 @@ pub fn has_explicit_proxy_env() -> bool {
 /// toggling Clash / Surge / `V2Ray` / corporate proxies takes effect automatically without restarts.
 #[must_use]
 pub fn detect_system_http_proxy() -> Option<String> {
+    if let Some(app_proxy) = app_http_proxy() {
+        return Some(app_proxy);
+    }
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -260,6 +303,24 @@ pub fn build_direct_llm_client() -> reqwest::Client {
         .tcp_keepalive(Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Builds an LLM-tuned `reqwest::Client` pinned to an explicit proxy URL (`http://`, `https://`, or `socks5://`).
+pub fn build_explicit_proxy_llm_client(proxy_url: &str) -> Result<reqwest::Client, String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return Ok(build_proxy_aware_llm_client());
+    }
+    let proxy = reqwest::Proxy::all(trimmed)
+        .map_err(|err| format!("invalid proxy URL `{trimmed}`: {err}"))?;
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .map_err(|err| format!("failed to construct proxied HTTP client: {err}"))
 }
 
 #[cfg(test)]

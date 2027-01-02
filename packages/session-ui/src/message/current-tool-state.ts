@@ -1,5 +1,34 @@
 import type { SessionMessageAssistant, SessionMessageAssistantTool } from "@opencode/client/promise"
 import { Option, Schema } from "effect"
+import { localImagePath, mediaImageUri } from "../components/markdown-image"
+
+export type ToolOutputImage = {
+  readonly src: string
+  readonly mime: string
+  readonly name?: string
+  readonly kind: "url" | "media" | "local"
+}
+
+export type ToolOutputHtml = {
+  readonly html: string
+  readonly title?: string
+  readonly format: "html" | "svg"
+}
+
+export function isRenderHtmlToolName(name: string) {
+  const normalized = name.trim().toLowerCase()
+
+  return normalized === "render_html" || normalized.endsWith("__render_html") || normalized.endsWith(":render_html")
+}
+
+export function isInlineVisualTool(tool: SessionMessageAssistantTool) {
+  if (isRenderHtmlToolName(tool.name)) return true
+
+  return (
+    tool.state.status === "completed" &&
+    (currentToolImages(tool).length > 0 || currentToolHtmlOutputs(tool).length > 0)
+  )
+}
 
 const decodeInput = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))
 const decodeJsonUnknown = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
@@ -176,6 +205,101 @@ export function currentToolOutput(tool: SessionMessageAssistantTool) {
   return text || undefined
 }
 
+function decodeDataUriText(uri: string) {
+  const comma = uri.indexOf(",")
+
+  if (comma === -1) return undefined
+  const header = uri.slice(0, comma).toLowerCase()
+  const payload = uri.slice(comma + 1)
+
+  if (header.includes(";base64")) {
+    try {
+      const binary = atob(payload)
+      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0))
+
+      return new TextDecoder().decode(bytes)
+    } catch {
+      return undefined
+    }
+  }
+
+  try {
+    return decodeURIComponent(payload)
+  } catch {
+    return payload
+  }
+}
+
+function rawToolContentItems(tool: SessionMessageAssistantTool): readonly Record<string, unknown>[] {
+  if (!("content" in tool.state) || !Array.isArray(tool.state.content)) return []
+  const items: readonly unknown[] = tool.state.content
+
+  return items.filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+}
+
+export function currentToolImages(tool: SessionMessageAssistantTool): ToolOutputImage[] {
+  const items = rawToolContentItems(tool)
+
+  return items.flatMap((item): ToolOutputImage[] => {
+    const type = item.type
+
+    if (type === "image" && typeof item.data === "string" && item.data.trim()) {
+      const mime =
+        typeof item.mime === "string" && item.mime.trim()
+          ? item.mime.trim()
+          : typeof item.mimeType === "string" && item.mimeType.trim()
+            ? item.mimeType.trim()
+            : "image/png"
+      const data = item.data.trim()
+      const src = data.startsWith("data:") ? data : `data:${mime};base64,${data}`
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : undefined
+
+      return [{ src, mime, name, kind: "url" }]
+    }
+
+    if (type === "file" && typeof item.uri === "string" && typeof item.mime === "string") {
+      const mime = item.mime.trim().toLowerCase()
+
+      if (!mime.startsWith("image/") || mime === "image/svg+xml") return []
+      const uri = item.uri.trim()
+
+      if (!uri) return []
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : undefined
+      const media = mediaImageUri(uri)
+
+      if (media) return [{ src: media, mime, name, kind: "media" }]
+
+      if (/^(?:data:|blob:|https?:\/\/)/i.test(uri)) return [{ src: uri, mime, name, kind: "url" }]
+      const local = localImagePath(uri)
+
+      if (local) return [{ src: local, mime, name, kind: "local" }]
+    }
+
+    return []
+  })
+}
+
+export function currentToolHtmlOutputs(tool: SessionMessageAssistantTool): ToolOutputHtml[] {
+  const items = rawToolContentItems(tool)
+
+  return items.flatMap((item): ToolOutputHtml[] => {
+    if (item.type !== "file" || typeof item.uri !== "string" || typeof item.mime !== "string") return []
+    const mime = item.mime.trim().toLowerCase()
+    const isHtml = mime === "text/html" || mime === "text/html+mcp"
+    const isSvg = mime === "image/svg+xml"
+
+    if (!isHtml && !isSvg) return []
+
+    if (!item.uri.trim().toLowerCase().startsWith("data:")) return []
+    const html = decodeDataUriText(item.uri.trim())?.trim()
+
+    if (!html) return []
+    const title = typeof item.name === "string" && item.name.trim() ? item.name.trim() : undefined
+
+    return [{ html, title, format: isSvg ? "svg" : "html" }]
+  })
+}
+
 export function currentToolError(tool: SessionMessageAssistantTool) {
   if (tool.state.status !== "error") return undefined
 
@@ -267,6 +391,8 @@ export function currentContentDefaultOpen(
 
   // Errored tools render the error card, which starts collapsed.
   if (content.state.status === "error") return false
+
+  if (isInlineVisualTool(content)) return true
 
   if (content.name === "shell" || content.name === "execute") return shellExpanded
 

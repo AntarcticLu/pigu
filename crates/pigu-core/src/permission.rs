@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use globset::Glob;
-use pigu_db::PiguDb;
 use pigu_schema::event::event_types;
 use pigu_schema::permission::{
     PermissionCreateInput, PermissionDecision, PermissionReplyDecision, PermissionRequest,
@@ -21,6 +20,7 @@ use uuid::Uuid;
 use crate::agent::AgentRegistry;
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
+use crate::store::SessionStore;
 
 struct PendingApproval {
     request: PermissionRequest,
@@ -33,7 +33,7 @@ struct PendingApproval {
 /// exposing REST inspection/reply methods for `pigu-server`.
 #[derive(Clone)]
 pub struct PermissionBroker {
-    db: PiguDb,
+    store: Arc<dyn SessionStore>,
     bus: EventBus,
     agents: AgentRegistry,
     auto_approve: bool,
@@ -41,11 +41,16 @@ pub struct PermissionBroker {
 }
 
 impl PermissionBroker {
-    /// Creates a new permission broker backed by `db` and `bus`.
+    /// Creates a new permission broker backed by `store` and `bus`.
     #[must_use]
-    pub fn new(db: PiguDb, bus: EventBus, agents: AgentRegistry, auto_approve: bool) -> Self {
+    pub fn new(
+        store: Arc<dyn SessionStore>,
+        bus: EventBus,
+        agents: AgentRegistry,
+        auto_approve: bool,
+    ) -> Self {
         Self {
-            db,
+            store,
             bus,
             agents,
             auto_approve,
@@ -82,8 +87,9 @@ impl PermissionBroker {
         input: PermissionCreateInput,
     ) -> CoreResult<PermissionRequest> {
         let session = self
-            .db
-            .get_session(session_id)?
+            .store
+            .get_session(session_id)
+            .await?
             .ok_or_else(|| CoreError::SessionNotFound(session_id.to_owned()))?;
         let id = input
             .id
@@ -150,11 +156,10 @@ impl PermissionBroker {
                 &entry.request.save
             };
             for pattern in patterns {
-                let _ = self.db.upsert_saved_permission(
-                    &entry.project_id,
-                    &entry.request.action,
-                    pattern,
-                );
+                let _ = self
+                    .store
+                    .upsert_saved_permission(&entry.project_id, &entry.request.action, pattern)
+                    .await;
             }
         }
 
@@ -176,23 +181,34 @@ impl PermissionBroker {
 
         // Auto-resolve newly permitted sibling asks after `"always"`, or cancel sibling asks on bare `"reject"`.
         if decision == PermissionReplyDecision::Always {
-            let auto_approved = {
-                let mut guard = self.pending.lock().await;
-                let matching_ids: Vec<String> = guard
+            let candidates: Vec<(String, PermissionCheckRequest)> = {
+                let guard = self.pending.lock().await;
+                guard
                     .iter()
-                    .filter(|(_, p)| {
-                        p.request.session_id == session_id
-                            && self.evaluate_policy(&PermissionCheckRequest {
+                    .filter(|(_, p)| p.request.session_id == session_id)
+                    .map(|(id, p)| {
+                        (
+                            id.clone(),
+                            PermissionCheckRequest {
                                 session_id: p.request.session_id.clone(),
                                 project_id: p.project_id.clone(),
                                 action: p.request.action.clone(),
                                 resources: p.request.resources.clone(),
                                 save_patterns: p.request.save.clone(),
                                 metadata: p.request.metadata.clone(),
-                            }) == PermissionDecision::Allow
+                            },
+                        )
                     })
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                    .collect()
+            };
+            let mut matching_ids = Vec::new();
+            for (id, check_req) in candidates {
+                if self.evaluate_policy(&check_req).await == PermissionDecision::Allow {
+                    matching_ids.push(id);
+                }
+            }
+            let auto_approved = {
+                let mut guard = self.pending.lock().await;
                 matching_ids
                     .into_iter()
                     .filter_map(|id| guard.remove(&id))
@@ -283,12 +299,17 @@ impl PermissionBroker {
     /// Explicit `Deny` rules from the active agent (e.g. `plan` / `explore` read-only modes) or
     /// session rules ALWAYS take precedence over saved project `always` rules so saved approvals
     /// can never bypass read-only or restricted modes.
-    fn evaluate_policy(&self, request: &PermissionCheckRequest) -> PermissionDecision {
+    async fn evaluate_policy(&self, request: &PermissionCheckRequest) -> PermissionDecision {
         if self.auto_approve {
             return PermissionDecision::Allow;
         }
 
-        let session = self.db.get_session(&request.session_id).ok().flatten();
+        let session = self
+            .store
+            .get_session(&request.session_id)
+            .await
+            .ok()
+            .flatten();
         let agent = session
             .as_ref()
             .and_then(|s| s.agent.as_deref())
@@ -299,8 +320,9 @@ impl PermissionBroker {
             .and_then(|s| s.permissions.as_deref())
             .unwrap_or(&[]);
         let saved = self
-            .db
+            .store
             .list_saved_permissions(&request.project_id)
+            .await
             .unwrap_or_default();
 
         let resources: Vec<&str> = if request.resources.is_empty() {
@@ -366,7 +388,7 @@ fn default_decision_for_action(action: &str, resource: &str) -> PermissionDecisi
                 PermissionDecision::Allow
             }
         }
-        "glob" | "grep" | "webfetch" | "skill" | "question" | "vscode" => PermissionDecision::Allow,
+        "glob" | "grep" | "webfetch" | "skill" | "question" => PermissionDecision::Allow,
         _ => PermissionDecision::Ask,
     }
 }
@@ -390,7 +412,7 @@ impl PermissionChecker for PermissionBroker {
         request: PermissionCheckRequest,
         cancel: CancellationToken,
     ) -> ToolResult<()> {
-        match self.evaluate_policy(&request) {
+        match self.evaluate_policy(&request).await {
             PermissionDecision::Allow => return Ok(()),
             PermissionDecision::Deny => {
                 return Err(ToolError::PermissionDenied(format!(
@@ -402,7 +424,12 @@ impl PermissionChecker for PermissionBroker {
         }
 
         let req_id = format!("perm_{}", Uuid::new_v4().simple());
-        let session = self.db.get_session(&request.session_id).ok().flatten();
+        let session = self
+            .store
+            .get_session(&request.session_id)
+            .await
+            .ok()
+            .flatten();
         let directory = session.as_ref().map(|s| s.location.directory.clone());
         let agent = session.and_then(|s| s.agent);
 
@@ -440,8 +467,22 @@ impl PermissionChecker for PermissionBroker {
 
         let reply = tokio::select! {
             () = cancel.cancelled() => {
-                let mut guard = self.pending.lock().await;
-                guard.remove(&req_id);
+                {
+                    let mut guard = self.pending.lock().await;
+                    guard.remove(&req_id);
+                }
+                self.bus.publish(
+                    event_types::PERMISSION_REPLIED,
+                    directory.as_deref(),
+                    json!({
+                        "id": req_id,
+                        "requestID": req_id,
+                        "sessionID": request.session_id,
+                        "reply": "reject",
+                        "decision": "reject",
+                        "message": "cancelled",
+                    }),
+                );
                 return Err(ToolError::Cancelled);
             }
             res = rx => res.map_err(|_| ToolError::PermissionDenied("permission channel closed".to_owned()))?,

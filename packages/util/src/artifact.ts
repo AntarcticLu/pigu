@@ -8,6 +8,7 @@ export type ArtifactKind =
   | "html"
   | "markdown"
   | "mermaid"
+  | "notebook"
   | "table"
   | "font"
   | "document"
@@ -57,6 +58,7 @@ const mimes = new Map([
   ["mdx", "text/markdown"],
   ["mmd", "text/vnd.mermaid"],
   ["mermaid", "text/vnd.mermaid"],
+  ["ipynb", "application/x-ipynb+json"],
   ["csv", "text/csv"],
   ["tsv", "text/tab-separated-values"],
   ["ttf", "font/ttf"],
@@ -87,6 +89,7 @@ export function artifactKind(path: string): ArtifactKind {
   if (mime === "text/html") return "html"
   if (mime === "text/markdown") return "markdown"
   if (mime === "text/vnd.mermaid") return "mermaid"
+  if (mime === "application/x-ipynb+json") return "notebook"
   if (mime === "text/csv" || mime === "text/tab-separated-values") return "table"
   if (mime.startsWith("image/")) return "image"
   if (mime.startsWith("audio/")) return "audio"

@@ -418,6 +418,70 @@ describe("createTimelineProjection", () => {
       "assistant-2",
     ])
   })
+
+  test("keeps render_html and media-returning tools as standalone inline rows even in compact preset", () => {
+    const messages: SessionMessageInfo[] = [
+      {
+        type: "user",
+        id: "user-visuals",
+        text: "Show charts",
+        time: { created: 1 },
+      },
+      {
+        type: "assistant",
+        id: "assistant-visuals",
+        agent: "pigu",
+        model: { id: "model", providerID: "provider" },
+        content: [
+          {
+            type: "tool",
+            id: "tool_render_1",
+            name: "render_html",
+            state: {
+              status: "completed",
+              input: { title: "Chart", html: "<div>ok</div>" },
+              content: [{ type: "text", text: "Rendered" }],
+              metadata: { html: "<div>ok</div>", title: "Chart" },
+            },
+            time: { created: 2, completed: 3 },
+          },
+          {
+            type: "tool",
+            id: "tool_mcp_img",
+            name: "mcp_screenshot",
+            state: {
+              status: "completed",
+              input: {},
+              content: [
+                { type: "file", mime: "image/png", uri: `media:${"a".repeat(64)}`, name: "shot.png" },
+              ],
+              metadata: {},
+            },
+            time: { created: 3, completed: 4 },
+          },
+        ],
+        time: { created: 2, completed: 4 },
+      },
+    ]
+
+    const result = createTimelineProjection({
+      sessionMessages: messages,
+      status: { type: "idle" },
+      reasoningMode: "compact",
+      timelineDetail: {
+        shell: { placement: "grouped", details: "collapsed" },
+        edit: { placement: "grouped", details: "collapsed" },
+        thinking: { placement: "grouped", details: "collapsed" },
+        subagents: { placement: "separate" },
+        notices: { placement: "grouped" },
+        tools: { placement: "grouped" },
+        commentary: { placement: "separate" },
+      },
+    })
+
+    const partRows = result.rows.filter((row) => row._tag === "AssistantPart")
+    expect(partRows.map((row) => row.group.type)).toEqual(["part", "part"])
+  })
 })
 
 describe("reasoningHeading", () => {

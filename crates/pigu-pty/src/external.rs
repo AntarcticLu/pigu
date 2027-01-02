@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pigu_schema::session::{
@@ -27,6 +28,92 @@ const MAX_ZSTD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STORED_ENTRIES: usize = 400;
 const MAX_TOOL_OUTPUT_CHARS: usize = 8_000;
 const REVIVAL_GRACE_MS: i64 = 5_000;
+const MAX_TRANSCRIPT_CACHE_ENTRIES: usize = 2_048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptCacheKey {
+    size: u64,
+    mtime_ms: i64,
+    extra_mtime_ms: i64,
+}
+
+type TranscriptCacheMap = HashMap<PathBuf, (TranscriptCacheKey, Option<ExternalSessionSummary>)>;
+
+static TRANSCRIPT_PARSE_CACHE: OnceLock<Mutex<TranscriptCacheMap>> = OnceLock::new();
+
+/// Snapshot of deleted external session and project tombstones loaded once per sync pass.
+#[derive(Debug, Default, Clone)]
+pub struct ExternalTombstones {
+    deleted_sessions: HashMap<String, i64>,
+    deleted_projects: HashSet<String>,
+}
+
+impl ExternalTombstones {
+    /// Loads current deleted external session and project tombstones from disk once.
+    #[must_use]
+    pub fn load(home_dir: &Path) -> Self {
+        Self {
+            deleted_sessions: load_deleted_sessions_map(home_dir),
+            deleted_projects: load_deleted_project_dirs(home_dir),
+        }
+    }
+
+    /// Checks whether the given session or project directory is currently tombstoned.
+    #[must_use]
+    pub fn is_tombstoned(&self, session_id: &str, directory: &str, updated_at: i64) -> bool {
+        if !directory.trim().is_empty()
+            && self
+                .deleted_projects
+                .contains(&normalize_dir_key(directory))
+        {
+            return true;
+        }
+        self.deleted_sessions
+            .get(session_id)
+            .is_some_and(|&deleted_at| updated_at <= deleted_at.saturating_add(REVIVAL_GRACE_MS))
+    }
+}
+
+fn cached_parse_summary(
+    ctx: &ScanContext<'_>,
+    path: &Path,
+    extra_mtime_ms: i64,
+    parse: impl FnOnce() -> Option<ExternalSessionSummary>,
+) -> Option<ExternalSessionSummary> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return parse();
+    };
+    let key = TranscriptCacheKey {
+        size: meta.len(),
+        mtime_ms: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        extra_mtime_ms,
+    };
+    let cache = TRANSCRIPT_PARSE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cached_summary)) = guard.get(path)
+        && *cached_key == key
+    {
+        return cached_summary
+            .as_ref()
+            .filter(|s| {
+                !ctx.is_session_blocked(&s.id, s.updated_at) && !ctx.is_project_deleted(&s.cwd)
+            })
+            .cloned();
+    }
+
+    let parsed = parse();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_TRANSCRIPT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (key, parsed.clone()));
+    }
+    parsed
+}
 
 /// Computes the exact deterministic external session ID (`ses_ext_<source>_<sha1>`).
 #[must_use]
@@ -52,6 +139,48 @@ pub fn mark_external_session_deleted(home_dir: &Path, session_id: &str) {
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = std::fs::write(path, json);
     }
+}
+
+/// Records a deleted project directory tombstone so future external scans do not resurrect
+/// external CLI sessions belonging to a deleted project.
+pub fn mark_external_project_deleted(home_dir: &Path, project_dir: &str) {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut set = load_deleted_project_dirs(home_dir);
+    set.insert(normalize_dir_key(trimmed));
+    let mut entries: Vec<String> = set.into_iter().collect();
+    entries.sort();
+    let path = home_dir
+        .join(".config")
+        .join("pigu")
+        .join("deleted-external-projects.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&entries) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Checks live tombstone files for whether an external session or project directory was deleted
+/// since the scan began (prevents in-flight sync races from resurrecting deleted sessions).
+#[must_use]
+pub fn is_external_session_tombstoned(
+    home_dir: &Path,
+    session_id: &str,
+    directory: &str,
+    updated_at: i64,
+) -> bool {
+    let deleted_projects = load_deleted_project_dirs(home_dir);
+    if !directory.trim().is_empty() && deleted_projects.contains(&normalize_dir_key(directory)) {
+        return true;
+    }
+    let deleted_sessions = load_deleted_sessions_map(home_dir);
+    deleted_sessions
+        .get(session_id)
+        .is_some_and(|&deleted_at| updated_at <= deleted_at + REVIVAL_GRACE_MS)
 }
 
 /// Scans native CLI transcript directories under `home_dir` and returns discovered session summaries.
@@ -483,15 +612,22 @@ fn discover_antigravity(
         if seen_ids.contains(&session_id) {
             continue;
         }
-        if let Some(item) = parse_single_agy_session(
+        if let Some(item) = cached_parse_summary(
             ctx,
-            &conv_id,
-            &session_id,
             &transcript,
-            compact_fallback.as_deref(),
-            summaries.get(&conv_id),
-            None,
-            None,
+            summaries.get(&conv_id).map_or(0, |s| s.updated_at),
+            || {
+                parse_single_agy_session(
+                    ctx,
+                    &conv_id,
+                    &session_id,
+                    &transcript,
+                    compact_fallback.as_deref(),
+                    summaries.get(&conv_id),
+                    None,
+                    None,
+                )
+            },
         ) {
             seen_ids.insert(session_id);
             out.push(item);
@@ -1200,19 +1336,23 @@ fn discover_codex(
                 .unwrap_or_default()
         });
 
-        if let Some(summary) = parse_codex_rollout(
-            ctx,
-            &rollout_path,
-            &row.id,
-            &session_id,
-            &titles_by_id,
-            row.cwd.as_deref(),
-            explicit_title,
-            row.first_user_message.as_deref(),
-            created_ms,
-            updated_ms,
-            row.model.as_deref(),
-        ) {
+        if let Some(summary) =
+            cached_parse_summary(ctx, &rollout_path, updated_ms.unwrap_or(0), || {
+                parse_codex_rollout(
+                    ctx,
+                    &rollout_path,
+                    &row.id,
+                    &session_id,
+                    &titles_by_id,
+                    row.cwd.as_deref(),
+                    explicit_title,
+                    row.first_user_message.as_deref(),
+                    created_ms,
+                    updated_ms,
+                    row.model.as_deref(),
+                )
+            })
+        {
             seen_ids.insert(session_id);
             out.push(summary);
         }
@@ -1235,19 +1375,21 @@ fn discover_codex(
         if seen_ids.contains(&session_id) {
             continue;
         }
-        if let Some(summary) = parse_codex_rollout(
-            ctx,
-            &file_path,
-            &external_id,
-            &session_id,
-            &titles_by_id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ) {
+        if let Some(summary) = cached_parse_summary(ctx, &file_path, 0, || {
+            parse_codex_rollout(
+                ctx,
+                &file_path,
+                &external_id,
+                &session_id,
+                &titles_by_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }) {
             seen_ids.insert(session_id);
             out.push(summary);
         }
@@ -2011,9 +2153,9 @@ fn discover_claude(
             if seen_ids.contains(&session_id) {
                 continue;
             }
-            if let Some(summary) =
+            if let Some(summary) = cached_parse_summary(ctx, &file_path, 0, || {
                 parse_single_claude_file(ctx, &file_path, stem, &session_id, None, None)
-            {
+            }) {
                 seen_ids.insert(session_id);
                 out.push(summary);
             }

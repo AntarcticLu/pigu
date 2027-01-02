@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS session_v2 (
     time_suspended INTEGER,
     resume_attempts INTEGER DEFAULT 0 NOT NULL,
     time_busy INTEGER,
+    namespace TEXT,
     CONSTRAINT fk_session_v2_project_id FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS session_v2_project_idx ON session_v2 (project_id);
@@ -214,5 +215,27 @@ pub fn init_schema(conn: &Connection) -> DbResult<()> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_session_v2_namespace_column(conn)?;
+    Ok(())
+}
+
+/// Idempotently adds `session_v2.namespace` and its index to existing databases created prior to v1.3.
+fn ensure_session_v2_namespace_column(conn: &Connection) -> DbResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(session_v2)")?;
+    let mut has_namespace = false;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows {
+        if col?.eq_ignore_ascii_case("namespace") {
+            has_namespace = true;
+            break;
+        }
+    }
+    if !has_namespace {
+        conn.execute("ALTER TABLE session_v2 ADD COLUMN namespace TEXT", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS session_v2_namespace_idx ON session_v2 (namespace)",
+        [],
+    )?;
     Ok(())
 }

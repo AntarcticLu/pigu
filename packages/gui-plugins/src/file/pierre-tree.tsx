@@ -1,12 +1,16 @@
 import "@pierre/trees/web-components"
 import { FileTree, type FileTreeDirectoryHandle, type FileTreeItemHandle } from "@pierre/trees"
 import { getIcon } from "@opencode/ui/icons/catalog"
-import { createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { Icon } from "@opencode/ui/icon"
+import { Menu } from "@opencode/ui/menu"
+import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import type { ChangeKind } from "@opencode/plugin/gui/review"
 import { createKeyed, usePlugin, type FileNode, type MountedSession, type SessionScreen } from "@opencode/plugin/gui"
+import { useShared } from "./context"
 import { startFileDrag } from "./drag"
-import { OpenInAppContextMenuV2, useOpenInApp } from "./open-in-app"
-import { resolveOpenInAppPath } from "./path"
+import { confirmAndDeleteEntry, openNewFileDialog, openNewFolderDialog, openRenameDialog } from "./fs-dialogs"
+import { OpenInAppContextMenuV2, OpenInAppMenuItemsV2, useOpenInApp } from "./open-in-app"
+import { fileTabPath, isFileTab, resolveOpenInAppPath } from "./path"
 import {
   buildAllowedTreeInput,
   buildGitStatusMap,
@@ -151,6 +155,12 @@ function findFileButtonPath(event: Event) {
   return button?.dataset.itemType === "file" ? button.dataset.itemPath : undefined
 }
 
+type TreeContextTarget = {
+  readonly path: string
+  readonly type: "file" | "directory"
+  readonly openPath: string
+}
+
 export default function PierreFileTree(props: {
   session: MountedSession
   screen: SessionScreen
@@ -163,6 +173,7 @@ export default function PierreFileTree(props: {
   onFileDoubleClick?: (file: FileNode) => void
 }) {
   const ctx = usePlugin()
+  const shared = useShared()
   const file = props.screen.file
   const openIn = ctx.desktop ? useOpenInApp({ session: props.session, path: () => file.root }) : undefined
   const live = () => props.allowed === undefined
@@ -521,63 +532,278 @@ export default function PierreFileTree(props: {
     return resolveOpenInAppPath(file.root, node.absolute || node.path)
   }
 
+  const resolveTreeTarget = (event: MouseEvent): TreeContextTarget | undefined => {
+    const button = findTreeItemButton(event)
+    const rawPath = button?.dataset.itemPath
+
+    if (!rawPath) return undefined
+    const itemType = button.dataset.itemType === "directory" ? "directory" : "file"
+    const normalized = originalPath(rawPath).replace(/\/+$/, "")
+
+    return {
+      path: normalized,
+      type: itemType,
+      openPath: resolveOpenInAppPath(file.root, normalized),
+    }
+  }
+
+  const migrateOpenTabsOnRename = (fromPath: string, toPath: string) => {
+    const cleanFrom = fromPath.replace(/\/+$/, "")
+    const cleanTo = toPath.replace(/\/+$/, "")
+    shared.drafts.rename(props.session.key, cleanFrom, cleanTo)
+
+    const openTabs = ctx.layout.stored(props.session).filter((key) => key.startsWith("file:"))
+
+    for (const fullKey of openTabs) {
+      const tabId = fullKey.slice("file:".length)
+
+      if (!isFileTab(tabId)) continue
+      const tabPath = fileTabPath(file, tabId)
+
+      if (tabPath === cleanFrom) {
+        const wasActive = shared.active(props.session, tabId)
+        ctx.layout.close(fullKey, props.session)
+        shared.open(props.session, cleanTo, { background: !wasActive })
+        continue
+      }
+
+      if (tabPath.startsWith(`${cleanFrom}/`)) {
+        const nextTabPath = `${cleanTo}${tabPath.slice(cleanFrom.length)}`
+        const wasActive = shared.active(props.session, tabId)
+        ctx.layout.close(fullKey, props.session)
+        shared.open(props.session, nextTabPath, { background: !wasActive })
+      }
+    }
+  }
+
+  const closeOpenTabsOnDelete = (deletedPath: string) => {
+    const clean = deletedPath.replace(/\/+$/, "")
+    shared.drafts.removePrefix(props.session.key, clean)
+
+    const openTabs = ctx.layout.stored(props.session).filter((key) => key.startsWith("file:"))
+
+    for (const fullKey of openTabs) {
+      const tabId = fullKey.slice("file:".length)
+
+      if (!isFileTab(tabId)) continue
+      const tabPath = fileTabPath(file, tabId)
+
+      if (tabPath === clean || tabPath.startsWith(`${clean}/`)) {
+        ctx.layout.close(fullKey, props.session)
+      }
+    }
+  }
+
+  const handleCreatedFile = (createdPath: string) => {
+    shared.drafts.enter(props.session.key, createdPath, "")
+    shared.open(props.session, createdPath)
+  }
+
+  const treeNode = (
+    <div
+      ref={wrapper}
+      data-component="file-tree-v2"
+      data-total-rows={live() ? (liveModel()?.paths.length ?? 0) : (allowedModel()?.total ?? 0)}
+      class="group/file-tree-v2"
+      on:keydown={{
+        capture: true,
+        handleEvent(event: KeyboardEvent) {
+          if (!tree || !wrapper?.matches(":dir(rtl)")) return
+
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+          event.preventDefault()
+          event.stopPropagation()
+          const focused = tree.getFocusedItem()
+
+          if (!focused) {
+            tree.focusFirstItem()
+
+            return
+          }
+
+          const dir = isDirectoryHandle(focused) ? focused : undefined
+
+          if (event.key === "ArrowLeft") {
+            if (!dir) return
+
+            if (!dir.isExpanded()) dir.expand()
+            else tree.focusNextItem()
+
+            return
+          }
+
+          if (dir?.isExpanded()) dir.collapse()
+          else tree.focusParentItem()
+        },
+      }}
+      onClick={(event) => {
+        const path = findFileButtonPath(event)
+
+        if (path) props.onFileClick?.(toFileNode(path))
+      }}
+      onDblClick={(event) => {
+        const path = findFileButtonPath(event)
+
+        if (path) props.onFileDoubleClick?.(toFileNode(path))
+      }}
+      onDragStart={(event) => {
+        if (!draggable()) return
+        const button = findTreeItemButton(event)
+
+        if (button?.dataset.itemPath) startFileDrag(event, originalPath(button.dataset.itemPath))
+      }}
+    />
+  )
+
+  if (!live()) {
+    return (
+      <OpenInAppContextMenuV2 state={openIn} resolvePath={resolveContextPath} fit>
+        {treeNode}
+      </OpenInAppContextMenuV2>
+    )
+  }
+
+  const [menuOpen, setMenuOpen] = createSignal(false)
+  const [contextTarget, setContextTarget] = createSignal<TreeContextTarget>()
+  let hoveredRow: HTMLElement | undefined
+
+  const clearHover = () => {
+    if (!hoveredRow) return
+    delete hoveredRow.dataset.itemContextHover
+    hoveredRow = undefined
+  }
+
+  onCleanup(clearHover)
+
+  const closeMenu = () => {
+    setMenuOpen(false)
+    clearHover()
+  }
+
   return (
-    <OpenInAppContextMenuV2 state={openIn} resolvePath={resolveContextPath} fit>
-      <div
-        ref={wrapper}
-        data-component="file-tree-v2"
-        data-total-rows={live() ? (liveModel()?.paths.length ?? 0) : (allowedModel()?.total ?? 0)}
-        class="group/file-tree-v2"
-        on:keydown={{
+    <Menu.Context
+      modal={false}
+      onOpenChange={(next) => {
+        setMenuOpen(next)
+
+        if (!next) clearHover()
+      }}
+    >
+      <Menu.Context.Trigger
+        as="div"
+        class="h-full w-full flex flex-col min-h-0 min-w-0 flex-1"
+        data-slot="file-tree-v2-context-trigger"
+        data-context-menu-open={menuOpen() ? "" : undefined}
+        on:contextmenu={{
           capture: true,
-          handleEvent(event: KeyboardEvent) {
-            if (!tree || !wrapper?.matches(":dir(rtl)")) return
+          handleEvent(event: MouseEvent) {
+            clearHover()
+            const target = resolveTreeTarget(event)
+            setContextTarget(target)
 
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+            if (!target) return
 
-            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-            event.preventDefault()
-            event.stopPropagation()
-            const focused = tree.getFocusedItem()
-
-            if (!focused) {
-              tree.focusFirstItem()
-
-              return
+            for (const el of event.composedPath()) {
+              if (el instanceof HTMLElement && el.dataset.type === "item") {
+                hoveredRow = el
+                el.dataset.itemContextHover = "true"
+                break
+              }
             }
-
-            const dir = isDirectoryHandle(focused) ? focused : undefined
-
-            if (event.key === "ArrowLeft") {
-              if (!dir) return
-
-              if (!dir.isExpanded()) dir.expand()
-              else tree.focusNextItem()
-
-              return
-            }
-
-            if (dir?.isExpanded()) dir.collapse()
-            else tree.focusParentItem()
           },
         }}
-        onClick={(event) => {
-          const path = findFileButtonPath(event)
-
-          if (path) props.onFileClick?.(toFileNode(path))
-        }}
-        onDblClick={(event) => {
-          const path = findFileButtonPath(event)
-
-          if (path) props.onFileDoubleClick?.(toFileNode(path))
-        }}
-        onDragStart={(event) => {
-          if (!draggable()) return
-          const button = findTreeItemButton(event)
-
-          if (button?.dataset.itemPath) startFileDrag(event, originalPath(button.dataset.itemPath))
-        }}
-      />
-    </OpenInAppContextMenuV2>
+      >
+        {treeNode}
+      </Menu.Context.Trigger>
+      <Menu.Context.Portal>
+        <Menu.Context.Content class="open-in-app-v2-menu">
+          <Menu.Item
+            onSelect={() => {
+              const target = contextTarget()
+              closeMenu()
+              openNewFileDialog({
+                ctx,
+                session: props.session,
+                screen: props.screen,
+                target,
+                onCreated: handleCreatedFile,
+              })
+            }}
+          >
+            <Icon name="plus" size="small" class="text-icon-weak" />
+            {ctx.t("fs.newFile")}
+          </Menu.Item>
+          <Menu.Item
+            onSelect={() => {
+              const target = contextTarget()
+              closeMenu()
+              openNewFolderDialog({
+                ctx,
+                screen: props.screen,
+                target,
+              })
+            }}
+          >
+            <Icon name="folder-add-left" size="small" class="text-icon-weak" />
+            {ctx.t("fs.newFolder")}
+          </Menu.Item>
+          <Show when={contextTarget()}>
+            {(target) => (
+              <>
+                <Menu.Separator />
+                <Menu.Item
+                  onSelect={() => {
+                    const current = target()
+                    closeMenu()
+                    openRenameDialog({
+                      ctx,
+                      session: props.session,
+                      screen: props.screen,
+                      target: current,
+                      onRenamed: migrateOpenTabsOnRename,
+                    })
+                  }}
+                >
+                  <Icon name="edit" size="small" class="text-icon-weak" />
+                  {ctx.t("fs.rename")}
+                </Menu.Item>
+                <Menu.Item
+                  onSelect={() => {
+                    const current = target()
+                    closeMenu()
+                    void confirmAndDeleteEntry({
+                      ctx,
+                      session: props.session,
+                      screen: props.screen,
+                      target: current,
+                      onDeleted: closeOpenTabsOnDelete,
+                    })
+                  }}
+                >
+                  <Icon name="outline-trash" size="small" class="text-icon-danger-base" />
+                  <span class="text-text-danger-base">{ctx.t("fs.delete")}</span>
+                </Menu.Item>
+                <Show when={openIn}>
+                  {(state) => (
+                    <>
+                      <Menu.Separator />
+                      <OpenInAppMenuItemsV2
+                        state={state()}
+                        path={() => target().openPath}
+                        reveal
+                        selection={false}
+                        close={closeMenu}
+                      />
+                    </>
+                  )}
+                </Show>
+              </>
+            )}
+          </Show>
+        </Menu.Context.Content>
+      </Menu.Context.Portal>
+    </Menu.Context>
   )
 }

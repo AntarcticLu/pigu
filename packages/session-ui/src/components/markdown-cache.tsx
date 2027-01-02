@@ -3,7 +3,7 @@ import { checksum } from "@opencode/util/encode"
 import { parseSmallMarkdown } from "@opencode/ui/context/marked-base"
 import DOMPurify from "dompurify"
 import { markdownWorkerDisposed, parseMarkdown } from "./markdown-worker"
-import { localImagePath, localLinkPath } from "./markdown-image"
+import { localImagePath, localLinkPath, mediaImageUri } from "./markdown-image"
 
 export type MarkdownCacheEntry = {
   raw: string
@@ -51,9 +51,21 @@ if (typeof window !== "undefined" && purifier.isSupported) {
     }
 
     if (!(node instanceof HTMLImageElement)) return
-    // Local paths are not browser URLs. Keep them inert until the host reads them.
+    // Content-addressed `media:<sha256>` and local disk paths are not direct browser URLs; keep inert until resolved.
     node.removeAttribute("data-local-image")
-    const path = localImagePath(node.getAttribute("src") ?? "")
+    node.removeAttribute("data-media-image")
+    const rawSrc = node.getAttribute("src") ?? ""
+    const media = mediaImageUri(rawSrc)
+
+    if (media) {
+      node.setAttribute("data-media-image", media)
+      node.removeAttribute("src")
+      node.removeAttribute("srcset")
+
+      return
+    }
+
+    const path = localImagePath(rawSrc)
 
     if (!path) return
     node.setAttribute("data-local-image", path)

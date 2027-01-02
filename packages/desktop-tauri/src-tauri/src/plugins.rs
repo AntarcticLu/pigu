@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 use url::Url;
@@ -28,10 +29,14 @@ use crate::storage::DesktopStorage;
 
 /// Maximum GUI bundle size accepted from disk or network (16 MiB).
 const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum plugin archive size accepted for `.zip` / `.p3` installation (18 MiB).
-const MAX_ARCHIVE_BYTES: u64 = 18 * 1024 * 1024;
-/// Maximum uncompressed total bytes read from a plugin archive (24 MiB).
-const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 24 * 1024 * 1024;
+/// Maximum plugin archive size accepted for `.zip` / `.p3` installation (64 MiB, supports bundled binaries).
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum uncompressed total bytes read from a plugin archive (128 MiB).
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum size per bundled helper binary under `bin/` (64 MiB).
+const MAX_BUNDLED_BIN_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of bundled helper binaries under `bin/`.
+const MAX_BUNDLED_BINS: usize = 8;
 /// Maximum number of entries accepted inside a plugin archive.
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 /// Maximum number of bundled skill markdown files copied alongside a plugin.
@@ -73,7 +78,6 @@ const BUILTIN_PLUGIN_IDS: &[&str] = &[
     "sandbox",
     "subagent",
     "swarm",
-    "vscode",
 ];
 
 /// On-disk or remote plugin manifest (`plugin.json` or `manifest.json`).
@@ -188,7 +192,7 @@ fn resolve_config_base_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg));
     }
-    crate::vscode_bridge::resolve_user_home_dir().map(|home| home.join(".config"))
+    crate::resolve_user_home_dir().map(|home| home.join(".config"))
 }
 
 /// Checks whether an external plugin ID is available (not colliding with or nested under a built-in).
@@ -843,7 +847,16 @@ fn write_plugin_dir_atomically(
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(dest, bytes)?;
+            std::fs::write(&dest, bytes)?;
+            #[cfg(unix)]
+            if rel_path
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "bin")
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
         }
         Ok(())
     })() {
@@ -879,6 +892,33 @@ fn collect_dir_bundled_skills(source_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             continue;
         }
         collect_skill_md_recursive(source_dir, &root_path, 0, &mut files);
+    }
+    let bin_dir = source_dir.join("bin");
+    if bin_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&bin_dir)
+    {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        let mut bin_count = 0usize;
+        for path in paths {
+            if bin_count >= MAX_BUNDLED_BINS {
+                break;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !path.is_file() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.len() <= MAX_BUNDLED_BIN_BYTES
+                && let Ok(rel) = path.strip_prefix(source_dir)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                files.push((rel.to_path_buf(), bytes));
+                bin_count += 1;
+            }
+        }
     }
     files
 }
@@ -964,7 +1004,7 @@ fn install_from_archive_into(
     if meta.len() > MAX_ARCHIVE_BYTES {
         return Err(DesktopError::Plugin {
             code: "size_limit".into(),
-            message: "plugin archive exceeds 18 MiB limit".into(),
+            message: "plugin archive exceeds 64 MiB limit".into(),
         });
     }
 
@@ -1002,10 +1042,10 @@ fn install_from_archive_into(
                 "unsafe path in plugin archive: `{raw_name}`"
             )));
         };
-        if entry.size() > MAX_BUNDLE_BYTES {
+        if entry.size() > MAX_BUNDLED_BIN_BYTES {
             return Err(DesktopError::Plugin {
                 code: "size_limit".into(),
-                message: format!("archive entry `{raw_name}` exceeds 16 MiB limit"),
+                message: format!("archive entry `{raw_name}` exceeds 64 MiB limit"),
             });
         }
         let max_remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
@@ -1018,7 +1058,7 @@ fn install_from_archive_into(
         if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
             return Err(DesktopError::Plugin {
                 code: "size_limit".into(),
-                message: "plugin archive exceeds 24 MiB uncompressed limit".into(),
+                message: "plugin archive exceeds 128 MiB uncompressed limit".into(),
             });
         }
         entries.insert(rel_path, buf);
@@ -1131,26 +1171,37 @@ fn install_from_archive_into(
     })?;
     let actual_sha = verify_optional_sha256(bundle_bytes, manifest.sha256.as_deref())?;
 
-    // Preserve any optional bundled skills (`skills/**/*.md` or `skill/**/*.md`) inside the archive.
-    let mut bundled_skills = Vec::new();
+    // Preserve optional bundled skills (`skills/**/*.md`) and helper binaries (`bin/*`).
+    let mut bundled_extras = Vec::new();
+    let mut skill_count = 0usize;
+    let mut bin_count = 0usize;
     for (entry_path, bytes) in &entries {
-        if bundled_skills.len() >= MAX_BUNDLED_SKILLS {
-            break;
-        }
         let Ok(rel) = entry_path.strip_prefix(base_prefix) else {
             continue;
         };
-        let is_skill_root = rel.components().next().is_some_and(|c| {
-            let name = c.as_os_str().to_string_lossy();
-            name == "skills" || name == "skill"
-        });
-        if is_skill_root
+        let first_seg = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if (first_seg == "skills" || first_seg == "skill")
+            && skill_count < MAX_BUNDLED_SKILLS
             && rel
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             && u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_SKILL_FILE_BYTES
         {
-            bundled_skills.push((rel.to_path_buf(), bytes.clone()));
+            bundled_extras.push((rel.to_path_buf(), bytes.clone()));
+            skill_count += 1;
+            continue;
+        }
+        if first_seg == "bin"
+            && bin_count < MAX_BUNDLED_BINS
+            && rel.components().count() == 2
+            && u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_BUNDLED_BIN_BYTES
+        {
+            bundled_extras.push((rel.to_path_buf(), bytes.clone()));
+            bin_count += 1;
         }
     }
 
@@ -1159,7 +1210,7 @@ fn install_from_archive_into(
     manifest.gui = None;
     manifest.sha256 = Some(actual_sha.clone());
     let serialized = serde_json::to_string_pretty(&manifest)?;
-    write_plugin_dir_atomically(root, &id, &serialized, bundle_bytes, &bundled_skills)?;
+    write_plugin_dir_atomically(root, &id, &serialized, bundle_bytes, &bundled_extras)?;
 
     Ok(InstalledPluginSummary {
         id,
@@ -1456,27 +1507,34 @@ pub(crate) async fn handle_desktop_plugins_call(
             Ok(serde_json::to_value(summary)?)
         }
         "pickArchive" => {
-            let title = input
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Select P3 Plugin (.zip / .p3)");
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            app.dialog()
-                .file()
-                .set_title(title)
-                .add_filter("P3 Plugin Archive", &["zip", "p3"])
-                .pick_file(move |picked| {
-                    let _ = tx.send(picked);
-                });
-            let path = rx
-                .await
-                .ok()
-                .flatten()
-                .and_then(|file| file.into_path().ok())
-                .map(|p| p.to_string_lossy().into_owned());
-            Ok(json!({ "path": path }))
+            #[cfg(not(target_os = "android"))]
+            {
+                let title = input
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Select P3 Plugin (.zip / .p3)");
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                app.dialog()
+                    .file()
+                    .set_title(title)
+                    .add_filter("P3 Plugin Archive", &["zip", "p3"])
+                    .pick_file(move |picked| {
+                        let _ = tx.send(picked);
+                    });
+                let path = rx
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|file| file.into_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok(json!({ "path": path }))
+            }
+            #[cfg(target_os = "android")]
+            {
+                Ok(json!({ "path": Value::Null }))
+            }
         }
         "getDevSkill" => Ok(json!({
             "id": "p3-plugin-dev",
@@ -1727,12 +1785,12 @@ mod tests {
     fn blocks_reserved_builtin_ids_and_path_traversal() {
         let root = temp_dir("pigu-plugins-guard");
 
-        // 1. Reserved built-in collision (`vscode.extra` nests under `vscode`).
-        let reserved_dir = root.join("vscode-hack");
+        // 1. Reserved built-in collision (`browser.extra` nests under `browser`).
+        let reserved_dir = root.join("browser-hack");
         std::fs::create_dir_all(&reserved_dir).unwrap();
         std::fs::write(
             reserved_dir.join("plugin.json"),
-            r#"{"id":"vscode.extra","entry":"gui.js"}"#,
+            r#"{"id":"browser.extra","entry":"gui.js"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1755,7 +1813,7 @@ mod tests {
         let storage = DesktopStorage::open_in_memory().unwrap();
         let guis = build_plugin_guis_from_roots(std::slice::from_ref(&root));
         assert_eq!(guis.plugins.len(), 0);
-        assert_eq!(guis.reserved, vec!["vscode.extra".to_owned()]);
+        assert_eq!(guis.reserved, vec!["browser.extra".to_owned()]);
 
         let list = build_plugin_list_from_roots(&storage, std::slice::from_ref(&root)).unwrap();
         let escape = list.iter().find(|v| v["id"] == "bad.escape").unwrap();
@@ -1869,7 +1927,7 @@ mod tests {
         assert!(install_from_dir_into(&root, &src).is_err());
 
         // Built-in IDs cannot be uninstalled.
-        assert!(uninstall_from_root(&root, "vscode").is_err());
+        assert!(uninstall_from_root(&root, "browser").is_err());
 
         // Valid external plugin uninstalls cleanly.
         assert!(uninstall_from_root(&root, "acme.chat").unwrap());

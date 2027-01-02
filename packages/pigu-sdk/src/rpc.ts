@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"
 
-import { mapServerEventToStreamEvent } from "./client.js"
+import { resolvePiguBinary } from "./binary.js"
+import {
+  addTurnUsage,
+  emptyTurnUsage,
+  mapServerEventToStreamEvent,
+  tryParseStructuredJson,
+} from "./client.js"
 import { isJsonObject } from "./types.js"
 import type {
   AgentInfo,
@@ -18,6 +24,7 @@ import type {
   PiguStreamEvent,
   ProviderInfo,
   RpcSpawnOptions,
+  SdkProviderConfigInput,
   SdkToolCallReply,
   SdkToolHandler,
   SdkToolRegistration,
@@ -29,6 +36,7 @@ import type {
   SessionPromptInput,
   SessionUpdateInput,
   StreamToolRecord,
+  TurnUsage,
 } from "./types.js"
 
 interface PendingRpc {
@@ -43,6 +51,12 @@ export interface PiguRpcClient {
   ping(): Promise<boolean>
   readonly providers: {
     list(): Promise<ReadonlyArray<ProviderInfo>>
+    configure(input: SdkProviderConfigInput): Promise<ProviderInfo>
+    remove(id: string): Promise<boolean>
+  }
+  readonly config: {
+    get(): Promise<JsonObject>
+    update(patch: JsonObject): Promise<JsonObject>
   }
   readonly models: {
     list(types?: ReadonlyArray<string>): Promise<ReadonlyArray<ModelInfo>>
@@ -65,7 +79,15 @@ export interface PiguRpcClient {
   readonly sessions: {
     create(input?: SessionCreateInput): Promise<SessionInfo>
     get(sessionID: string): Promise<SessionInfo>
-    list(options?: { readonly limit?: number; readonly offset?: number; readonly search?: string }): Promise<{
+    list(options?: {
+      readonly limit?: number
+      readonly offset?: number
+      readonly search?: string
+      readonly namespace?: string
+      readonly directory?: string
+      readonly roots?: boolean
+      readonly archived?: boolean
+    }): Promise<{
       readonly sessions: ReadonlyArray<SessionInfo>
       readonly hasMore: boolean
     }>
@@ -77,6 +99,12 @@ export interface PiguRpcClient {
     interrupt(sessionID: string): Promise<void>
     switchAgent(sessionID: string, agent: string): Promise<void>
     switchModel(sessionID: string, model: ModelRef): Promise<void>
+    fork(sessionID: string, before?: string): Promise<SessionInfo>
+    revertStage(sessionID: string, messageID: string, files?: boolean): Promise<JsonObject>
+    revertClear(sessionID: string): Promise<void>
+    revertCommit(sessionID: string): Promise<void>
+    generate(sessionID: string, prompt: string, system?: string): Promise<string>
+    move(sessionID: string, directory: string): Promise<SessionInfo>
     stream(
       sessionID: string,
       input: string | SessionPromptInput,
@@ -87,6 +115,58 @@ export interface PiguRpcClient {
       input: string | SessionPromptInput,
       options?: { readonly signal?: AbortSignal },
     ): Promise<PiguAskResult>
+  }
+  readonly memory: {
+    snapshot(input?: {
+      readonly scope?: "global" | "project"
+      readonly directory?: string
+      readonly namespace?: string
+    }): Promise<JsonObject>
+    upsert(input: {
+      readonly id?: string
+      readonly scope: "global" | "project"
+      readonly directory?: string
+      readonly title: string
+      readonly content: string
+      readonly category?: string
+      readonly tags?: ReadonlyArray<string>
+      readonly enabled?: boolean
+      readonly pinned?: boolean
+      readonly namespace?: string
+    }): Promise<JsonObject>
+    toggle(input: {
+      readonly id: string
+      readonly enabled?: boolean
+      readonly pinned?: boolean
+      readonly namespace?: string
+    }): Promise<JsonObject>
+    remove(id: string, options?: { readonly namespace?: string }): Promise<boolean>
+  }
+  readonly skills: {
+    list(directory?: string): Promise<ReadonlyArray<JsonObject>>
+  }
+  readonly mcp: {
+    list(): Promise<ReadonlyArray<JsonObject>>
+    add(name: string, config: JsonObject): Promise<JsonObject>
+    remove(name: string): Promise<void>
+    connect(name: string): Promise<void>
+    disconnect(name: string): Promise<void>
+    resources(): Promise<JsonObject>
+  }
+  readonly websearch: {
+    providers(): Promise<ReadonlyArray<JsonObject>>
+    search(query: string, limit?: number): Promise<JsonObject>
+  }
+  readonly fs: {
+    list(path?: string): Promise<ReadonlyArray<JsonObject>>
+    find(query: string, type?: "file" | "text"): Promise<ReadonlyArray<JsonObject>>
+    read(path: string): Promise<string>
+    write(path: string, content: string): Promise<JsonObject>
+  }
+  readonly vcs: {
+    status(): Promise<ReadonlyArray<JsonObject>>
+    branches(): Promise<ReadonlyArray<string>>
+    diff(): Promise<ReadonlyArray<JsonObject>>
   }
   readonly permissions: {
     list(sessionID?: string): Promise<ReadonlyArray<PermissionRequest>>
@@ -104,11 +184,19 @@ export interface PiguRpcClient {
 }
 
 export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguRpcClient> {
-  const bin = options.bin ?? process.env.PIGU_BIN ?? "pigu"
+  const bin = await resolvePiguBinary({
+    bin: options.bin,
+    autoDownload: options.autoDownload,
+    downloadBaseUrl: options.downloadBaseUrl,
+    version: options.version,
+  })
   const args = ["rpc"]
   if (options.directory) args.push("--dir", options.directory)
   if (options.dataDir) args.push("--data-dir", options.dataDir)
+  if (options.configDir) args.push("--config-dir", options.configDir)
   if (options.autoApprove) args.push("--auto-approve")
+  if (options.toolProfile) args.push("--tool-profile", options.toolProfile)
+  if (options.namespace) args.push("--namespace", options.namespace)
 
   const env: NodeJS.ProcessEnv = { ...process.env, ...options.env }
   if (options.configDir) env.PIGU_CONFIG_DIR = options.configDir
@@ -233,7 +321,14 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
     const handler = toolHandlers.get(name)
     if (!handler) return
     try {
-      const result = await handler(event.data.input ?? null, {
+      const toolInput = event.data.input ?? null
+      await options.hooks?.onToolCall?.({
+        sessionID,
+        callID,
+        name,
+        input: toolInput,
+      })
+      const result = await handler(toolInput, {
         callID,
         sessionID,
         name,
@@ -305,11 +400,17 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
     streamOptions?.signal?.addEventListener("abort", onAbort, { once: true })
 
     try {
-      const payload: SessionPromptInput = typeof input === "string" ? { text: input } : input
+      const initial: SessionPromptInput = typeof input === "string" ? { text: input } : input
+      const hooked = await options.hooks?.beforePrompt?.({ sessionID, input: initial })
+      const payload = hooked ?? initial
       await call("session.prompt", {
         sessionID,
         text: payload.text,
         id: payload.id,
+        files: payload.files as unknown as JsonValue,
+        skills: payload.skills as unknown as JsonValue,
+        reasoningEffort: payload.reasoningEffort,
+        responseFormat: payload.responseFormat as unknown as JsonValue,
         delivery: payload.delivery,
         resume: payload.resume,
         metadata: payload.metadata,
@@ -346,6 +447,7 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
     let reasoning = ""
     let outcome: "succeeded" | "failed" | "interrupted" = "succeeded"
     let error: string | undefined
+    let usage: TurnUsage = emptyTurnUsage()
     const toolsByCall = new Map<string, StreamToolRecord>()
     const anonymousTools: StreamToolRecord[] = []
 
@@ -358,6 +460,10 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
         reasoning += item.delta
         continue
       }
+      if (item.type === "usage") {
+        usage = addTurnUsage(usage, item.usage)
+        continue
+      }
       if (item.type === "tool_called") {
         const record: StreamToolRecord = { callID: item.callID, name: item.name, input: item.input }
         if (item.callID) toolsByCall.set(item.callID, record)
@@ -368,7 +474,7 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
         const existing = item.callID ? toolsByCall.get(item.callID) : undefined
         const updated: StreamToolRecord = {
           callID: item.callID,
-          name: item.name,
+          name: item.name || existing?.name || "",
           input: existing?.input,
           output: item.output,
         }
@@ -380,7 +486,7 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
         const existing = item.callID ? toolsByCall.get(item.callID) : undefined
         const updated: StreamToolRecord = {
           callID: item.callID,
-          name: item.name,
+          name: item.name || existing?.name || "",
           input: existing?.input,
           error: item.error,
         }
@@ -388,24 +494,34 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
         else anonymousTools.push(updated)
         continue
       }
+      if (item.type === "completed") {
+        if (item.usage && item.usage.total > 0) usage = item.usage
+        continue
+      }
       if (item.type === "failed") {
         outcome = "failed"
         error = item.message
+        if (item.usage && item.usage.total > 0) usage = item.usage
         continue
       }
       if (item.type === "interrupted") {
         outcome = "interrupted"
+        if (item.usage && item.usage.total > 0) usage = item.usage
       }
     }
 
-    return {
+    const result: PiguAskResult = {
       sessionID,
       text,
       reasoning,
       toolCalls: [...toolsByCall.values(), ...anonymousTools],
+      usage,
+      json: tryParseStructuredJson(text),
       outcome,
       error,
     }
+    await options.hooks?.afterTurn?.(result)
+    return result
   }
 
   async function close(): Promise<void> {
@@ -436,6 +552,16 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
   }
 
   await call("initialize", {})
+  if (options.providers?.length) {
+    try {
+      for (const providerCfg of options.providers) {
+        await call("provider.configure", providerCfg as unknown as JsonObject)
+      }
+    } catch (err) {
+      await close()
+      throw err
+    }
+  }
 
   return {
     call,
@@ -444,6 +570,18 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
     providers: {
       list: async () =>
         (await call<{ readonly providers: ReadonlyArray<ProviderInfo> }>("provider.list", {})).providers,
+      configure: async (input) =>
+        (
+          await call<{ readonly provider: ProviderInfo }>(
+            "provider.configure",
+            input as unknown as JsonObject,
+          )
+        ).provider,
+      remove: async (id) => (await call<{ readonly removed: boolean }>("provider.remove", { id })).removed,
+    },
+    config: {
+      get: () => call<JsonObject>("config.get", {}),
+      update: (patch) => call<JsonObject>("config.update", { patch }),
     },
     models: {
       list: async (types) =>
@@ -511,6 +649,11 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
         const res = await call<{ readonly session: SessionInfo }>("session.create", {
           id: input?.id,
           parentID: input?.parentID,
+          namespace: input?.namespace,
+          toolProfile: input?.toolProfile,
+          allowedTools: input?.allowedTools as unknown as JsonValue,
+          disabledTools: input?.disabledTools as unknown as JsonValue,
+          responseFormat: input?.responseFormat as unknown as JsonValue,
           location: location as unknown as JsonValue,
           title: input?.title,
           agent: input?.agent,
@@ -546,12 +689,18 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
             offset: msgOptions?.offset,
           })
         ).messages,
-      prompt: (sessionID, input) => {
-        const payload: SessionPromptInput = typeof input === "string" ? { text: input } : input
+      prompt: async (sessionID, input) => {
+        const initial: SessionPromptInput = typeof input === "string" ? { text: input } : input
+        const hooked = await options.hooks?.beforePrompt?.({ sessionID, input: initial })
+        const payload = hooked ?? initial
         return call<{ readonly id: string; readonly sessionID: string }>("session.prompt", {
           sessionID,
           text: payload.text,
           id: payload.id,
+          files: payload.files as unknown as JsonValue,
+          skills: payload.skills as unknown as JsonValue,
+          reasoningEffort: payload.reasoningEffort,
+          responseFormat: payload.responseFormat as unknown as JsonValue,
           delivery: payload.delivery,
           resume: payload.resume,
           metadata: payload.metadata,
@@ -572,8 +721,107 @@ export async function spawnPiguRpc(options: RpcSpawnOptions = {}): Promise<PiguR
           model: model as unknown as JsonValue,
         })
       },
+      fork: async (sessionID, before) =>
+        (
+          await call<{ readonly session: SessionInfo }>(
+            "session.fork",
+            before ? { sessionID, before } : { sessionID },
+          )
+        ).session,
+      revertStage: async (sessionID, messageID, files) =>
+        (
+          await call<{ readonly revert: JsonObject }>("session.revert_stage", {
+            sessionID,
+            messageID,
+            files,
+          })
+        ).revert,
+      revertClear: async (sessionID) => {
+        await call("session.revert_clear", { sessionID })
+      },
+      revertCommit: async (sessionID) => {
+        await call("session.revert_commit", { sessionID })
+      },
+      generate: async (sessionID, prompt, system) =>
+        (
+          await call<{ readonly text: string }>(
+            "session.generate",
+            system ? { sessionID, prompt, system } : { sessionID, prompt },
+          )
+        ).text,
+      move: async (sessionID, directory) =>
+        (await call<{ readonly session: SessionInfo }>("session.move", { sessionID, directory })).session,
       stream: streamSession,
       ask: askSession,
+    },
+    memory: {
+      snapshot: (input) => call<JsonObject>("memory.snapshot", (input ?? {}) as unknown as JsonObject),
+      upsert: (input) => call<JsonObject>("memory.upsert", input as unknown as JsonObject),
+      toggle: (input) => call<JsonObject>("memory.toggle", input as unknown as JsonObject),
+      remove: async (id, removeOptions) =>
+        (
+          await call<{ readonly removed: boolean }>(
+            "memory.remove",
+            removeOptions?.namespace ? { id, namespace: removeOptions.namespace } : { id },
+          )
+        ).removed,
+    },
+    skills: {
+      list: async (directory) =>
+        (
+          await call<{ readonly skills: ReadonlyArray<JsonObject> }>(
+            "skill.list",
+            directory ? { directory } : {},
+          )
+        ).skills,
+    },
+    mcp: {
+      list: async () =>
+        (await call<{ readonly servers: ReadonlyArray<JsonObject> }>("mcp.list", {})).servers,
+      add: (name, config) => call<JsonObject>("mcp.add", { name, config }),
+      remove: async (name) => {
+        await call("mcp.remove", { name })
+      },
+      connect: async (name) => {
+        await call("mcp.connect", { name })
+      },
+      disconnect: async (name) => {
+        await call("mcp.disconnect", { name })
+      },
+      resources: () => call<JsonObject>("mcp.resources", {}),
+    },
+    websearch: {
+      providers: async () =>
+        (await call<{ readonly providers: ReadonlyArray<JsonObject> }>("websearch.providers", {})).providers,
+      search: (query, limit) =>
+        call<JsonObject>("websearch.search", limit !== undefined ? { query, limit } : { query }),
+    },
+    fs: {
+      list: async (dirPath) =>
+        (
+          await call<{ readonly entries: ReadonlyArray<JsonObject> }>(
+            "fs.list",
+            dirPath ? { path: dirPath } : {},
+          )
+        ).entries,
+      find: async (query, type) =>
+        (
+          await call<{ readonly entries: ReadonlyArray<JsonObject> }>(
+            "fs.find",
+            type ? { query, type } : { query },
+          )
+        ).entries,
+      read: async (filePath) =>
+        (await call<{ readonly content: string }>("fs.read", { path: filePath })).content,
+      write: (filePath, content) => call<JsonObject>("fs.write", { path: filePath, content }),
+    },
+    vcs: {
+      status: async () =>
+        (await call<{ readonly files: ReadonlyArray<JsonObject> }>("vcs.status", {})).files,
+      branches: async () =>
+        (await call<{ readonly branches: ReadonlyArray<string> }>("vcs.branches", {})).branches,
+      diff: async () =>
+        (await call<{ readonly files: ReadonlyArray<JsonObject> }>("vcs.diff", {})).files,
     },
     permissions: {
       list: async (sessionID) =>

@@ -175,11 +175,22 @@ function optimisticFiles(files: SessionPromptInput["files"]) {
   return items?.length ? items : undefined
 }
 
-// Keeps an empty `data:<mime>;base64,` URI so the item still says what it was. It is built from `mime` because any
-// slice of the original URI is a V8 sliced string that keeps the whole payload alive.
+const MAX_INLINE_HTML_DATA_URI_CHARS = 700_000
+
+function isPreservedInlineWidgetData(item: ToolContent) {
+  if (item.type !== "file" || !item.uri.startsWith("data:")) return false
+  if (item.uri.length > MAX_INLINE_HTML_DATA_URI_CHARS) return false
+  const mime = item.mime.trim().toLowerCase()
+  return mime === "text/html" || mime === "text/html+mcp" || mime === "image/svg+xml"
+}
+
+// Keeps an empty `data:<mime>;base64,` URI so large binary tool payloads do not pin V8 strings, while preserving
+// bounded inline HTML/SVG widget resources returned by MCP tools.
 function omitFileData(content: [ToolContent, ...ToolContent[]]): [ToolContent, ...ToolContent[]] {
   const omit = (item: ToolContent): ToolContent =>
-    item.type === "file" && item.uri.startsWith("data:") ? { ...item, uri: `data:${item.mime};base64,` } : item
+    item.type === "file" && item.uri.startsWith("data:") && !isPreservedInlineWidgetData(item)
+      ? { ...item, uri: `data:${item.mime};base64,` }
+      : item
   return [omit(content[0]), ...content.slice(1).map(omit)]
 }
 
@@ -757,6 +768,12 @@ export function createData(config: CreateDataInput) {
         sync.complete(`session.pending:${event.data.sessionID}`)
         sync.complete(`session.message:${event.data.sessionID}`)
         return
+      case "session.forked":
+        clearDeleted(event.data.sessionID)
+        sessionOutbox.delete(event.data.sessionID)
+        result.session.invalidate(event.data.sessionID)
+        refresh(() => result.session.sync(event.data.sessionID))
+        return
       case "session.deleted":
         markDeleted(event.data.sessionID)
         return
@@ -1018,7 +1035,13 @@ export function createData(config: CreateDataInput) {
           assistant.native = event.data.native
           assistant.cost = event.data.cost
           assistant.tokens = event.data.tokens
-          if (event.data.snapshot) assistant.snapshot = { ...assistant.snapshot, end: event.data.snapshot }
+          if (event.data.snapshot || event.data.files) {
+            assistant.snapshot = {
+              ...assistant.snapshot,
+              ...(event.data.snapshot ? { end: event.data.snapshot } : {}),
+              ...(event.data.files ? { files: event.data.files } : {}),
+            }
+          }
         })
         return
       }

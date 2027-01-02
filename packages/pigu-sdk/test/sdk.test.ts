@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { isJsonObject, Pigu } from "../src/index.js"
+import { attachmentFromFile, ensurePiguBinary, isJsonObject, Pigu } from "../src/index.js"
 
 const repoRoot = path.resolve(import.meta.dir, "../../..")
 const piguBin = process.env.PIGU_BIN ?? path.join(repoRoot, "target", "debug", process.platform === "win32" ? "pigu.exe" : "pigu")
@@ -11,6 +12,8 @@ const piguBin = process.env.PIGU_BIN ?? path.join(repoRoot, "target", "debug", p
 interface CapturedChatRequest {
   readonly messages: ReadonlyArray<{ readonly role: string; readonly content?: unknown }>
   readonly tools?: ReadonlyArray<{ readonly function?: { readonly name?: string } }>
+  readonly response_format?: Record<string, unknown>
+  readonly reasoning_effort?: string
 }
 
 function startMockOpenAiServer() {
@@ -72,9 +75,26 @@ function startMockOpenAiServer() {
         .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
         .join("\n")
       const toolOutput = toolMsg ? String(toolMsg.content ?? "") : "no-tool"
-      const replyText = toolMsg
-        ? `TS-KERNEL-OK | tool=${toolOutput} | hasPersona=${String(systemText.includes("Order SRE"))}`
-        : `DIRECT-OK | hasSystem=${String(systemText.includes("Always greet politely"))}`
+      const hasJsonFormat = body.response_format?.type === "json_schema" || body.response_format?.type === "json_object"
+      const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? "").filter(Boolean)
+      const userHasImage = body.messages.some(
+        (m) =>
+          m.role === "user" &&
+          Array.isArray(m.content) &&
+          m.content.some((part) => typeof part === "object" && part !== null && (part as Record<string, unknown>).type === "image_url"),
+      )
+      const replyText = hasJsonFormat
+        ? JSON.stringify({
+            ok: true,
+            hasBash: toolNames.includes("bash"),
+            hasCustomTool: toolNames.includes("lookup_order"),
+            hasImage: userHasImage,
+            hasAliceMem: systemText.includes("ALICE-SECRET-PREF"),
+            hasBobMem: systemText.includes("BOB-SECRET-PREF"),
+          })
+        : toolMsg
+          ? `TS-KERNEL-OK | tool=${toolOutput} | hasPersona=${String(systemText.includes("Order SRE"))}`
+          : `DIRECT-OK | hasSystem=${String(systemText.includes("Always greet politely"))}`
 
       const sse = [
         `data: ${JSON.stringify({
@@ -86,6 +106,7 @@ function startMockOpenAiServer() {
           id: "cmpl-final",
           object: "chat.completion.chunk",
           choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
         })}`,
         "data: [DONE]",
         "",
@@ -392,5 +413,244 @@ describe("@pigu/sdk end-to-end against pure-Rust pigu kernel", () => {
     const summary2 = lines2.find((l) => l.type === "run.completed")
     expect(summary2?.sessionID).toBe(ready?.sessionID)
     expect(summary2?.outcome).toBe("succeeded")
+  })
+
+  test("v1.3 capabilities: inline providers, chat sandbox, namespace isolation, attachments, responseFormat, usage, hooks, RPC parity", async () => {
+    const emptyCfg = path.join(tmpRoot, "empty-cfg")
+    const dataDir = path.join(tmpRoot, "v13-data")
+    const ws = path.join(tmpRoot, "v13-ws")
+    Bun.spawnSync(["mkdir", "-p", emptyCfg, dataDir, ws])
+
+    const hookEvents: string[] = []
+    let blockedCount = 0
+
+    // Spawn with ZERO pigu.json on disk: configure provider inline + lock toolProfile="chat"
+    await using pigu = await Pigu.spawn({
+      bin: piguBin,
+      directory: ws,
+      dataDir,
+      configDir: emptyCfg,
+      toolProfile: "chat",
+      autoApprove: true,
+      providers: [
+        {
+          id: "inline-mock",
+          protocol: "openai-chat",
+          apiKey: "inline-secret-key",
+          baseUrl: mock.baseUrl,
+          models: ["inline-chat"],
+          defaultModel: "inline-chat",
+        },
+      ],
+      hooks: {
+        beforePrompt: ({ input }) => {
+          if (input.text.includes("FORBIDDEN_WORD")) {
+            blockedCount += 1
+            throw new Error("Blocked by moderation hook")
+          }
+          hookEvents.push("beforePrompt")
+          return input
+        },
+        afterTurn: (res) => {
+          hookEvents.push(`afterTurn:${res.usage.total}`)
+        },
+        onToolCall: ({ name }) => {
+          hookEvents.push(`onToolCall:${name}`)
+        },
+      },
+    })
+
+    // Config & inline provider presence
+    const provs = await pigu.providers.list()
+    expect(provs.some((p) => p.id === "inline-mock")).toBe(true)
+    await pigu.config.update({ sdkTestFlag: true })
+    expect(await pigu.config.get()).toBeDefined()
+
+    // Multi-tenant namespace isolation for memory & sessions
+    await pigu.memory.upsert({
+      scope: "global",
+      namespace: "user_alice",
+      title: "Alice Pref",
+      content: "ALICE-SECRET-PREF",
+    })
+    await pigu.memory.upsert({
+      scope: "global",
+      namespace: "user_bob",
+      title: "Bob Pref",
+      content: "BOB-SECRET-PREF",
+    })
+
+    const aliceSession = await pigu.sessions.create({
+      namespace: "user_alice",
+      toolProfile: "full", // Server ceiling is "chat" -> cannot escalate to host tools!
+      title: "Alice Chat",
+      model: { providerID: "inline-mock", id: "inline-chat" },
+    })
+    const bobSession = await pigu.sessions.create({
+      namespace: "user_bob",
+      title: "Bob Chat",
+      model: { providerID: "inline-mock", id: "inline-chat" },
+    })
+    expect(aliceSession.namespace).toBe("user_alice")
+    expect(bobSession.namespace).toBe("user_bob")
+
+    const aliceList = await pigu.sessions.list({ namespace: "user_alice" })
+    expect(aliceList.data.map((s) => s.id)).toEqual([aliceSession.id])
+    const bobList = await pigu.sessions.list({ namespace: "user_bob" })
+    expect(bobList.data.map((s) => s.id)).toEqual([bobSession.id])
+
+    // Moderation hook rejects forbidden prompt before touching kernel
+    await expect(pigu.sessions.ask(aliceSession.id, "please say FORBIDDEN_WORD")).rejects.toThrow(
+      "Blocked by moderation hook",
+    )
+    expect(blockedCount).toBe(1)
+
+    // Register custom SDK tool + send PNG attachment + responseFormat json_schema
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    )
+    const pngPath = path.join(ws, "pixel.png")
+    writeFileSync(pngPath, tinyPng)
+    const attachment = await attachmentFromFile(pngPath)
+    expect(attachment.mime).toBe("image/png")
+
+    const res = await pigu.sessions.ask(aliceSession.id, {
+      text: "Analyze this image in JSON",
+      files: [attachment],
+      reasoningEffort: "low",
+      responseFormat: {
+        type: "json_schema",
+        name: "audit_reply",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            hasBash: { type: "boolean" },
+            hasImage: { type: "boolean" },
+            hasAliceMem: { type: "boolean" },
+            hasBobMem: { type: "boolean" },
+          },
+          required: ["ok", "hasBash", "hasImage", "hasAliceMem", "hasBobMem"],
+        },
+      },
+    })
+
+    expect(res.outcome).toBe("succeeded")
+    expect(res.usage.input).toBe(120)
+    expect(res.usage.output).toBe(30)
+    expect(res.usage.total).toBe(150)
+    expect(isJsonObject(res.json)).toBe(true)
+    if (isJsonObject(res.json)) {
+      expect(res.json.ok).toBe(true)
+      expect(res.json.hasBash).toBe(false) // Host bash tool blocked by chat ceiling!
+      expect(res.json.hasImage).toBe(true) // Multimodal image attachment reached provider!
+      expect(res.json.hasAliceMem).toBe(true) // Alice saw her own memory!
+      expect(res.json.hasBobMem).toBe(false) // Alice NEVER saw Bob's memory!
+    }
+    expect(hookEvents).toContain("beforePrompt")
+    expect(hookEvents).toContain("afterTurn:150")
+
+    // Zero-port RPC parity + chat profile blocking fs.list
+    const rpcData = path.join(tmpRoot, "v13-rpc-data")
+    Bun.spawnSync(["mkdir", "-p", rpcData])
+    await using rpc = await Pigu.rpc({
+      bin: piguBin,
+      directory: ws,
+      dataDir: rpcData,
+      configDir: emptyCfg,
+      toolProfile: "chat",
+      namespace: "rpc_tenant",
+      autoApprove: true,
+      providers: [
+        {
+          id: "rpc-mock",
+          protocol: "openai-chat",
+          apiKey: "rpc-key",
+          baseUrl: mock.baseUrl,
+          models: ["rpc-chat"],
+          defaultModel: "rpc-chat",
+        },
+      ],
+    })
+    const init = await rpc.initialize()
+    expect(init.toolProfile).toBe("chat")
+    expect(init.namespace).toBe("rpc_tenant")
+    await rpc.memory.upsert({
+      scope: "global",
+      namespace: "rpc_tenant",
+      title: "RPC Mem",
+      content: "RPC isolated memory",
+    })
+    const rpcMemSnap = await rpc.memory.snapshot({ namespace: "rpc_tenant" })
+    expect(Array.isArray(rpcMemSnap.items) && rpcMemSnap.items.length === 1).toBe(true)
+    expect(Array.isArray(await rpc.websearch.providers())).toBe(true)
+    await expect(rpc.fs.list()).rejects.toThrow("disabled under toolProfile")
+  })
+
+  test("ensurePiguBinary downloads pure-CLI archive, verifies SHA-256, and rejects tampered checksums", async () => {
+    const dlTmp = path.join(tmpRoot, "dl-test")
+    const stageBin = path.join(dlTmp, "stage", "bin")
+    const archiveDir = path.join(dlTmp, "archive")
+    const cacheDir = path.join(dlTmp, "cache")
+    Bun.spawnSync(["mkdir", "-p", stageBin, archiveDir, cacheDir])
+
+    const exeName = process.platform === "win32" ? "pigu.exe" : "pigu"
+    const arch = process.arch === "arm64" ? "arm64" : "x64"
+    const osSlug = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux"
+    const assetName =
+      process.platform === "win32" ? "pigu-cli-windows-x64.zip" : `pigu-cli-${osSlug}-${arch}.tar.gz`
+
+    writeFileSync(path.join(stageBin, exeName), "#!/bin/sh\necho pigu-stub\n", "utf8")
+    const archivePath = path.join(archiveDir, assetName)
+    if (process.platform !== "win32") {
+      const tarRes = Bun.spawnSync(["tar", "-czf", archivePath, "-C", path.join(dlTmp, "stage"), "."])
+      expect(tarRes.exitCode).toBe(0)
+      const archiveBytes = readFileSync(archivePath)
+      const sha = createHash("sha256").update(archiveBytes).digest("hex")
+      let serveBadHash = false
+
+      const dlServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const pathname = new URL(req.url).pathname
+          if (pathname === `/${assetName}`) {
+            return new Response(archiveBytes)
+          }
+          if (pathname === "/SHA256SUMS.txt") {
+            const hashToServe = serveBadHash ? "0".repeat(64) : sha
+            return new Response(`${hashToServe}  ${assetName}\n`)
+          }
+          return new Response("Not Found", { status: 404 })
+        },
+      })
+
+      try {
+        const base = `http://127.0.0.1:${dlServer.port}`
+        const installed = await ensurePiguBinary({
+          version: "1.3.0-test",
+          downloadBaseUrl: base,
+          cacheDir,
+          verifySha256: true,
+        })
+        expect(installed.endsWith(exeName)).toBe(true)
+        expect(readFileSync(installed, "utf8")).toContain("pigu-stub")
+
+        // Tampered checksum must fail
+        serveBadHash = true
+        await expect(
+          ensurePiguBinary({
+            version: "1.3.0-bad",
+            downloadBaseUrl: base,
+            cacheDir,
+            verifySha256: true,
+          }),
+        ).rejects.toThrow("SHA-256 mismatch")
+      } finally {
+        dlServer.stop(true)
+      }
+    }
   })
 })

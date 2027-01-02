@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use pigu_schema::provider::ModelRef;
-use pigu_schema::session::TokenUsage;
+use pigu_schema::session::{ResponseFormat, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -15,7 +15,7 @@ use crate::error::ProviderResult;
 /// Tool schema advertised to the model during an LLM step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
-    /// Unique tool name (e.g. `"read"`, `"shell"`, `"vscode_open_file"`).
+    /// Unique tool name (e.g. `"read"`, `"shell"`, `"render_html"`).
     pub name: String,
     /// Human-readable description of when and how to call the tool.
     pub description: String,
@@ -129,6 +129,8 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     /// Optional sampling temperature.
     pub temperature: Option<f64>,
+    /// Optional structured output format constraint (`text`, `json_object`, or `json_schema`).
+    pub response_format: Option<ResponseFormat>,
     /// Workspace working directory (used by native CLI engines).
     pub cwd: PathBuf,
     /// Owning Pigu session ID.

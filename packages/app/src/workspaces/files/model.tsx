@@ -344,6 +344,87 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
       void serverSDK.api.experimental.file.unwatch({ path: file, location: { directory: scope() } }).catch(() => {})
     }
 
+    const parentDir = (normalized: string) => {
+      const clean = normalized.replace(/\/+$/, "")
+      const idx = clean.lastIndexOf("/")
+
+      return idx === -1 ? "" : clean.slice(0, idx)
+    }
+
+    const refreshTreeParent = async (normalized: string) => {
+      const parent = parentDir(normalized)
+
+      if (parent === "" || tree.isLoaded(parent)) await tree.listDir(parent, { force: true })
+    }
+
+    const evictSubtree = (normalized: string) => {
+      const current = unwrap(store).machine
+
+      if (current.status !== "active") return
+      const clean = normalized.replace(/\/+$/, "")
+      const prefix = `${clean}/`
+      const paths = Object.keys(current.files).filter((key) => key === clean || key.startsWith(prefix))
+
+      if (paths.length > 0) dispatch({ type: "cache.evicted", paths })
+    }
+
+    const writeFileContent = async (input: string, content: string) => {
+      const file = path.normalize(input)
+
+      if (!file || isVirtualSkill(file)) throw new Error("Cannot write virtual or empty file path")
+
+      const existed = fileEntry(file) !== undefined
+      const payload = new TextEncoder().encode(content)
+      const directory = scope()
+
+      await serverSDK.api.experimental.file.write({
+        path: file,
+        location: { directory },
+        payload,
+      })
+
+      dispatch({
+        type: "content.written",
+        path: file,
+        content: { type: "text", content, mimeType: artifactMime(file) },
+      })
+
+      if (!existed) await refreshTreeParent(file)
+    }
+
+    const mkdir = async (input: string) => {
+      const target = path.normalize(input)
+
+      if (!target || path.absolute(target)) throw new Error("Directory path must stay within the workspace")
+
+      await serverSDK.api.experimental.file.mkdir({ path: target, location: { directory: scope() } })
+      await refreshTreeParent(target)
+    }
+
+    const removeEntry = async (input: string) => {
+      const target = path.normalize(input)
+
+      if (!target || path.absolute(target)) throw new Error("Path must stay within the workspace")
+
+      await serverSDK.api.experimental.file.remove({ path: target, location: { directory: scope() } })
+      evictSubtree(target)
+      await refreshTreeParent(target)
+    }
+
+    const renameEntry = async (fromInput: string, toInput: string) => {
+      const from = path.normalize(fromInput)
+      const to = path.normalize(toInput)
+
+      if (!from || !to || path.absolute(from) || path.absolute(to))
+        throw new Error("Paths must stay within the workspace")
+
+      await serverSDK.api.experimental.file.rename({ from, to, location: { directory: scope() } })
+      evictSubtree(from)
+      await refreshTreeParent(from)
+
+      if (parentDir(to) !== parentDir(from)) await refreshTreeParent(to)
+    }
+
     createEffect(() => {
       const stop = serverSDK.event.on("server.connected", () => attachment.files.opened().forEach(watch))
 
@@ -396,6 +477,10 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
       watch,
       unwatch,
       exists,
+      write: writeFileContent,
+      mkdir,
+      remove: removeEntry,
+      rename: renameEntry,
       scrollTop,
       scrollLeft,
       setScrollTop,

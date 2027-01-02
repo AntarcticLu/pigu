@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use pigu_schema::provider::ProviderProtocol;
-use pigu_schema::session::{TokenCacheUsage, TokenUsage};
+use pigu_schema::session::{ResponseFormat, TokenCacheUsage, TokenUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,8 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
         }
     };
 
+    let include_fn_call_id = !is_gemini_v1_or_v2(&request.model.id);
+
     for msg in &request.messages {
         match msg {
             ChatMessage::ToolResult {
@@ -77,7 +79,8 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
                         "is_error": is_error,
                     }
                 });
-                if !tool_call_id.is_empty()
+                if include_fn_call_id
+                    && !tool_call_id.is_empty()
                     && let Some(map) = resp_obj.as_object_mut()
                 {
                     map.insert("id".to_owned(), Value::String(tool_call_id.clone()));
@@ -85,7 +88,10 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
                 pending_fn_responses.push(json!({ "functionResponse": resp_obj }));
             }
             ChatMessage::User(parts) => {
-                let mut gparts = std::mem::take(&mut pending_fn_responses);
+                // Keep functionResponse parts in their own pure user turn (Gemini rejects
+                // mixing functionResponse and text/inlineData in a single content entry).
+                flush_fn_responses(&mut contents, &mut pending_fn_responses);
+                let mut gparts = Vec::new();
                 for p in parts {
                     match p {
                         UserContentPart::Text(t) => gparts.push(json!({ "text": t })),
@@ -97,7 +103,29 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
                         }
                     }
                 }
-                contents.push(json!({ "role": "user", "parts": gparts }));
+                if gparts.is_empty() {
+                    continue;
+                }
+                // Merge consecutive non-functionResponse user turns into one user entry.
+                let can_merge_prev = contents.last().is_some_and(|prev| {
+                    prev.get("role").and_then(Value::as_str) == Some("user")
+                        && prev
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                !arr.iter().any(|p| p.get("functionResponse").is_some())
+                            })
+                });
+                if can_merge_prev
+                    && let Some(prev_parts) = contents
+                        .last_mut()
+                        .and_then(|prev| prev.get_mut("parts"))
+                        .and_then(Value::as_array_mut)
+                {
+                    prev_parts.extend(gparts);
+                } else {
+                    contents.push(json!({ "role": "user", "parts": gparts }));
+                }
             }
             ChatMessage::Assistant(blocks) => {
                 flush_fn_responses(&mut contents, &mut pending_fn_responses);
@@ -134,7 +162,8 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
                                 "name": name,
                                 "args": arguments,
                             });
-                            if !id.is_empty()
+                            if include_fn_call_id
+                                && !id.is_empty()
                                 && let Some(map) = fc.as_object_mut()
                             {
                                 map.insert("id".to_owned(), Value::String(id.clone()));
@@ -190,6 +219,27 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
     {
         apply_gemini_thinking_variant(&mut gen_cfg, &request.model.id, variant);
     }
+    if let Some(ref fmt) = request.response_format {
+        match fmt {
+            ResponseFormat::Text => {}
+            ResponseFormat::JsonObject => {
+                gen_cfg.insert(
+                    "responseMimeType".to_owned(),
+                    Value::String("application/json".to_owned()),
+                );
+            }
+            ResponseFormat::JsonSchema { schema, .. } => {
+                gen_cfg.insert(
+                    "responseMimeType".to_owned(),
+                    Value::String("application/json".to_owned()),
+                );
+                gen_cfg.insert(
+                    "responseSchema".to_owned(),
+                    sanitize_tool_schema(schema, ProviderProtocol::Gemini),
+                );
+            }
+        }
+    }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
     }
@@ -215,17 +265,33 @@ fn build_gemini_body(request: &ChatRequest) -> Value {
     Value::Object(body)
 }
 
+fn is_gemini_v1_or_v2(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("gemini-1") || lower.contains("gemini-2") || lower.contains("gemini-live-2")
+}
+
 fn apply_gemini_thinking_variant(
     gen_cfg: &mut serde_json::Map<String, Value>,
     model_id: &str,
     variant: &str,
 ) {
     let lower = variant.to_ascii_lowercase();
+    let lower_model = model_id.to_ascii_lowercase();
+    let is_2_5 = lower_model.contains("2.5") || lower_model.contains("2-5");
     if lower == "none" {
-        gen_cfg.insert(
-            "thinkingConfig".to_owned(),
-            json!({ "includeThoughts": false, "thinkingBudget": 0 }),
-        );
+        if is_2_5 {
+            // Gemini 2.5 Pro enforces minimum thinkingBudget >= 128; Flash accepts 0.
+            let min_budget = if lower_model.contains("pro") { 128 } else { 0 };
+            gen_cfg.insert(
+                "thinkingConfig".to_owned(),
+                json!({ "includeThoughts": false, "thinkingBudget": min_budget }),
+            );
+        } else {
+            gen_cfg.insert(
+                "thinkingConfig".to_owned(),
+                json!({ "includeThoughts": false, "thinkingLevel": "LOW" }),
+            );
+        }
         return;
     }
     if !matches!(
@@ -234,8 +300,7 @@ fn apply_gemini_thinking_variant(
     ) {
         return;
     }
-    let lower_model = model_id.to_ascii_lowercase();
-    if lower_model.contains("2.5") || lower_model.contains("2-5") {
+    if is_2_5 {
         let budget: u32 = match lower.as_str() {
             "minimal" | "low" => 2_048,
             "medium" => 8_192,
@@ -570,6 +635,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_g".into(),
             native_session_id: None,

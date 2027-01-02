@@ -1,6 +1,16 @@
 import { abort } from "@opencode/util/abort"
 import { isLineRangeHash, parsePathLineSuffix } from "@opencode/util/path"
-import type { ReadMarkdownImage } from "../context/markdown"
+import type { ReadMarkdownImage, ReadMarkdownMedia } from "../context/markdown"
+
+const MEDIA_IMAGE_URI_PATTERN = /^media:[0-9a-f]{64}$/i
+
+export function mediaImageUri(source: string) {
+  const value = source.trim()
+
+  if (!MEDIA_IMAGE_URI_PATTERN.test(value)) return
+
+  return `media:${value.slice(6).toLowerCase()}`
+}
 
 export function localImagePath(source: string) {
   // Marked percent-encodes image sources, so `C:\tmp\chart.png` arrives as `C:%5Ctmp%5Cchart.png`.
@@ -63,61 +73,100 @@ function decodePath(value: string) {
   }
 }
 
-type ImageEntry = { controller: AbortController; result: Promise<string | undefined>; url?: string }
+type ImageEntry = {
+  controller: AbortController
+  result: Promise<string | undefined>
+  ownedObjectUrl?: string
+}
 
-export function createMarkdownImages(read: ReadMarkdownImage) {
+export function createMarkdownImages(read?: ReadMarkdownImage, readMedia?: ReadMarkdownMedia) {
   const entries = new Map<string, ImageEntry>()
 
   return {
     update(root: HTMLElement) {
-      const images = Array.from(root.querySelectorAll<HTMLImageElement>("img[data-local-image]"))
-      const paths = new Set(images.map((image) => image.dataset.localImage))
-      entries.forEach((entry, path) => {
-        if (paths.has(path)) return
+      const localImages = read ? Array.from(root.querySelectorAll<HTMLImageElement>("img[data-local-image]")) : []
+      const mediaImages = readMedia ? Array.from(root.querySelectorAll<HTMLImageElement>("img[data-media-image]")) : []
+      const activeKeys = new Set<string>([
+        ...localImages.flatMap((image) => (image.dataset.localImage ? [`local:${image.dataset.localImage}`] : [])),
+        ...mediaImages.flatMap((image) => (image.dataset.mediaImage ? [`media:${image.dataset.mediaImage}`] : [])),
+      ])
+
+      entries.forEach((entry, key) => {
+        if (activeKeys.has(key)) return
         abort(entry.controller)
 
-        if (entry.url) URL.revokeObjectURL(entry.url)
-        entries.delete(path)
+        if (entry.ownedObjectUrl) URL.revokeObjectURL(entry.ownedObjectUrl)
+        entries.delete(key)
       })
-      images.forEach((image) => {
-        const path = image.dataset.localImage
 
-        if (!path) return
-        const existing = entries.get(path)
+      if (read) {
+        localImages.forEach((image) => {
+          const path = image.dataset.localImage
 
-        const entry: ImageEntry = existing ?? {
-          controller: new AbortController(),
-          result: Promise.resolve(undefined),
-        }
+          if (!path) return
+          const key = `local:${path}`
+          const existing = entries.get(key)
 
-        if (!existing) {
-          entries.set(path, entry)
-          entry.result = read(path, entry.controller.signal)
-            .then(async (blob) => {
-              if (!blob || entry.controller.signal.aborted) return
+          const entry: ImageEntry = existing ?? {
+            controller: new AbortController(),
+            result: Promise.resolve(undefined),
+          }
 
-              // SVG documents must not inherit the app origin if opened outside the image element.
-              if (blob.type === "image/svg+xml")
-                return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await blob.text())}`
-              entry.url = URL.createObjectURL(blob)
+          if (!existing) {
+            entries.set(key, entry)
+            entry.result = read(path, entry.controller.signal)
+              .then(async (blob) => {
+                if (!blob || entry.controller.signal.aborted) return
 
-              return entry.url
-            })
-            .catch(() => undefined)
-        }
+                // SVG documents must not inherit the app origin if opened outside the image element.
+                if (blob.type === "image/svg+xml")
+                  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await blob.text())}`
+                entry.ownedObjectUrl = URL.createObjectURL(blob)
 
-        void entry.result.then((url) => {
-          if (!url || entry.controller.signal.aborted || !root.contains(image) || image.dataset.localImage !== path)
-            return
-          image.src = url
+                return entry.ownedObjectUrl
+              })
+              .catch(() => undefined)
+          }
+
+          void entry.result.then((url) => {
+            if (!url || entry.controller.signal.aborted || !root.contains(image) || image.dataset.localImage !== path)
+              return
+            image.src = url
+          })
         })
-      })
+      }
+
+      if (readMedia) {
+        mediaImages.forEach((image) => {
+          const uri = image.dataset.mediaImage
+
+          if (!uri) return
+          const key = `media:${uri}`
+          const existing = entries.get(key)
+
+          const entry: ImageEntry = existing ?? {
+            controller: new AbortController(),
+            result: Promise.resolve(undefined),
+          }
+
+          if (!existing) {
+            entries.set(key, entry)
+            entry.result = readMedia(uri, "image/png", entry.controller.signal).catch(() => undefined)
+          }
+
+          void entry.result.then((url) => {
+            if (!url || entry.controller.signal.aborted || !root.contains(image) || image.dataset.mediaImage !== uri)
+              return
+            image.src = url
+          })
+        })
+      }
     },
     dispose() {
       entries.forEach((entry) => {
         abort(entry.controller)
 
-        if (entry.url) URL.revokeObjectURL(entry.url)
+        if (entry.ownedObjectUrl) URL.revokeObjectURL(entry.ownedObjectUrl)
       })
       entries.clear()
     },

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use pigu_schema::provider::ProviderProtocol;
-use pigu_schema::session::{TokenCacheUsage, TokenUsage};
+use pigu_schema::session::{ResponseFormat, TokenCacheUsage, TokenUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -194,6 +194,7 @@ fn build_responses_body(request: &ChatRequest, base_url: &str) -> Value {
             Value::String(request.session_id.clone()),
         );
     }
+    let mut reasoning_configured = false;
     if let Some(variant) = request
         .model
         .variant
@@ -216,6 +217,40 @@ fn build_responses_body(request: &ChatRequest, base_url: &str) -> Value {
                 json!({ "effort": effort, "summary": "auto" }),
             );
             body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+            reasoning_configured = true;
+        }
+    }
+    if !reasoning_configured && is_reasoning_responses_model(&request.model.id) {
+        body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+    }
+    if let Some(ref fmt) = request.response_format {
+        match fmt {
+            ResponseFormat::Text => {}
+            ResponseFormat::JsonObject => {
+                body.insert(
+                    "text".to_owned(),
+                    json!({ "format": { "type": "json_object" } }),
+                );
+            }
+            ResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                strict,
+            } => {
+                let mut fmt_obj = json!({
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                    "strict": strict.unwrap_or(true),
+                });
+                if let Some(desc) = description.as_deref().filter(|s| !s.trim().is_empty())
+                    && let Some(map) = fmt_obj.as_object_mut()
+                {
+                    map.insert("description".to_owned(), Value::String(desc.to_owned()));
+                }
+                body.insert("text".to_owned(), json!({ "format": fmt_obj }));
+            }
         }
     }
     if !request.tools.is_empty() {
@@ -336,6 +371,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut parser = SseParser::new();
         let mut calls: BTreeMap<String, PendingFunctionCall> = BTreeMap::new();
         let mut emitted_any_tool = false;
+        let mut finish_reason: Option<String> = None;
         let mut byte_stream = resp.bytes_stream();
         let idle_timeout = stream_idle_timeout();
 
@@ -349,6 +385,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                     &frame.data,
                     &mut calls,
                     &mut emitted_any_tool,
+                    &mut finish_reason,
                     &tx,
                 )
                 .await?;
@@ -361,6 +398,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                 &frame.data,
                 &mut calls,
                 &mut emitted_any_tool,
+                &mut finish_reason,
                 &tx,
             )
             .await?;
@@ -391,10 +429,59 @@ impl LlmProvider for OpenAiResponsesProvider {
         let reason = if emitted_any_tool {
             "tool-calls".to_owned()
         } else {
-            "stop".to_owned()
+            finish_reason.unwrap_or_else(|| "stop".to_owned())
         };
         let _ = tx.send(Ok(StreamChunk::Finish { reason })).await;
         Ok(())
+    }
+}
+
+fn is_reasoning_responses_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("gpt-5")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("/o1")
+        || lower.contains("/o3")
+        || lower.contains("/o4")
+}
+
+async fn emit_responses_usage(val: &Value, tx: &mpsc::Sender<ProviderResult<StreamChunk>>) {
+    if let Some(usage) = val
+        .get("response")
+        .and_then(|r| r.get("usage"))
+        .and_then(Value::as_object)
+    {
+        let input = usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning = usage
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let _ = tx
+            .send(Ok(StreamChunk::Usage(TokenUsage {
+                input,
+                output,
+                reasoning,
+                cache: TokenCacheUsage {
+                    read: cache_read,
+                    write: 0,
+                },
+            })))
+            .await;
     }
 }
 
@@ -404,6 +491,7 @@ async fn handle_responses_frame(
     raw_data: &str,
     calls: &mut BTreeMap<String, PendingFunctionCall>,
     emitted_any_tool: &mut bool,
+    finish_reason: &mut Option<String>,
     tx: &mpsc::Sender<ProviderResult<StreamChunk>>,
 ) -> ProviderResult<()> {
     let trimmed = raw_data.trim();
@@ -429,29 +517,90 @@ async fn handle_responses_frame(
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| err_obj.to_string(), ToOwned::to_owned);
+            let code = err_obj
+                .get("code")
+                .or_else(|| err_obj.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (status, should_retry) = match code {
+                "rate_limit_exceeded" | "rate_limit_error" => (429, None),
+                "insufficient_quota" | "billing_hard_limit_reached" => (429, Some(false)),
+                "authentication_error" | "invalid_api_key" => (401, Some(false)),
+                "permission_error" | "forbidden" => (403, Some(false)),
+                "not_found" | "model_not_found" => (404, Some(false)),
+                "invalid_request_error"
+                | "context_length_exceeded"
+                | "content_policy_violation"
+                | "invalid_prompt" => (400, Some(false)),
+                _ => (502, None),
+            };
             return Err(ProviderError::HttpStatus {
                 provider_id: provider_id.to_owned(),
-                status: 502,
+                status,
                 body: msg,
                 retry_after_ms: None,
-                should_retry: None,
+                should_retry,
             });
         }
         "response.output_item.done" => {
-            if let Some(item) = val.get("item")
-                && item.get("type").and_then(Value::as_str) == Some("reasoning")
-                && let Some(enc) = item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            {
-                let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-                let _ = tx
-                    .send(Ok(StreamChunk::ReasoningMetadata(json!({
-                        "encryptedContent": enc,
-                        "itemId": item_id,
-                    }))))
-                    .await;
+            if let Some(item) = val.get("item") {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => {
+                        if let Some(enc) = item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let item_id =
+                                item.get("id").and_then(Value::as_str).unwrap_or_default();
+                            let _ = tx
+                                .send(Ok(StreamChunk::ReasoningMetadata(json!({
+                                    "encryptedContent": enc,
+                                    "itemId": item_id,
+                                }))))
+                                .await;
+                        }
+                    }
+                    Some("function_call") => {
+                        let key = item
+                            .get("id")
+                            .or_else(|| item.get("call_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0")
+                            .to_owned();
+                        let entry = calls.entry(key.clone()).or_default();
+                        if let Some(cid) = item.get("call_id").and_then(Value::as_str) {
+                            cid.clone_into(&mut entry.call_id);
+                        }
+                        if let Some(name) = item.get("name").and_then(Value::as_str) {
+                            name.clone_into(&mut entry.name);
+                        }
+                        if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                            && !args.is_empty()
+                        {
+                            args.clone_into(&mut entry.arguments_raw);
+                        }
+                        if !entry.emitted && !entry.name.is_empty() {
+                            entry.emitted = true;
+                            *emitted_any_tool = true;
+                            let id = if entry.call_id.is_empty() {
+                                key
+                            } else {
+                                entry.call_id.clone()
+                            };
+                            let arguments = serde_json::from_str(&entry.arguments_raw)
+                                .unwrap_or_else(|_| json!({}));
+                            let _ = tx
+                                .send(Ok(StreamChunk::ToolCall {
+                                    id,
+                                    name: entry.name.clone(),
+                                    arguments,
+                                }))
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         "response.output_text.delta" => {
@@ -486,6 +635,11 @@ async fn handle_responses_frame(
                 }
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
                     name.clone_into(&mut entry.name);
+                }
+                if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                    && !args.is_empty()
+                {
+                    args.clone_into(&mut entry.arguments_raw);
                 }
             }
         }
@@ -532,40 +686,17 @@ async fn handle_responses_frame(
             }
         }
         "response.completed" => {
-            if let Some(usage) = val
+            emit_responses_usage(&val, tx).await;
+        }
+        "response.incomplete" => {
+            emit_responses_usage(&val, tx).await;
+            let incomplete_reason = val
                 .get("response")
-                .and_then(|r| r.get("usage"))
-                .and_then(Value::as_object)
-            {
-                let input = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let reasoning = usage
-                    .get("output_tokens_details")
-                    .and_then(|d| d.get("reasoning_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_read = usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let _ = tx
-                    .send(Ok(StreamChunk::Usage(TokenUsage {
-                        input,
-                        output,
-                        reasoning,
-                        cache: TokenCacheUsage {
-                            read: cache_read,
-                            write: 0,
-                        },
-                    })))
-                    .await;
+                .and_then(|r| r.get("incomplete_details"))
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str);
+            if incomplete_reason == Some("max_output_tokens") {
+                *finish_reason = Some("length".to_owned());
             }
         }
         _ => {}
@@ -626,6 +757,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
             cwd: PathBuf::from("/tmp"),
             session_id: "ses_r".into(),
             native_session_id: None,

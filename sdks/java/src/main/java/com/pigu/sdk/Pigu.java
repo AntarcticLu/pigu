@@ -29,11 +29,7 @@ public final class Pigu {
     /** Spawns an ephemeral loopback {@code pigu serve} kernel and returns an authenticated {@link PiguClient}. */
     public static PiguClient spawn(PiguSpawnOptions options) {
         PiguSpawnOptions opts = options != null ? options : PiguSpawnOptions.defaults();
-        String executable = opts.bin();
-        if (executable == null || executable.isEmpty()) {
-            String envBin = System.getenv("PIGU_BIN");
-            executable = (envBin != null && !envBin.isEmpty()) ? envBin : "pigu";
-        }
+        String executable = PiguBinary.resolveBinary(opts);
         String password = opts.password();
         if (password == null || password.isEmpty()) {
             byte[] buf = new byte[16];
@@ -54,8 +50,20 @@ public final class Pigu {
             args.add("--data-dir");
             args.add(opts.dataDir());
         }
+        if (opts.configDir() != null && !opts.configDir().isEmpty()) {
+            args.add("--config-dir");
+            args.add(opts.configDir());
+        }
         if (opts.autoApprove()) {
             args.add("--auto-approve");
+        }
+        if (opts.toolProfile() != null && !opts.toolProfile().isEmpty()) {
+            args.add("--tool-profile");
+            args.add(opts.toolProfile());
+        }
+        if (opts.namespace() != null && !opts.namespace().isEmpty()) {
+            args.add("--namespace");
+            args.add(opts.namespace());
         }
 
         ProcessBuilder pb = new ProcessBuilder(args);
@@ -120,13 +128,37 @@ public final class Pigu {
                     e);
         }
 
-        return new PiguClient(
+        PiguClient client = new PiguClient(
                 baseUrl,
                 password,
                 opts.directory(),
                 null,
                 Duration.ofMillis(opts.requestTimeoutMs()),
-                proc);
+                proc,
+                opts.beforePrompt(),
+                opts.afterTurn(),
+                opts.onToolCall());
+        if (!opts.providers().isEmpty()) {
+            try {
+                for (Map<String, Object> prov : opts.providers()) {
+                    client.configureProvider(prov);
+                }
+            } catch (RuntimeException err) {
+                client.close();
+                throw err;
+            }
+        }
+        return client;
+    }
+
+    /** Downloads the standalone {@code < 6 MB} pure-Rust CLI binary for the current OS/CPU into cache. */
+    public static String ensureBinary(String version, String downloadBaseUrl) {
+        return PiguBinary.ensureBinary(version, downloadBaseUrl, null, true);
+    }
+
+    /** Loads a local image or file as an inline {@code data:} URI attachment ready for {@code sessions().prompt/ask}. */
+    public static Map<String, Object> attachmentFromFile(Path filePath, String mimeOverride) {
+        return PiguBinary.attachmentFromFile(filePath, mimeOverride);
     }
 
     /** Connects to an already-running Pigu server (explicit URL or auto-discovered {@code service.json}). */

@@ -53,6 +53,7 @@ import {
   type MarkdownCodeBlocks,
   type OpenMarkdownLocalFile,
   type ReadMarkdownImage,
+  type ReadMarkdownMedia,
   type MarkdownLocalFileExists,
 } from "../context/markdown"
 import { createMarkdownImages } from "./markdown-image"
@@ -991,6 +992,7 @@ export function Markdown(
   let fragmentLinkCleanup: (() => void) | undefined
   let mermaidPreviewCleanup: (() => void) | undefined
   let readImage: ReadMarkdownImage | undefined
+  let readMedia: ReadMarkdownMedia | undefined
   let images: ReturnType<typeof createMarkdownImages> | undefined
 
   createEffect(() => {
@@ -1003,10 +1005,11 @@ export function Markdown(
 
     if (isServer) return
 
-    if (readImage !== markdown?.readImage) {
+    if (readImage !== markdown?.readImage || readMedia !== markdown?.readMedia) {
       images?.dispose()
       readImage = markdown?.readImage
-      images = readImage ? createMarkdownImages(readImage) : undefined
+      readMedia = markdown?.readMedia
+      images = readImage || readMedia ? createMarkdownImages(readImage, readMedia) : undefined
     }
 
     delete container.dataset.markdownReady

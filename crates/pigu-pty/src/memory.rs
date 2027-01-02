@@ -53,13 +53,71 @@ struct StateFile {
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     config: MemoryStoreConfig,
+    /// Optional sanitized tenant/user isolation namespace.
+    namespace: Option<String>,
 }
 
 impl MemoryStore {
-    /// Creates a new memory store pointing at `config`.
+    /// Creates a new memory store pointing at `config` (unscoped / single-user local mode).
     #[must_use]
     pub fn new(config: MemoryStoreConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            namespace: None,
+        }
+    }
+
+    /// Sanitizes an arbitrary tenant/user namespace into a safe filesystem path component.
+    /// Returns `None` when empty or containing no valid characters.
+    #[must_use]
+    pub fn sanitize_namespace(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut safe = String::with_capacity(trimmed.len().min(96));
+        for ch in trimmed.chars().take(96) {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                safe.push(ch);
+            } else {
+                safe.push('_');
+            }
+        }
+        let collapsed = safe.trim_matches('.');
+        if collapsed.is_empty() || collapsed == "." || collapsed == ".." {
+            return None;
+        }
+        Some(collapsed.to_owned())
+    }
+
+    /// Returns a namespace-isolated view of this store where all global/project memories and
+    /// state files live exclusively under `<data_dir>/namespaces/<ns>/` and host external
+    /// instruction files (`~/.claude/CLAUDE.md`, `AGENTS.md`, etc.) are never exposed.
+    #[must_use]
+    pub fn for_namespace(&self, namespace: &str) -> Self {
+        let sanitized = Self::sanitize_namespace(namespace);
+        Self {
+            config: self.config.clone(),
+            namespace: sanitized,
+        }
+    }
+
+    /// Resolves either a namespace-isolated view when `namespace` is non-empty, or `self`.
+    #[must_use]
+    pub fn resolve_store(&self, namespace: Option<&str>) -> Self {
+        match namespace.and_then(Self::sanitize_namespace) {
+            Some(ns) => Self {
+                config: self.config.clone(),
+                namespace: Some(ns),
+            },
+            None => self.clone(),
+        }
+    }
+
+    /// Returns the active isolation namespace, if any.
+    #[must_use]
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
     }
 
     /// Computes the Claude/Pigu project slug for a directory path.
@@ -457,11 +515,28 @@ impl MemoryStore {
         Ok(saved)
     }
 
+    fn namespace_root_dir(&self) -> Option<PathBuf> {
+        self.namespace
+            .as_deref()
+            .map(|ns| self.config.data_dir.join("namespaces").join(ns))
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.namespace_root_dir()
+            .unwrap_or_else(|| self.config.data_dir.clone())
+    }
+
     fn global_memory_dir(&self) -> PathBuf {
-        self.config.data_dir.join("memories").join("global")
+        self.state_dir().join("memories").join("global")
     }
 
     fn project_memory_dir(&self, directory: &str) -> PathBuf {
+        if let Some(ns_root) = self.namespace_root_dir() {
+            return ns_root
+                .join("memories")
+                .join("projects")
+                .join(Self::to_project_slug(directory));
+        }
         self.config
             .home_dir
             .join(".claude")
@@ -471,7 +546,7 @@ impl MemoryStore {
     }
 
     fn read_state_map(&self) -> BTreeMap<String, FileFlags> {
-        let state_path = self.config.data_dir.join(STATE_FILENAME);
+        let state_path = self.state_dir().join(STATE_FILENAME);
         let Ok(raw) = std::fs::read_to_string(state_path) else {
             return BTreeMap::new();
         };
@@ -481,9 +556,10 @@ impl MemoryStore {
     }
 
     fn write_state_map(&self, files: &BTreeMap<String, FileFlags>) -> HostResult<()> {
-        std::fs::create_dir_all(&self.config.data_dir)?;
-        let state_path = self.config.data_dir.join(STATE_FILENAME);
-        let tmp_path = self.config.data_dir.join(format!(
+        let dir = self.state_dir();
+        std::fs::create_dir_all(&dir)?;
+        let state_path = dir.join(STATE_FILENAME);
+        let tmp_path = dir.join(format!(
             "{STATE_FILENAME}.{}.{}.tmp",
             std::process::id(),
             now_millis()
@@ -519,12 +595,14 @@ impl MemoryStore {
             None,
             &state_map,
         ));
-        append(read_memory_dir_items(
-            &self.config.home_dir.join(".claude").join("memory"),
-            MemoryScope::Global,
-            None,
-            &state_map,
-        ));
+        if self.namespace.is_none() {
+            append(read_memory_dir_items(
+                &self.config.home_dir.join(".claude").join("memory"),
+                MemoryScope::Global,
+                None,
+                &state_map,
+            ));
+        }
 
         if directory.is_some() || project_root.is_some() {
             for cand in resolve_candidate_project_dirs(directory.unwrap_or(""), project_root) {
@@ -541,16 +619,46 @@ impl MemoryStore {
     }
 
     fn find_by_id(&self, id: &str, state_map: &BTreeMap<String, FileFlags>) -> Option<MemoryItem> {
-        for dir in [
-            self.global_memory_dir(),
-            self.config.home_dir.join(".claude").join("memory"),
-        ] {
-            if let Some(found) = read_memory_dir_items(&dir, MemoryScope::Global, None, state_map)
-                .into_iter()
-                .find(|item| item.id == id)
-            {
-                return Some(found);
+        if let Some(found) = read_memory_dir_items(
+            &self.global_memory_dir(),
+            MemoryScope::Global,
+            None,
+            state_map,
+        )
+        .into_iter()
+        .find(|item| item.id == id)
+        {
+            return Some(found);
+        }
+
+        if let Some(ns_root) = self.namespace_root_dir() {
+            let projects_root = ns_root.join("memories").join("projects");
+            let Ok(entries) = std::fs::read_dir(projects_root) else {
+                return None;
+            };
+            for entry in entries.flatten() {
+                let mem_dir = entry.path();
+                if let Some(found) =
+                    read_memory_dir_items(&mem_dir, MemoryScope::Project, None, state_map)
+                        .into_iter()
+                        .find(|item| item.id == id)
+                {
+                    return Some(found);
+                }
             }
+            return None;
+        }
+
+        if let Some(found) = read_memory_dir_items(
+            &self.config.home_dir.join(".claude").join("memory"),
+            MemoryScope::Global,
+            None,
+            state_map,
+        )
+        .into_iter()
+        .find(|item| item.id == id)
+        {
+            return Some(found);
         }
 
         let projects_root = self.config.home_dir.join(".claude").join("projects");
@@ -575,6 +683,9 @@ impl MemoryStore {
         scope: Option<MemoryScope>,
         directory: Option<&str>,
     ) -> Vec<MemoryExternalFile> {
+        if self.namespace.is_some() {
+            return Vec::new();
+        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
 
@@ -953,6 +1064,7 @@ fn parse_external_markdown(
             pinned: None,
             source: Some("imported".into()),
             session_id: None,
+            namespace: None,
         }];
     }
 
@@ -1006,6 +1118,7 @@ fn parse_external_markdown(
                 pinned: None,
                 source: Some("imported".into()),
                 session_id: None,
+                namespace: None,
             }
         })
         .collect()
@@ -1298,6 +1411,7 @@ mod tests {
                     pinned: Some(true),
                     source: None,
                     session_id: None,
+                    namespace: None,
                 },
             )
             .unwrap();
@@ -1316,6 +1430,7 @@ mod tests {
                 id: saved.id.clone(),
                 enabled: Some(false),
                 pinned: Some(false),
+                namespace: None,
             })
             .unwrap()
             .unwrap();
@@ -1326,5 +1441,68 @@ mod tests {
             .snapshot(&repo_str, &MemorySnapshotInput::default())
             .unwrap();
         assert_eq!(after.items.len(), 0);
+    }
+
+    #[test]
+    fn namespace_isolation_prevents_cross_tenant_and_host_leakage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# Host Secret Instructions\n").unwrap();
+
+        let root = MemoryStore::new(MemoryStoreConfig {
+            data_dir: data,
+            home_dir: home,
+            config_dir: config,
+        });
+        let repo_str = repo.display().to_string();
+
+        let alice = root.for_namespace("user_alice");
+        let bob = root.for_namespace("user_bob");
+
+        let alice_mem = alice
+            .upsert(
+                &repo_str,
+                &MemoryUpsertInput {
+                    id: None,
+                    scope: MemoryScope::Global,
+                    directory: None,
+                    file_name: None,
+                    title: "Alice preference".into(),
+                    description: None,
+                    content: "Alice prefers concise bullet replies.".into(),
+                    category: Some(MemoryCategory::Preference),
+                    tags: None,
+                    enabled: Some(true),
+                    pinned: None,
+                    source: Some("ai".into()),
+                    session_id: None,
+                    namespace: Some("user_alice".into()),
+                },
+            )
+            .unwrap();
+
+        let alice_snap = alice
+            .snapshot(&repo_str, &MemorySnapshotInput::default())
+            .unwrap();
+        assert_eq!(alice_snap.items.len(), 1);
+        assert_eq!(
+            alice_snap.external_files.len(),
+            0,
+            "namespaced store must never leak host external instruction files"
+        );
+
+        let bob_snap = bob
+            .snapshot(&repo_str, &MemorySnapshotInput::default())
+            .unwrap();
+        assert_eq!(bob_snap.items.len(), 0);
+        assert_eq!(bob_snap.external_files.len(), 0);
+
+        // Cross-tenant delete must fail cleanly
+        assert!(!bob.remove(&alice_mem.id).unwrap());
+        assert!(alice.remove(&alice_mem.id).unwrap());
     }
 }

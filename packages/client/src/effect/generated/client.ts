@@ -203,6 +203,12 @@ import type {
   FileListOutput,
   FileFindInput,
   FileFindOutput,
+  ExperimentalFileMkdirInput,
+  ExperimentalFileMkdirOutput,
+  ExperimentalFileRemoveInput,
+  ExperimentalFileRemoveOutput,
+  ExperimentalFileRenameInput,
+  ExperimentalFileRenameOutput,
   ExperimentalFileWatchInput,
   ExperimentalFileWatchOutput,
   ExperimentalFileUnwatchInput,
@@ -1409,6 +1415,27 @@ const EndpointFileFind = (raw: RawClient["server.fs"]) => (input: FileFindInput)
 
 const adaptGroupFile = (raw: RawClient["server.fs"]) => ({ list: EndpointFileList(raw), find: EndpointFileFind(raw) })
 
+const EndpointExperimentalFileMkdir = (raw: RawClient["server.fs"]) => (input: ExperimentalFileMkdirInput) =>
+  preserveEffect<ExperimentalFileMkdirOutput>()(
+    raw["fs.mkdir"]({ query: { location: input["location"], path: input["path"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
+  )
+
+const EndpointExperimentalFileRemove = (raw: RawClient["server.fs"]) => (input: ExperimentalFileRemoveInput) =>
+  preserveEffect<ExperimentalFileRemoveOutput>()(
+    raw["fs.remove"]({ query: { location: input["location"], path: input["path"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
+  )
+
+const EndpointExperimentalFileRename = (raw: RawClient["server.fs"]) => (input: ExperimentalFileRenameInput) =>
+  preserveEffect<ExperimentalFileRenameOutput>()(
+    raw["fs.rename"]({ query: { location: input["location"], from: input["from"], to: input["to"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
+  )
+
 const EndpointExperimentalFileWatch = (raw: RawClient["server.fs"]) => (input: ExperimentalFileWatchInput) =>
   preserveEffect<ExperimentalFileWatchOutput>()(
     raw["fs.watch"]({ query: { location: input["location"] }, payload: { path: input["path"] } }).pipe(
@@ -1424,6 +1451,9 @@ const EndpointExperimentalFileUnwatch = (raw: RawClient["server.fs"]) => (input:
   )
 
 const adaptGroupExperimentalFile = (raw: RawClient["server.fs"]) => ({
+  mkdir: EndpointExperimentalFileMkdir(raw),
+  remove: EndpointExperimentalFileRemove(raw),
+  rename: EndpointExperimentalFileRename(raw),
   watch: EndpointExperimentalFileWatch(raw),
   unwatch: EndpointExperimentalFileUnwatch(raw),
 })
@@ -2296,6 +2326,12 @@ const adaptClient = (raw: RawClient) => {
     },
     file: {
       ...client.file,
+      /** @deprecated Use `client.experimental.file.mkdir`. Removed in the next minor. */
+      mkdir: client.experimental.file.mkdir,
+      /** @deprecated Use `client.experimental.file.remove`. Removed in the next minor. */
+      remove: client.experimental.file.remove,
+      /** @deprecated Use `client.experimental.file.rename`. Removed in the next minor. */
+      rename: client.experimental.file.rename,
       /** @deprecated Use `client.experimental.file.watch`. Removed in the next minor. */
       watch: client.experimental.file.watch,
       /** @deprecated Use `client.experimental.file.unwatch`. Removed in the next minor. */

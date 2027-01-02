@@ -142,8 +142,16 @@ pub mod event_types {
     pub const MCP_RESOURCES_CHANGED: &str = "mcp.resources.changed";
     /// Emitted when a location reloads and shuts down prior services.
     pub const LOCATION_SHUTDOWN: &str = "location.shutdown";
-    /// Emitted when project metadata or worktrees change.
+    /// Emitted when project metadata changes.
     pub const PROJECT_UPDATED: &str = "project.updated";
+    /// Emitted when a project's git worktrees are created, removed, or refreshed.
+    pub const WORKTREE_UPDATED: &str = "worktree.updated";
+    /// Emitted when a tracked background shell is created.
+    pub const SHELL_CREATED: &str = "shell.created";
+    /// Emitted when a tracked background shell exits.
+    pub const SHELL_EXITED: &str = "shell.exited";
+    /// Emitted when a tracked background shell is removed.
+    pub const SHELL_DELETED: &str = "shell.deleted";
     /// Emitted when Visual Markdown memory items change.
     pub const MEMORY_CHANGED: &str = "rpc.opencode.memory.changed";
     /// Emitted when `/goal` plugin state changes.

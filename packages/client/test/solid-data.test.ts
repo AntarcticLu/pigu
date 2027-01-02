@@ -330,6 +330,69 @@ test("omits inline tool-result file payloads from read and live tool results whe
   }
 })
 
+test("preserves bounded inline HTML and SVG MCP tool data URIs even when omitToolFileData is enabled", async () => {
+  const htmlUri = `data:text/html;base64,${btoa("<div>MCP Chart</div>")}`
+  const svgUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent("<svg></svg>")}`
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async () =>
+      Response.json({
+        data: [
+          {
+            id: "msg_mcp_ui",
+            type: "assistant",
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            time: { created: 1 },
+            content: [
+              {
+                type: "tool",
+                id: "call_mcp",
+                name: "mcp_chart",
+                time: { created: 1, ran: 1 },
+                state: {
+                  status: "completed",
+                  input: {},
+                  content: [
+                    { type: "file", uri: htmlUri, mime: "text/html", name: "Chart" },
+                    { type: "file", uri: svgUri, mime: "image/svg+xml", name: "Badge" },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+        cursor: {},
+      }),
+  })
+  const setup = createRoot((dispose) => ({
+    data: createData({
+      api: () => api,
+      directory: "/project",
+      omitToolFileData: true,
+      event: { on: () => () => {}, listen: () => () => {} },
+    }),
+    dispose,
+  }))
+  try {
+    await setup.data.session.message.sync("ses_mcp_ui")
+    expect(setup.data.session.message.get("ses_mcp_ui", "msg_mcp_ui")).toMatchObject({
+      content: [
+        {
+          state: {
+            content: [
+              { type: "file", uri: htmlUri, mime: "text/html", name: "Chart" },
+              { type: "file", uri: svgUri, mime: "image/svg+xml", name: "Badge" },
+            ],
+          },
+        },
+      ],
+    })
+  } finally {
+    setup.dispose()
+  }
+})
+
 test("refreshes a loaded session's execution start when it starts running", async () => {
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   const api = OpenCode.make({
