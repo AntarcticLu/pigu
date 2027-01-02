@@ -208,7 +208,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          APK_SRC=$(find packages/desktop-tauri/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1)
+          APK_SRC=$(find packages/desktop-tauri/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | awk 'NR==1{print}')
           if [ -z "$APK_SRC" ]; then
             echo "ERROR: No APK produced under build/outputs/apk"
             find packages/desktop-tauri/src-tauri/gen/android/app/build/outputs -maxdepth 4 || true
@@ -216,18 +216,19 @@ jobs:
           fi
           echo "Found APK: $APK_SRC"
 
-          KEYSTORE_PATH="$RUNNER_TEMP/pigu-release.jks"
+          KEYSTORE_PATH="$RUNNER_TEMP/pigu-release.p12"
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
             KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
             KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            KEY_PASS="$ANDROID_KEY_PASSWORD"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret set; generating release signing keystore"
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; generating PKCS12 release signing keystore"
             KS_PASS="pigu-release-store"
             KEY_ALIAS="pigu"
-            KEY_PASS="pigu-release-key"
+            KEY_PASS="$KS_PASS"
             keytool -genkeypair -v \
+              -storetype PKCS12 \
               -keystore "$KEYSTORE_PATH" \
               -storepass "$KS_PASS" \
               -alias "$KEY_ALIAS" \
