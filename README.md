@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-en-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-en-light.svg" />
-  <img alt="Pigu — One native AI coding workbench for every CLI, cloud model, and remote machine" src="docs/assets/hero-en-dark.svg" width="100%" />
+  <img alt="Pigu — One native AI workbench for every CLI, P3 plugin, SDK, and device" src="docs/assets/hero-en-dark.svg" width="100%" />
 </picture>
 
 <br />
@@ -48,11 +48,12 @@ Installs both the desktop app and `pigu` CLI. Re-run the same command anytime fo
 
 | Platform | Package | Size | Setup |
 | :--- | :--- | :---: | :--- |
-| **macOS (Apple Silicon)** | [`pigu-darwin-arm64.tar.gz`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-darwin-arm64.tar.gz) | ~40 MB | Extract and drag `Pigu.app` into `Applications` |
-| **macOS (Intel)** | [`pigu-darwin-x64.tar.gz`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-darwin-x64.tar.gz) | ~41 MB | Extract and drag `Pigu.app` into `Applications` |
-| **Windows (x64 Portable)** | [`pigu-windows-x64.zip`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-windows-x64.zip) | ~38 MB | Extract and run `Pigu.exe` |
-| **Linux (x64 / ARM64)** | [`x64`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-linux-x64.tar.gz) · [`arm64`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-linux-arm64.tar.gz) | ~5.9 MB | Single binary, or auto-deployed via SSH |
-| **Android (ARM64 Tablet & Phone)** | [`pigu-android-arm64.apk`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-android-arm64.apk) | ~20 MB | Install APK (embedded Rust core, pure-Rust SSH & Pyodide Python) |
+| **macOS (Apple Silicon)** | [`pigu-darwin-arm64.tar.gz`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-darwin-arm64.tar.gz) | ~42 MB | Extract and drag `Pigu.app` into `Applications` |
+| **macOS (Intel)** | [`pigu-darwin-x64.tar.gz`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-darwin-x64.tar.gz) | ~43 MB | Extract and drag `Pigu.app` into `Applications` |
+| **Windows (x64 Portable)** | [`pigu-windows-x64.zip`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-windows-x64.zip) | ~40 MB | Extract and run `Pigu.exe` |
+| **Linux (x64 / ARM64)** | [`x64`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-linux-x64.tar.gz) · [`arm64`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-linux-arm64.tar.gz) | ~6 MB | Single binary, or auto-deployed via SSH |
+| **Android (ARM64 Tablet & Phone)** | [`pigu-android-arm64.apk`](https://github.com/AntarcticLu/pigu/releases/latest/download/pigu-android-arm64.apk) | ~48 MB | Install APK (Rust core, P3 plugins, pure-Rust SSH & Pyodide Python) |
+| **Pigu SDKs & CLI** | [`TypeScript`](packages/pigu-sdk) · [`Python`](sdks/python) · [`Java 17`](sdks/java) · [`Releases`](https://github.com/AntarcticLu/pigu/releases/latest) | ~6 MB core | Zero-dep SDK packages + standalone `pigu-cli` ([starter examples](examples/README.md)) |
 
 > **macOS manual download tip**: If Gatekeeper blocks an app dragged manually from a browser download, run `xattr -cr /Applications/Pigu.app` once (the one-line installer handles this automatically).
 
@@ -61,12 +62,13 @@ Installs both the desktop app and `pigu` CLI. Re-run the same command anytime fo
 ## Capabilities
 
 - **Unify 9+ AI Coding CLIs & Cloud APIs**: Zero-config discovery and live 2-way sync across `Claude Code`, `OpenAI Codex`, `Antigravity`, `OpenCode`, `DeepSeek Harness`, `Gemini CLI`, `Cursor`, `Copilot`, and `Aider`, alongside OpenAI, Anthropic, Gemini, DeepSeek, and custom endpoints.
-- **Lossless Mid-Thread Model Switching**: Hot-swap between local CLIs and cloud models inside the same conversation without losing context, with native `/compact`, `/review`, `/init`, and `/goal` passthrough.
+- **Lossless Mid-Thread Model Switching**: Hot-swap between local CLIs and cloud models inside the same conversation without losing context, with isolated multi-session reasoning and native `/compact`, `/review`, `/init`, and `/goal` passthrough.
+- **P3 (Pigu Plugin Protocol) Cross-OS Ecosystem**: Extend both Desktop and Android with lightweight, hot-reloading plugins (such as `Pigu Work`, `Pigu Cut`, and `Pigu Clash`) featuring native host APIs, MCP support, and full bidirectional AI collaboration ([P3 protocol spec](specs/pigu-plugin-protocol.md)).
+- **Zero-Dependency Pigu SDK (TypeScript · Python · Java 17)**: Embed Pigu's `~6 MB` pure-Rust agent kernel into web apps, support bots, or enterprise systems via `pigu serve` or stdio JSON-RPC—complete with `namespace` tenant isolation, host callback tools, structured JSON output, and audit hooks ([starter examples](examples/README.md)).
+- **Native Desktop & Android Workbench**: Built with Rust + Tauri v2 (`~42 MB` desktop, `~48 MB` Android ARM64 APK) with `0.6s` cold start, no Termux required, offline Pyodide `.py`/`.ipynb` execution, P3 plugin support, and pure-Rust `russh` remote compute.
 - **Multi-Agent Collaboration (`Agent / SubAgent / Team`)**: Delegate isolated tasks to mixed-model SubAgents, or run a `Leader + Worker` Team chat with isolated Git Worktrees, diff merging, and cross-machine SSH workers.
-- **Built-in Code Editor, File Tree & Jupyter Notebooks (Local & SSH)**: Browse, create, rename, and edit local or remote SSH files side-by-side with CodeMirror 6 and native `.ipynb` execution (persistent Python kernels with plots, DataFrames, and 1-click AI error fixing).
-- **Inline Interactive HTML, Media & Visual `.md` Memory**: Render sandboxed interactive HTML/SVG widgets, Mermaid diagrams, and images directly inside chat, with visual Global & Project memory synced to `CLAUDE.md`, `AGENTS.md`, and `.gemini/GEMINI.md`.
-- **Zero-Preinstall Remote SSH**: Connect any Linux or GPU compute node with automatic `~5.9 MB` binary deployment (including air-gapped local relay) and 1-click hot upgrades.
-- **Lightweight Pure-Rust Core + Plugins & SDKs**: Built with Rust + Tauri v2 (`~40 MB` desktop app), extensible workspace plugins, built-in MCP bridge, and headless `pigu serve` / stdio JSON-RPC / TypeScript, Python & Java SDKs.
+- **Built-in Code Editor, File Tree & Jupyter Notebooks (Local & SSH)**: Browse, create, rename, and edit local or remote SSH files side-by-side in CodeMirror 6 (read-only by default, instant edit toggle & `⌘S` save) and run native `.ipynb` cells with persistent Python kernels, plots, and 1-click AI error fixing.
+- **Inline Interactive HTML, Media & Zero-Preinstall SSH**: Render sandboxed interactive HTML/SVG widgets, Mermaid diagrams, and images inside chat with visual `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` memory, plus 1-click `~6 MB` SSH backend auto-deployment (including air-gapped local relay).
 
 ---
 
